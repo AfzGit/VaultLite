@@ -682,6 +682,49 @@ body.command-open { overflow: hidden; }
 .canvas-link .canvas-link-url { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--link-color); }
 .canvas-status { padding: 22px; color: var(--muted); font-size: 13px; }
 
+/* Graph view */
+.graph-layout > main { max-width: 1100px; }
+.graph-toolbar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
+.graph-stats { margin-right: auto; color: var(--muted); font-size: 12px; }
+.graph-toolbar input[type="search"] {
+  width: min(240px, 100%);
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.graph-toolbar input[type="search"]:focus { border-color: var(--accent); }
+.graph-button {
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.graph-button:hover { background: var(--hover); border-color: var(--accent); }
+.graph-host {
+  position: relative;
+  height: min(74vh, 780px);
+  min-height: 360px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.graph-shell { height: 100%; display: flex; flex-direction: column; }
+.graph-viewport { position: relative; flex: 1 1 auto; min-height: 0; }
+.graph-host canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+.graph-host canvas.is-panning { cursor: grabbing; }
+.graph-host canvas.is-node-hover { cursor: pointer; }
+.graph-status { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; pointer-events: none; }
+
 /* Toast feedback for commands */
 .toast {
   position: fixed;
@@ -762,7 +805,7 @@ body.command-open { overflow: hidden; }
   }
 }
 
-/* Mobile drawer navigation. The backdrop prevents the drawer from covering
+/* Mobile drawer navigation. The backdrops prevent drawers from covering
    the note without a way out. */
 .nav-backdrop { display: none; }
 @media (max-width: 760px) {
@@ -787,7 +830,34 @@ body.command-open { overflow: hidden; }
     visibility: hidden;
   }
   html[data-nav-hidden="false"] nav { transform: none; visibility: visible; }
-  body.nav-drawer-open { overflow: hidden; }
+  aside {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    width: min(86vw, 330px);
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    z-index: 70;
+    margin: 0;
+    padding: calc(var(--top-rail) + 14px) 12px 18px;
+    border-top: 0;
+    border-left: 1px solid var(--line);
+    background: var(--panel);
+    box-shadow: 0 0 40px #0003;
+    overflow: auto;
+    transform: translateX(0);
+    transition: transform 0.18s ease, visibility 0.18s ease;
+  }
+  html[data-right-hidden="true"] .layout > aside {
+    display: block;
+    transform: translateX(102%);
+    visibility: hidden;
+  }
+  html[data-right-hidden="false"] .layout > aside { display: block; transform: none; visibility: visible; }
+  body.nav-drawer-open, body.toc-drawer-open { overflow: hidden; }
   .nav-backdrop {
     display: block;
     position: fixed;

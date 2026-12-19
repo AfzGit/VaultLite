@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Add the interactive graph view: canvas-rendered notes/links with grid-accelerated force layout, pan/zoom, node dragging, search highlighting, click-to-open, graph icon button, `open-graph` palette command (`Alt+G`), and lazily cached `/graph-data` JSON built from the backlink index.
+- Add a custom port field to the desktop launcher and Android app (`0` keeps automatic free-port selection).
+- Allow non-Obsidian folders (no `.obsidian` directory) in the desktop launcher and Android app after a one-time warning/confirmation dialog.
+- Fix the mobile right sidebar: the table of contents now opens as a slide-in drawer with a backdrop from the toolbar button or palette command, mutually exclusive with the left navigator drawer.
+- Reduce memory usage: store file indices instead of cloned paths in the vault index and backlink maps, cap the frontmatter cache at 1 MiB with FIFO eviction, and lower the rendered-note cache cap from 32 MiB to 8 MiB.
+
 ## [0.10.0] - 2026-12-19
 
 - Add opt-in LAN access via `--lan` or the desktop launcher's **Allow LAN access (0.0.0.0)** checkbox: binds `0.0.0.0`, shows a security warning, prints the LAN link with the detected device IP, and keeps `/api/*` controls loopback-only.

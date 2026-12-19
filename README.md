@@ -18,18 +18,21 @@ The desktop launcher lets you choose a vault, optionally select a homepage note,
 1. Open the [GitHub Releases](../../releases) page.
 2. Download the archive for your operating system.
 3. Extract the archive and run `vaultlite` (`vaultlite.exe` on Windows).
-4. Choose your Obsidian vault and, optionally, a homepage note.
-5. Select **Start server** to open the vault in your default browser.
+4. Choose a vault folder and, optionally, a homepage note.
+5. Optionally set a custom port (`0` picks a free port automatically) and select **Start server** to open the vault in your default browser.
+
+If the selected folder does not contain an `.obsidian` directory, the launcher warns you once and asks whether you are sure before adding it to Recent vaults. Non-Obsidian folders can still be browsed as plain Markdown/files.
 
 The launcher includes the following controls:
 
 | Control | Description |
 | --- | --- |
-| **Choose vault** | Select a vault folder with the native folder picker. It starts in the last-used location. |
-| **Recent vaults** | Reopen any of the last eight selected vaults. |
+| **Choose vault** | Select a folder with the native folder picker. Folders without `.obsidian` require confirmation. It starts in the last-used location. |
+| **Recent vaults** | Reopen any of the last eight selected vault or folder paths. |
 | **Homepage picker** | Choose a Markdown homepage from the selected vault. |
 | **Recent homepages** | Reuse any of the last eight selected homepage entries. |
 | **Homepage note** | Optionally enter a path relative to the vault, such as `Home.md`. |
+| **Port** | Optional server port; `0` selects a free port automatically. |
 | **Start server** | Start the local read-only server and open the vault in your default browser. |
 | **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
@@ -43,8 +46,8 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
-3. Enter the vault folder path, for example `/storage/emulated/0/Documents/Obsidian`, and tap **Open vault**.
-4. The app starts the bundled server on a random localhost port and loads it in the WebView.
+3. Enter the vault folder path, for example `/storage/emulated/0/Documents/Obsidian`, and tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
+4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server and loads it in the WebView.
 
 The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher or native folder picker. Enable **Allow LAN access (0.0.0.0)** on the Android screen to start the server with `--lan` and show the LAN link using the device's IP address.
 
@@ -85,10 +88,17 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Provides a toolbar control to collapse all TOC headings to level 1.
 - Displays inbound backlinks and outgoing note links in a two-column section at the bottom of each note.
 
+### Graph view
+
+- Opens an interactive vault link graph from the toolbar, the **Open graph view** command, or `Alt+G`.
+- Shows every Markdown note as a node (including isolated notes) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
+- Drawn on a single canvas with a spatial-grid force layout that stops once stable, pan/zoom around the cursor, draggable nodes, search highlighting, **Fit**, **Reheat**, and click-to-open-note navigation.
+- Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
+
 ### Reading and layout
 
 - Includes dark and light themes. Dark mode is the default for new visitors, and the selected theme is saved in the browser.
-- Provides responsive layouts: below 1024 px, the TOC moves below the note; below 760 px, the file navigator becomes a touch-friendly drawer with a backdrop.
+- Provides responsive layouts: below 1024 px, the TOC moves below the note; below 760 px, both the file navigator and TOC become touch-friendly slide-in drawers with backdrops.
 - Keeps the right-sidebar toggle visible in the top-right rail whether the TOC is open or closed.
 - Provides icon-only controls with tooltips for folder expansion, sidebar visibility and resizing, independent wrapping of the file tree and TOC, and note-body text size.
 - Keeps note font-size changes separate from sidebar text sizes.
@@ -99,10 +109,40 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### Performance and file handling
 
 - Indexes the vault once at startup for constant-time path, filename, and stem lookups.
-- Caches rendered notes in memory, bounded to approximately 32 MiB. Cached notes are refreshed when their file size or modification time changes.
+- Caches rendered notes in memory, bounded to approximately 8 MiB. Cached notes are refreshed when their file size or modification time changes.
 - Serves images as raw bytes through a dedicated `/asset/` endpoint for embeds and standalone image previews. Legacy `/file/` image URLs remain compatible.
 - Adds browser cache headers to images and other static files.
 - Redirects previously generated `127.0.0.1:<port>/file/...` links into the current viewer. `.md` files are always rendered as notes.
+
+## Benchmarks
+
+Measured on 2026-12-19 with a release build (`cargo build --release --locked`, Rust 1.87.0) on Linux 5.15 x86_64, Intel Core i5-4210U, using a synthetic vault of 762 files: 600 Markdown notes, 100 project notes, 10 embed-heavy notes, 50 synthetic PNG attachments, one 200-row `.base` table, and one canvas. Requests used one persistent HTTP/1.1 connection to `127.0.0.1` from a Python standard-library client.
+
+| Request | Median | p95 |
+| --- | ---: | ---: |
+| Warm note fragment (`/fragment/note/...`) | 0.38 ms | 0.48 ms |
+| Cold note fragment | 0.64 ms | 0.75 ms |
+| Warm full note page (`/note/...`) | 0.99 ms | 1.23 ms |
+| Cold full note page | 1.58 ms | 2.05 ms |
+| Embedded note fragment | 0.97 ms | 1.06 ms |
+| Embedded note full page | 1.57 ms | 1.88 ms |
+| Bases fragment | 1.59 ms | 1.70 ms |
+| Bases full page | 2.37 ms | 2.60 ms |
+| Image asset (`/asset/...`) | 0.40 ms | 0.58 ms |
+| Backlinks (`/backlinks/...`) | 0.33 ms | 0.35 ms |
+
+Startup and memory for the same release build:
+
+| Metric | Result |
+| --- | ---: |
+| Startup to serving | 39.7 ms |
+| First page response after launch | 42.6 ms |
+| Backlink index ready | 43.4 ms |
+| CLI RSS, 1-file vault | 6.0 MiB |
+| CLI RSS, 762-file vault | 6.8 MiB |
+| CLI RSS, 10,000-file vault | 15.8 MiB |
+
+Latency covers localhost request/response with no artificial network delay; actual browser rendering and network transfer are separate. Memory is Linux `/proc/<pid>/status` `VmRSS` after the vault and backlink index were ready.
 
 ## Command palette and keyboard shortcuts
 
@@ -126,6 +166,7 @@ Press `Ctrl+O` to open file search.
 | Toggle TOC wrapping | `Alt+Shift+W` |
 | Choose colour palette | `Alt+P` |
 | Go to vault home | `Alt+H` |
+| Open graph view | `Alt+G` |
 
 The following commands are available from the palette and have no default shortcut:
 
@@ -183,7 +224,7 @@ vaultlite --vault /path/to/vault
 | --- | --- |
 | `--vault <path>` | Path to the Obsidian vault. |
 | `--index <path>` | Optional homepage note path relative to the vault, such as `Home.md`. |
-| `--port <port>` | Use a fixed port, for example `8080`. By default, VaultLite selects an available local port. |
+| `--port <port>` | Use a fixed port, for example `8080`. The default `0` selects an available local port. |
 | `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
 | `--help` | Display command-line usage. |
 
@@ -277,7 +318,7 @@ The desktop launcher remembers the last selected vault, up to eight recent vault
 
 Only vault folder paths and homepage paths are stored. Vault contents are not copied or uploaded. Missing recent folders are ignored at startup.
 
-A folder is accepted as a vault only if it contains an `.obsidian` directory. Invalid folders are not added to the recent list, and saved entries are revalidated when the launcher starts.
+Folders without an `.obsidian` directory are allowed after a one-time warning/confirmation and remain in the recent list like regular vaults. Missing folders are ignored at startup, and saved entries are revalidated when the launcher starts.
 
 Keyboard shortcut overrides are stored separately in `commands.conf` in the same configuration directory. See [Shortcut configuration](#shortcut-configuration).
 

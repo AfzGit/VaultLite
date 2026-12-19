@@ -22,6 +22,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("toggle-right-wrap", "Alt+Shift+W"),
     ("choose-palette", "Alt+P"),
     ("go-home", "Alt+H"),
+    ("open-graph", "Alt+G"),
     // These commands are available from the palette and have no default
     // shortcut, so they cannot be triggered accidentally.
     ("toggle-justify", ""),
@@ -209,7 +210,7 @@ fn normalized_shortcut(raw: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -247,7 +248,7 @@ fn write_template(path: &Path) -> std::io::Result<()> {
          #   toggle-right-sidebar, toggle-theme, collapse-folders,\n\
          #   expand-folders, font-increase, font-decrease, reset-font-size,\n\
          #   toggle-left-wrap, toggle-right-wrap, choose-palette, go-home,\n\
-         #   toggle-toc-level-one, toggle-justify, copy-note,\n\
+         #   open-graph, toggle-toc-level-one, toggle-justify, copy-note,\n\
          #   open-in-obsidian, exit-app, open-config-folder\n\
          \n\
          [commands]\n",

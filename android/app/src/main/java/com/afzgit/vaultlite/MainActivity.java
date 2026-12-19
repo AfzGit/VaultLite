@@ -2,6 +2,7 @@ package com.afzgit.vaultlite;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -12,6 +13,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebResourceRequest;
@@ -40,6 +42,7 @@ public class MainActivity extends Activity {
             Pattern.compile("http://\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/");
 
     private EditText vaultPathInput;
+    private EditText portInput;
     private Button openButton;
     private CheckBox lanCheckBox;
     private TextView lanWarningView;
@@ -76,6 +79,22 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         toolbar.addView(openButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout portRow = new LinearLayout(this);
+        portRow.setOrientation(LinearLayout.HORIZONTAL);
+        portRow.setGravity(Gravity.CENTER_VERTICAL);
+        portRow.setPadding(padding, 0, padding, padding);
+        TextView portLabel = new TextView(this);
+        portLabel.setText("Port (0 = automatic)");
+        portLabel.setPadding(0, 0, padding, 0);
+        portInput = new EditText(this);
+        portInput.setSingleLine(true);
+        portInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portInput.setHint("0");
+        portInput.setText(preferences.getString("port", "0"));
+        portRow.addView(portLabel);
+        portRow.addView(portInput, new LinearLayout.LayoutParams(
+                dp(96), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         lanCheckBox = new CheckBox(this);
         lanCheckBox.setText("Allow LAN access (0.0.0.0)");
@@ -118,6 +137,7 @@ public class MainActivity extends Activity {
         });
 
         root.addView(toolbar);
+        root.addView(portRow);
         root.addView(lanCheckBox);
         root.addView(lanWarningView);
         root.addView(statusView);
@@ -163,15 +183,45 @@ public class MainActivity extends Activity {
             statusView.setText("Vault folder not found: " + path);
             return;
         }
-        preferences.edit().putString("vault", path).apply();
+        final int port;
+        String portText = portInput.getText().toString().trim();
+        try {
+            port = portText.isEmpty() ? 0 : Integer.parseInt(portText);
+            if (port < 0 || port > 65535) {
+                throw new NumberFormatException("port out of range");
+            }
+        } catch (NumberFormatException error) {
+            statusView.setText("Port must be between 0 and 65535 (0 picks a free port).");
+            return;
+        }
+        if (!new File(vault, ".obsidian").isDirectory()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Folder is not an Obsidian vault")
+                    .setMessage("This folder does not contain an .obsidian folder. VaultLite can "
+                            + "still browse its files, but it may not be an Obsidian vault. "
+                            + "Are you sure you want to use it?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Use folder", (dialog, which) -> startVault(path, port))
+                    .show();
+            return;
+        }
+        startVault(path, port);
+    }
+
+    private void startVault(String path, int port) {
+        preferences.edit()
+                .putString("vault", path)
+                .putString("port", String.valueOf(port))
+                .apply();
         setControlsEnabled(false);
         statusView.setText("Starting VaultLite server…");
-        new Thread(() -> startServer(path, lanCheckBox.isChecked()), "vaultlite-launcher")
-                .start();
+        final boolean allowLan = lanCheckBox.isChecked();
+        new Thread(() -> startServer(path, allowLan, port), "vaultlite-launcher").start();
     }
 
     private void setControlsEnabled(boolean enabled) {
         openButton.setEnabled(enabled);
+        portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);
     }
 
@@ -222,7 +272,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startServer(String vaultPath, boolean allowLan) {
+    private void startServer(String vaultPath, boolean allowLan, int port) {
         stopServer();
         final Process process;
         try {
@@ -235,7 +285,7 @@ public class MainActivity extends Activity {
             command.add("--vault");
             command.add(vaultPath);
             command.add("--port");
-            command.add("0");
+            command.add(String.valueOf(port));
             if (allowLan) {
                 command.add("--lan");
             }

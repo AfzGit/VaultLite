@@ -32,23 +32,26 @@ into clearly commented sections (index, rendering, routes, launcher, tests).
 `main()` chooses a mode based on arguments:
 
 - **No arguments** → `run_gui()` opens the native eframe launcher. It remembers
-  the last vault in the platform config directory (`preferences_path`), validates
-  the folder (`is_valid_vault`), and starts the HTTP server in a background
-  thread. The launcher displays the URL and can open the browser. The
-  **Allow LAN access (0.0.0.0)** checkbox opts into binding all interfaces and
-  shows a warning while enabled.
+  the last vault in the platform config directory (`preferences_path`), checks
+  that the folder is a directory (`is_valid_vault`), warns via
+  `message_box_ok_cancel` when a picked folder has no `.obsidian` directory
+  (`is_obsidian_vault`), and starts the HTTP server in a background thread on
+  the chosen port (`0` = automatic). The launcher displays the URL and can open
+  the browser. The **Allow LAN access (0.0.0.0)** checkbox opts into binding all
+  interfaces and shows a warning while enabled.
 - **Any CLI argument** → `run_cli()` parses `--vault`, `--port`, `--index`,
   `--lan`, and related flags, then serves until interrupted. `--lan` binds
   `0.0.0.0`, prints a warning on stderr, and prints the LAN link with the
   detected device IP on stdout. On Windows a console is attached first
   (`attach_cli_console`). On Android the CLI is the only runtime mode: the
-  APK's `MainActivity` starts the bundled binary with `--vault` and `--port 0`,
+  APK's `MainActivity` starts the bundled binary with `--vault` and the chosen
+  `--port` (default `0`), warns before opening folders without `.obsidian`,
   reads the printed localhost URL, and loads it in a WebView. The desktop GUI
   dependencies (`eframe`, `tinyfiledialogs`) are excluded from Android builds,
   and Android is treated as a CLI-only target.
 
-`start_server_for_vault` accepts the launcher's LAN toggle and returns a
-`RunningServer` containing the loopback URL and optional LAN URL; its `Drop`
+`start_server_for_vault` accepts the launcher's LAN toggle and port and returns
+a `RunningServer` containing the loopback URL and optional LAN URL; its `Drop`
 implementation stops the server thread when the launcher closes. This matters
 on Windows: the executable cannot be rebuilt while a server still holds
 `target/debug/vaultlite.exe`.
@@ -72,8 +75,11 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/image/<path>` | Standalone image preview fragment/page. |
 | `/base/<path>` | Obsidian Bases table view. |
 | `/canvas/<path>` | Canvas board page. |
+| `/graph` | Full page shell for the interactive vault link graph. |
 | `/fragment/<kind>/<path>` | Content-only fragment used for in-page navigation. |
+| `/fragment/graph` | Content-only graph view fragment. |
 | `/canvas-data/<path>` | Raw `.canvas` JSON for the client renderer. |
+| `/graph-data` | Compact JSON of Markdown-note nodes and resolved links, cached lazily from the backlink index (`202` while indexing). |
 | `/asset/<path>` | Image bytes referenced by notes. |
 | `/raw/<path>` | Raw Markdown used by the “Copy note” command. |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML, possibly `202` while indexing. |
@@ -101,9 +107,13 @@ to unauthenticated GET routes.
 `VaultIndex::build` walks the vault once at startup (`collect_files`), skipping
 dotfiles and symlinks, and records:
 
-- normalized relative paths (`by_relative_path`),
-- lowercase file names (`by_name`),
-- lowercase stems without the extension (`by_stem`).
+- normalized relative path → file index (`by_relative_path`),
+- lowercase file name → file indices (`by_name`),
+- lowercase stem without the extension → file indices (`by_stem`).
+
+File paths are stored once in `VaultIndex::files`; the maps hold compact indices
+instead of cloned `PathBuf`s. This keeps index and backlink memory much smaller
+for large vaults.
 
 This enables Obsidian-style resolution:
 
@@ -118,11 +128,15 @@ When adding a new file type, update the `is_*` helpers, `content_type`,
 
 ### Backlinks
 
-`build_backlink_index` scans Markdown notes and records both source→target and
-target→source maps. It runs on a background thread at startup; while
-`ready == false`, the `/backlinks/` route returns `202` and the client keeps
-polling (see `hydrateBacklinks`). The index is rebuilt on a timer/trigger rather
-than incrementally, so new links can take a moment to appear.
+`build_backlink_index` scans Markdown notes and records source→target and
+target→source maps keyed by compact indices into `VaultIndex::files` rather than
+cloned paths. It runs on a background thread at startup; while `ready == false`,
+the `/backlinks/` route returns `202` and the client keeps polling (see
+`hydrateBacklinks`). The index is rebuilt on a timer/trigger rather than
+incrementally, so new links can take a moment to appear. `build_graph_json`
+reuses this index on first `/graph-data` request and stores the compact result
+in `BacklinkIndexState::graph_json` (`OnceLock`), so graph payloads cost nothing
+until viewed and are then served as shared `Arc<str>` JSON.
 
 ## Note rendering pipeline
 
@@ -173,8 +187,8 @@ navigation, while modifier/middle clicks retain browser behaviour.
 ### Cache
 
 `cached_note` reads a note, renders it, and stores the HTML in `NoteCache`
-bounded by `CACHE_LIMIT`. The cache is keyed by canonical path and cleared when
-the vault changes. Because render output for an embedding note depends on other
+bounded to 8 MiB (`CACHE_LIMIT`). The cache is keyed by canonical path and
+cleared when the vault changes. Because render output for an embedding note depends on other
 files, those notes bypass the cache. The cache stores final article HTML, not
 the full page shell. Cached title and HTML are held as `Arc<str>` values, so
 cache hits and `/fragment/` responses share them without copying; `page()`
@@ -185,8 +199,9 @@ assembles the shell from pre-split template segments in a single allocation.
 - `render_base` reads an Obsidian `.base` YAML definition and renders a table,
   resolving note properties (`BaseFile`). Each file's metadata is read once per
   render, and parsed frontmatter is cached in `AppState::frontmatter_cache`
-  keyed by size and modification time, so unchanged notes are not reparsed on
-  every view.
+  (bounded to 1 MiB with FIFO eviction) keyed by size and modification time, so
+  unchanged notes are not reparsed on every view without letting the cache grow
+  without limit across large vaults.
 - `render_canvas` emits a host element plus a data URL; `renderCanvasBoard` in
   `app.js` draws the board client-side. Canvas rendering is read-only.
 - `render_image` produces a standalone preview.
@@ -204,10 +219,11 @@ sections:
 2. **Sidebars and TOC controls** — left/right sidebar visibility, left-sidebar
    and right-sidebar widths (`--sidebar-width` 190–520 px / `--toc-width`
    160–520 px, both defaulting to 312 px), the far-right right-sidebar toggle, and
-   the collapse-all-to-level-1 mode. The toggle stays visible whenever a TOC
-   exists and swaps between `panel-right` and `panel-right-close`; the aside
-   reserves `--top-rail` plus extra space so outline rows never sit under the
-   fixed controls.
+   the collapse-all-to-level-1 mode. On mobile (`<= 760px`) both sidebars are
+   fixed slide-in drawers with backdrops; opening one closes the other. The
+   toggle stays visible whenever a TOC exists and swaps between `panel-right`
+   and `panel-right-close`; the aside reserves `--top-rail` plus extra space so
+   outline rows never sit under the fixed controls.
 3. **File tree and fuzzy search** — folders persist their state; search ranks
    filenames and paths (substring, subsequence, bounded typo distance). The
    command palette reuses `fuzzyScoreTokens`. Normalized file words and query
@@ -217,15 +233,20 @@ sections:
 5. **Canvas** — `renderCanvasBoard` builds DOM nodes (no `innerHTML` for note
    content), renders basic Markdown in text nodes, supports drag-to-pan, and
    scales around the cursor while zooming.
-6. **In-page navigation** — intercepts local links, fetches
+6. **Graph** — `setupGraph` polls `/graph-data`, then `renderGraphView` draws
+   all note nodes and resolved links on one canvas. A spatial-grid repulsion +
+   spring simulation stops at low alpha; pan/zoom/drag/search redraw on demand.
+   Labels are limited on large graphs, device pixel ratio is capped at 2, and an
+   `AbortController` + observers clean up global listeners on navigation.
+7. **In-page navigation** — intercepts local links, fetches
    `/fragment/<kind>/<path>`, swaps the content, and updates history without a
    full reload. Keyboard modifiers and external links fall through to the
    browser.
-7. **Commands and shortcuts** — commands are declared in one array; their
+8. **Commands and shortcuts** — commands are declared in one array; their
    bindings come from `window.__VAULTLITE_CONFIG__.bindings` (generated from
    `commands.conf`). `bindingMatches` handles platform modifiers.
-8. **Initial view** — syncs the active file, initializes the canvas, and hydrates
-   backlinks.
+9. **Initial view** — syncs the active file, initializes the canvas and graph,
+   and hydrates backlinks.
 
 ### Table of contents behaviour
 
@@ -306,10 +327,12 @@ the NDK, copying each stripped PIE executable to
 those libraries with `useLegacyPackaging = true`, so the app can execute
 `libvaultlite.so` from `ApplicationInfo.nativeLibraryDir`.
 
-`MainActivity` keeps a path field for the vault folder, requests all-files access
-when the path is under shared external storage, and starts the bundled server
-with `HOME`, `XDG_CONFIG_HOME`, and `TMPDIR` pointed at app-writable directories.
-Servers bind a random localhost port; the activity parses the URL from server
+`MainActivity` keeps path, optional port, and LAN-access controls, requests
+all-files access when the path is under shared external storage, confirms
+folders missing `.obsidian`, and starts the bundled server with the chosen
+`--port` (default `0`) and optional `--lan`. `HOME`, `XDG_CONFIG_HOME`, and
+`TMPDIR` are pointed at app-writable directories. Servers bind localhost (or
+`0.0.0.0` in LAN mode); the activity parses the localhost URL from server
 output and hands it to a WebView with JavaScript and DOM storage enabled (needed
 for preferences and in-page navigation). WebView links to non-localhost hosts
 open in the system browser. The Gradle `versionName`/`versionCode` are derived
@@ -382,8 +405,9 @@ only credential required.
   changes a grid column, so any new floating control must reserve the top rail
   (`--top-rail`) to avoid overlap.
 - **Fragment navigation**: `navigateNote` replaces `#content` and re-runs the
-  per-page initializers. New UI that binds to document-wide elements must either
-  be idempotent or scoped to the replaced content.
+  per-page initializers (including `setupGraph`). New UI that binds to
+  document-wide elements must either be idempotent or scoped to the replaced
+  content; graph instances clean up through `cleanupGraph`.
 - **Zoom anchoring**: the canvas stage is scaled but the board's layout size is
   not; scroll offsets are in scaled stage pixels. Cursor-centred zoom converts
   through `scale` before and after the change. The stage reserves one viewport

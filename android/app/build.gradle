@@ -6,7 +6,8 @@ def cargoToml = rootProject.file('../Cargo.toml')
 def cargoText = cargoToml.exists() ? cargoToml.text : ''
 def versionMatch = (cargoText =~ /(?m)^version\s*=\s*"([^"]+)"/)
 def appVersion = versionMatch.find() ? versionMatch.group(1) : '0.0.0'
-def versionParts = appVersion.tokenize('.')
+def appVersionCore = appVersion.tokenize('-')[0]
+def versionParts = appVersionCore.tokenize('.')
 def appVersionCode = versionParts.size() >= 3
     ? versionParts[0].toInteger() * 10000 + versionParts[1].toInteger() * 100 + versionParts[2].toInteger()
     : 1

@@ -183,9 +183,12 @@
   /* Sidebars --------------------------------------------------------------- */
 
   const navBackdrop = document.getElementById('nav-backdrop');
+  const tocBackdrop = document.getElementById('toc-backdrop');
+  let rightSidebar = null;
   const leftSidebar = {
     hidden() { return root.dataset.navHidden === 'true'; },
     set(hidden) {
+      if (!hidden && mobileQuery.matches && rightSidebar) rightSidebar.set(true, false);
       root.dataset.navHidden = String(hidden);
       store.set('sidebar-hidden', hidden ? '1' : '0');
       this.sync();
@@ -197,12 +200,13 @@
       if (navBackdrop) navBackdrop.hidden = !drawerOpen;
     }
   };
-  const rightSidebar = {
+  rightSidebar = {
     available() { return !!document.querySelector('.layout > aside'); },
     hidden() { return root.dataset.rightHidden === 'true'; },
-    set(hidden) {
+    set(hidden, persist = true) {
+      if (!hidden && mobileQuery.matches && !leftSidebar.hidden()) leftSidebar.set(true);
       root.dataset.rightHidden = String(hidden);
-      store.set('right-sidebar-hidden', hidden ? '1' : '0');
+      if (persist) store.set('right-sidebar-hidden', hidden ? '1' : '0');
       this.sync();
     },
     toggle() {
@@ -212,7 +216,10 @@
     sync() {
       const available = this.available();
       const hidden = this.hidden();
+      const drawerOpen = mobileQuery.matches && available && !hidden;
       body.classList.toggle('has-toc', available);
+      body.classList.toggle('toc-drawer-open', drawerOpen);
+      if (tocBackdrop) tocBackdrop.hidden = !drawerOpen;
       // The far-right toolbar button toggles the panel in both directions, so
       // it stays visible wherever a table of contents exists.
       const button = document.getElementById('show-right-sidebar');
@@ -231,6 +238,7 @@
   leftSidebar.sync();
   rightSidebar.sync();
   if (navBackdrop) navBackdrop.addEventListener('click', () => leftSidebar.set(true));
+  if (tocBackdrop) tocBackdrop.addEventListener('click', () => rightSidebar.set(true));
 
   /* Right sidebar width and level-1-only mode ------------------------------- */
 
@@ -1162,6 +1170,465 @@
       });
   };
 
+  /* Graph view ------------------------------------------------------------- */
+
+  let cleanupGraph = null;
+  const graphHref = path => '/note/' + String(path).split('/').map(encodeURIComponent).join('/');
+
+  const renderGraphView = (host, data) => {
+    const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
+      .filter(node => node && typeof node === 'object' && typeof node.path === 'string')
+      .map(node => {
+        const path = node.path;
+        const fallback = path.split('/').pop().replace(/\.md$/i, '');
+        const title = typeof node.title === 'string' && node.title ? node.title : fallback;
+        return {
+          title,
+          path,
+          search: (title + ' ' + path).toLocaleLowerCase(),
+          x: 0,
+          y: 0,
+          vx: 0,
+          vy: 0,
+          degree: 0,
+          matches: true,
+        };
+      });
+    if (!nodes.length) {
+      const empty = document.createElement('div');
+      empty.className = 'graph-status';
+      empty.textContent = 'This vault has no Markdown notes to graph.';
+      host.replaceChildren(empty);
+      return null;
+    }
+    const links = [];
+    const rawLinks = Array.isArray(data.links) ? data.links : [];
+    for (const link of rawLinks) {
+      if (!Array.isArray(link) || link.length < 2) continue;
+      const source = Number(link[0]);
+      const target = Number(link[1]);
+      if (!Number.isInteger(source) || !Number.isInteger(target) || source === target ||
+          source < 0 || target < 0 || source >= nodes.length || target >= nodes.length) continue;
+      links.push([source, target]);
+      nodes[source].degree++;
+      nodes[target].degree++;
+    }
+    // Deterministic golden-angle spiral: cheap, stable initial positions.
+    nodes.forEach((node, index) => {
+      const radius = 12 * Math.sqrt(index + 1);
+      const angle = index * 2.399963229728653;
+      node.x = Math.cos(angle) * radius;
+      node.y = Math.sin(angle) * radius;
+    });
+
+    const shell = document.createElement('div');
+    shell.className = 'graph-shell';
+    const toolbar = document.createElement('div');
+    toolbar.className = 'graph-toolbar';
+    const stats = document.createElement('span');
+    stats.className = 'graph-stats';
+    stats.textContent = `${nodes.length} ${nodes.length === 1 ? 'note' : 'notes'} · ${links.length} ${links.length === 1 ? 'link' : 'links'}`;
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.placeholder = 'Find a note in the graph…';
+    search.autocomplete = 'off';
+    search.spellcheck = false;
+    search.setAttribute('aria-label', 'Find a note in the graph');
+    const reheatButton = document.createElement('button');
+    reheatButton.type = 'button';
+    reheatButton.className = 'graph-button';
+    reheatButton.textContent = 'Reheat';
+    const fitButton = document.createElement('button');
+    fitButton.type = 'button';
+    fitButton.className = 'graph-button';
+    fitButton.textContent = 'Fit';
+    toolbar.append(stats, search, reheatButton, fitButton);
+    const viewport = document.createElement('div');
+    viewport.className = 'graph-viewport';
+    const canvas = document.createElement('canvas');
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', 'Vault link graph. Drag nodes or the background to pan, use the wheel to zoom, and click a node to open its note.');
+    viewport.append(canvas);
+    shell.append(toolbar, viewport);
+    host.replaceChildren(shell);
+    const context = canvas.getContext('2d');
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    let width = 1;
+    let height = 1;
+    let dpr = 1;
+    let scale = 1;
+    let offsetX = 0;
+    let offsetY = 0;
+    let alpha = 1;
+    let frame = 0;
+    let hovered = -1;
+    let dragging = -1;
+    let panning = false;
+    let dragMoved = false;
+    let pointerStart = { x: 0, y: 0 };
+    let pointerStartOffset = { x: 0, y: 0 };
+    let query = '';
+    let rafId = 0;
+    let colors = null;
+    let lastColorFrame = -100;
+
+    const readColors = () => {
+      const style = getComputedStyle(root);
+      const value = name => style.getPropertyValue(name).trim() || '#888';
+      colors = {
+        edge: value('--line'),
+        node: value('--accent'),
+        text: value('--fg'),
+        muted: value('--muted'),
+      };
+      lastColorFrame = frame;
+    };
+    const nodeRadius = node => clamp((3.6 + Math.sqrt(node.degree) * 1.8) * scale, 2.1, 13);
+    const screenToWorld = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: (clientX - rect.left - offsetX) / scale,
+        y: (clientY - rect.top - offsetY) / scale,
+      };
+    };
+    const nodeAt = (clientX, clientY) => {
+      const world = screenToWorld(clientX, clientY);
+      const pick = 14 / scale;
+      const pickSq = pick * pick;
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const dx = node.x - world.x;
+        const dy = node.y - world.y;
+        const distance = dx * dx + dy * dy;
+        if (distance <= pickSq && distance < bestDistance) {
+          best = i;
+          bestDistance = distance;
+        }
+      }
+      return best;
+    };
+
+    const resize = () => {
+      const rect = viewport.getBoundingClientRect();
+      width = Math.max(1, Math.round(rect.width));
+      height = Math.max(1, Math.round(rect.height));
+      dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+      requestDraw();
+    };
+    const fitView = () => {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const node of nodes) {
+        if (node.x < minX) minX = node.x;
+        if (node.x > maxX) maxX = node.x;
+        if (node.y < minY) minY = node.y;
+        if (node.y > maxY) maxY = node.y;
+      }
+      const graphWidth = Math.max(1, maxX - minX);
+      const graphHeight = Math.max(1, maxY - minY);
+      scale = clamp(Math.min((width - 48) / graphWidth, (height - 48) / graphHeight), 0.15, 2.5);
+      offsetX = (width - graphWidth * scale) / 2 - minX * scale;
+      offsetY = (height - graphHeight * scale) / 2 - minY * scale;
+      requestDraw();
+    };
+
+    // Lightweight force layout: spatial-grid repulsion is O(n) on average and
+    // the simulation stops once alpha cools, leaving a single static canvas.
+    const tick = () => {
+      if (alpha < 0.018) return;
+      const cellSize = 110;
+      const grid = new Map();
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const gx = Math.floor(node.x / cellSize);
+        const gy = Math.floor(node.y / cellSize);
+        const key = (gx + 100000) * 200003 + (gy + 100000);
+        let bucket = grid.get(key);
+        if (!bucket) { bucket = []; grid.set(key, bucket); }
+        bucket.push(i);
+      }
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const gx = Math.floor(node.x / cellSize);
+        const gy = Math.floor(node.y / cellSize);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = grid.get((gx + ox + 100000) * 200003 + (gy + oy + 100000));
+            if (!bucket) continue;
+            for (const j of bucket) {
+              if (j <= i) continue;
+              const other = nodes[j];
+              let dx = other.x - node.x;
+              let dy = other.y - node.y;
+              let distanceSq = dx * dx + dy * dy;
+              if (distanceSq < 1) {
+                dx = (i - j) * 0.01 + 0.01;
+                dy = (j - i) * 0.01 + 0.01;
+                distanceSq = dx * dx + dy * dy;
+              }
+              if (distanceSq > cellSize * cellSize * 2.25) continue;
+              const push = (900 / Math.max(distanceSq, 36)) * alpha;
+              const factor = push / Math.sqrt(distanceSq);
+              const fx = dx * factor;
+              const fy = dy * factor;
+              node.vx -= fx;
+              node.vy -= fy;
+              other.vx += fx;
+              other.vy += fy;
+            }
+          }
+        }
+      }
+      const ideal = 84;
+      for (const link of links) {
+        const source = nodes[link[0]];
+        const target = nodes[link[1]];
+        let dx = target.x - source.x;
+        let dy = target.y - source.y;
+        let distance = Math.hypot(dx, dy);
+        if (distance < 0.001) { dx = 0.01; dy = 0.01; distance = 0.014; }
+        const pull = ((distance - ideal) / distance) * 0.014 * alpha;
+        const fx = dx * pull;
+        const fy = dy * pull;
+        source.vx += fx;
+        source.vy += fy;
+        target.vx -= fx;
+        target.vy -= fy;
+      }
+      for (const node of nodes) {
+        node.vx = (node.vx - node.x * 0.0016 * alpha) * 0.86;
+        node.vy = (node.vy - node.y * 0.0016 * alpha) * 0.86;
+        const speed = Math.hypot(node.vx, node.vy);
+        if (speed > 24) {
+          node.vx = node.vx / speed * 24;
+          node.vy = node.vy / speed * 24;
+        }
+        node.x += node.vx;
+        node.y += node.vy;
+      }
+      alpha *= 0.986;
+    };
+
+    const draw = () => {
+      if (!context) return;
+      if (!colors || frame - lastColorFrame > 45) readColors();
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, width, height);
+      const filter = query;
+      let matchCount = 0;
+      if (filter) {
+        for (const node of nodes) {
+          node.matches = node.search.includes(filter);
+          if (node.matches) matchCount++;
+        }
+      }
+      context.lineWidth = Math.max(0.55, Math.min(1.4, scale * 0.85));
+      for (const link of links) {
+        const source = nodes[link[0]];
+        const target = nodes[link[1]];
+        const highlighted = !filter || (source.matches && target.matches);
+        context.globalAlpha = filter ? (highlighted ? 0.6 : 0.07) : 0.45;
+        context.strokeStyle = colors.edge;
+        context.beginPath();
+        context.moveTo(source.x * scale + offsetX, source.y * scale + offsetY);
+        context.lineTo(target.x * scale + offsetX, target.y * scale + offsetY);
+        context.stroke();
+      }
+      const showAllLabels = nodes.length <= 140 || scale >= 1.22;
+      const showSearchLabels = filter && matchCount <= 220;
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.font = '11px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        const x = node.x * scale + offsetX;
+        const y = node.y * scale + offsetY;
+        const radius = nodeRadius(node);
+        if (x < -radius || y < -radius || x > width + radius || y > height + radius) continue;
+        const highlighted = !filter || node.matches;
+        context.globalAlpha = highlighted ? 1 : 0.16;
+        context.beginPath();
+        context.arc(x, y, radius, 0, Math.PI * 2);
+        context.fillStyle = node.degree === 0 ? colors.muted : colors.node;
+        context.fill();
+        if (i === hovered) {
+          context.lineWidth = 2;
+          context.strokeStyle = colors.text;
+          context.stroke();
+        }
+        if (i === hovered || (highlighted && (showAllLabels || showSearchLabels))) {
+          context.globalAlpha = 1;
+          context.fillStyle = colors.text;
+          context.fillText(node.title, x, y - radius - 7);
+        }
+      }
+      context.globalAlpha = 1;
+    };
+
+    const observer = new ResizeObserver(resize);
+    observer.observe(viewport);
+    const themeObserver = new MutationObserver(() => {
+      colors = null;
+      requestDraw();
+    });
+    themeObserver.observe(root, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+
+    const frameLoop = () => {
+      rafId = 0;
+      if (!host.isConnected) {
+        controller.abort();
+        observer.disconnect();
+        themeObserver.disconnect();
+        return;
+      }
+      if (alpha >= 0.018) {
+        tick();
+        frame++;
+      }
+      draw();
+      if (alpha >= 0.018) rafId = requestAnimationFrame(frameLoop);
+    };
+    const requestDraw = () => {
+      if (!rafId && host.isConnected) rafId = requestAnimationFrame(frameLoop);
+    };
+
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      pointerStart = { x: event.clientX, y: event.clientY };
+      dragMoved = false;
+      const hit = nodeAt(event.clientX, event.clientY);
+      if (hit >= 0) {
+        dragging = hit;
+        alpha = Math.max(alpha, 0.25);
+      } else {
+        panning = true;
+        pointerStartOffset = { x: offsetX, y: offsetY };
+        canvas.classList.add('is-panning');
+      }
+      if (canvas.setPointerCapture) canvas.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    }, { signal });
+    window.addEventListener('pointermove', event => {
+      if (!host.isConnected) return;
+      if (dragging >= 0) {
+        const world = screenToWorld(event.clientX, event.clientY);
+        const node = nodes[dragging];
+        node.x = world.x;
+        node.y = world.y;
+        node.vx = 0;
+        node.vy = 0;
+        if (Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 4) dragMoved = true;
+        alpha = Math.max(alpha, 0.3);
+        requestDraw();
+      } else if (panning) {
+        offsetX = pointerStartOffset.x + event.clientX - pointerStart.x;
+        offsetY = pointerStartOffset.y + event.clientY - pointerStart.y;
+        if (Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 4) dragMoved = true;
+        requestDraw();
+      } else {
+        const hit = nodeAt(event.clientX, event.clientY);
+        if (hit !== hovered) {
+          hovered = hit;
+          canvas.classList.toggle('is-node-hover', hit >= 0);
+          requestDraw();
+        }
+      }
+    }, { signal });
+    const endPointer = event => {
+      if (dragging >= 0) {
+        const openIndex = dragging;
+        dragging = -1;
+        if (event.type === 'pointerup' && !dragMoved) {
+          const node = nodes[openIndex];
+          if (node) navigateNote(graphHref(node.path), true);
+        }
+      }
+      if (panning) {
+        panning = false;
+        canvas.classList.remove('is-panning');
+      }
+      if (canvas.releasePointerCapture && canvas.hasPointerCapture && canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      requestDraw();
+    };
+    window.addEventListener('pointerup', endPointer, { signal });
+    window.addEventListener('pointercancel', endPointer, { signal });
+    canvas.addEventListener('wheel', event => {
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const focusX = event.clientX - rect.left;
+      const focusY = event.clientY - rect.top;
+      const worldX = (focusX - offsetX) / scale;
+      const worldY = (focusY - offsetY) / scale;
+      scale = clamp(scale * Math.exp(-event.deltaY * 0.0015), 0.12, 4);
+      offsetX = focusX - worldX * scale;
+      offsetY = focusY - worldY * scale;
+      requestDraw();
+    }, { passive: false, signal });
+    search.addEventListener('input', () => {
+      query = search.value.trim().toLocaleLowerCase();
+      requestDraw();
+    }, { signal });
+    reheatButton.addEventListener('click', () => {
+      alpha = 1;
+      requestDraw();
+    }, { signal });
+    fitButton.addEventListener('click', fitView, { signal });
+
+    resize();
+    fitView();
+    requestDraw();
+    return () => {
+      controller.abort();
+      observer.disconnect();
+      themeObserver.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  };
+
+  const setupGraph = () => {
+    const host = document.getElementById('graph-host');
+    if (!host || host.dataset.graphState) return;
+    host.dataset.graphState = 'loading';
+    const controller = new AbortController();
+    let retryTimer = 0;
+    let cleanupView = null;
+    if (cleanupGraph) cleanupGraph();
+    cleanupGraph = () => {
+      controller.abort();
+      window.clearTimeout(retryTimer);
+      if (cleanupView) cleanupView();
+    };
+    let attempts = 0;
+    const load = async () => {
+      if (!host.isConnected) return;
+      try {
+        const response = await fetch(host.dataset.graphUrl, { cache: 'no-store', signal: controller.signal });
+        if (!host.isConnected) return;
+        if (response.status === 202 && attempts++ < 300) {
+          retryTimer = window.setTimeout(load, 200);
+          return;
+        }
+        if (!response.ok) throw new Error('Unable to load graph');
+        const data = await response.json();
+        if (!host.isConnected) return;
+        host.dataset.graphState = 'ready';
+        cleanupView = renderGraphView(host, data);
+      } catch (error) {
+        if (error.name === 'AbortError' || !host.isConnected) return;
+        host.dataset.graphState = 'error';
+        host.innerHTML = '<div class="graph-status">Unable to load the graph.</div>';
+      }
+    };
+    load();
+  };
+
   /* In-page navigation ----------------------------------------------------- */
 
   let navigationController = null;
@@ -1169,25 +1636,37 @@
     const target = new URL(url, location.href);
     let path = target.pathname;
     if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) path = path.replace(/^\/file\//, '/note/');
-    const kind = path.startsWith('/note/') ? 'note' : path.startsWith('/image/') ? 'image' : path.startsWith('/base/') ? 'base' : path.startsWith('/canvas/') ? 'canvas' : null;
+    const isGraph = path === '/graph';
+    const isNote = path.startsWith('/note/');
+    const isImage = path.startsWith('/image/');
+    const isBase = path.startsWith('/base/');
+    const isCanvas = path.startsWith('/canvas/');
+    const kind = isGraph ? 'graph' : isNote ? 'note' : isImage ? 'image' : isBase ? 'base' : isCanvas ? 'canvas' : null;
     if (!kind) return false;
     if (navigationController) navigationController.abort();
     navigationController = new AbortController();
     content.classList.add('is-loading');
     try {
-      const encodedPath = path.replace(/^\/(note|image|base|canvas)\//, '');
-      const response = await fetch('/fragment/' + kind + '/' + encodedPath, { signal: navigationController.signal, cache: 'default' });
-      if (!response.ok) throw new Error('Unable to load note');
+      const encodedPath = isGraph ? '' : path.replace(/^\/(note|image|base|canvas)\//, '');
+      const fragmentUrl = isGraph ? '/fragment/graph' : '/fragment/' + kind + '/' + encodedPath;
+      const response = await fetch(fragmentUrl, { signal: navigationController.signal, cache: 'default' });
+      if (!response.ok) throw new Error('Unable to load view');
+      if (cleanupGraph) {
+        cleanupGraph();
+        cleanupGraph = null;
+      }
       content.innerHTML = await response.text();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
       const title = content.querySelector('.note-title')?.textContent || 'Vault';
       document.title = title + ' · VaultLite';
       applyWrap('right', getWrap('right'));
-      rightSidebar.sync();
+      if (mobileQuery.matches) rightSidebar.set(true, false);
+      else rightSidebar.sync();
       syncTocControls();
       setupToc();
       setupCanvas();
+      setupGraph();
       if (kind === 'note') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
@@ -1207,13 +1686,17 @@
       return false;
     }
   };
+  const openGraph = () => {
+    if (location.pathname === '/graph') return;
+    navigateNote('/graph', true);
+  };
   document.addEventListener('click', event => {
     const anchor = event.target.closest && event.target.closest('a[href]');
     if (!anchor || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || anchor.target) return;
     try {
       const target = new URL(anchor.href, location.href);
       const localHost = target.hostname === '127.0.0.1' || target.hostname === 'localhost' || target.hostname === '::1';
-      if (localHost && (target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || (target.pathname.startsWith('/file/') && target.pathname.toLowerCase().endsWith('.md')))) {
+      if (localHost && (target.pathname === '/graph' || target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || (target.pathname.startsWith('/file/') && target.pathname.toLowerCase().endsWith('.md')))) {
         event.preventDefault();
         navigateNote(target.href, true);
       }
@@ -1223,7 +1706,7 @@
     if (mobileQuery.matches && event.target.closest && event.target.closest('a.file')) leftSidebar.set(true);
   });
   window.addEventListener('popstate', () => {
-    if (location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/')) navigateNote(location.href, false);
+    if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/')) navigateNote(location.href, false);
     else location.reload();
   });
 
@@ -1246,6 +1729,7 @@
     { id: 'toggle-justify', title: 'Toggle justified text', keywords: 'justify alignment text layout paragraph', run: () => setJustify(!justifyText) },
     { id: 'choose-palette', title: 'Choose color palette', keywords: 'theme colors appearance', run: () => setPaletteMenu(paletteMenu.hidden) },
     { id: 'go-home', title: 'Go to vault home', keywords: 'start index home', run: () => { if (location.pathname !== '/') location.assign('/'); } },
+    { id: 'open-graph', title: 'Open graph view', keywords: 'links connections network notes graph', run: openGraph },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
@@ -1321,6 +1805,11 @@
   document.querySelectorAll('[data-command="open-command-palette"]').forEach(button => {
     const shortcut = formatShortcut(BINDINGS['open-command-palette'] || '');
     button.title = shortcut ? 'Open command palette (' + shortcut + ')' : 'Open command palette';
+    button.setAttribute('aria-label', button.title);
+  });
+  document.querySelectorAll('[data-command="open-graph"]').forEach(button => {
+    const shortcut = formatShortcut(BINDINGS['open-graph'] || '');
+    button.title = shortcut ? 'Open graph view (' + shortcut + ')' : 'Open graph view';
     button.setAttribute('aria-label', button.title);
   });
 
@@ -1480,12 +1969,16 @@
     const side = control.dataset.wrapControl;
     setWrap(side, !getWrap(side));
   });
-  mobileQuery.addEventListener('change', () => leftSidebar.sync());
+  mobileQuery.addEventListener('change', () => {
+    leftSidebar.sync();
+    rightSidebar.sync();
+  });
 
   /* Initial view ----------------------------------------------------------- */
 
   syncActiveFile();
   setupCanvas();
+  setupGraph();
   const initialNotePath = location.pathname.startsWith('/note/') ? location.pathname.slice('/note/'.length) :
     (location.pathname.startsWith('/file/') && location.pathname.toLowerCase().endsWith('.md') ? location.pathname.slice('/file/'.length) : null);
   if (initialNotePath) hydrateBacklinks(initialNotePath);

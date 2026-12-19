@@ -48,6 +48,7 @@ __CSS__
   <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
   <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v10h14V10"/></symbol>
+  <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="m7.3 6h9.4M6.2 8.2l4.6 7.6M17.8 8.2l-4.6 7.6"/></symbol>
 </svg>
 <script>
 (() => {
@@ -56,10 +57,10 @@ __CSS__
   if (theme === 'dark' || theme === 'light') root.dataset.theme = theme;
   const storedNav = localStorage.getItem('vaultlite-sidebar-hidden');
   const mobile = window.matchMedia('(max-width: 760px)').matches;
-  // The mobile navigator is a drawer, so it always starts closed. Desktop
-  // keeps the user's persisted sidebar preference.
+  // The mobile navigator and TOC are drawers, so they always start closed.
+  // Desktop keeps the user's persisted sidebar preferences.
   root.dataset.navHidden = String(mobile || storedNav === '1');
-  root.dataset.rightHidden = String(localStorage.getItem('vaultlite-right-sidebar-hidden') === '1');
+  root.dataset.rightHidden = String(mobile || localStorage.getItem('vaultlite-right-sidebar-hidden') === '1');
 })();
 </script>
 <div class="app">
@@ -76,6 +77,7 @@ __CSS__
     <button class="icon-button" id="font-smaller" type="button" title="Decrease note text size" aria-label="Decrease note text size"><svg class="icon" aria-hidden="true"><use href="#i-type-minus"/></svg></button>
     <button class="icon-button" id="font-larger" type="button" title="Increase note text size" aria-label="Increase note text size"><svg class="icon" aria-hidden="true"><use href="#i-type-plus"/></svg></button>
     <button class="icon-button" id="open-command-palette-nav" type="button" title="Open command palette (Ctrl+P)" aria-label="Open command palette" data-command="open-command-palette"><svg class="icon" aria-hidden="true"><use href="#i-command"/></svg></button>
+    <button class="icon-button" id="open-graph" type="button" title="Open graph view" aria-label="Open graph view" data-command="open-graph"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></button>
   </div>
   <div class="search-row">
     <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"/></svg>
@@ -106,6 +108,7 @@ __CSS__
   <div class="palette-help">Applies to headings, links, bold, italic, and strikethrough text.</div>
 </div>
 <div class="nav-backdrop" id="nav-backdrop" hidden></div>
+<div class="nav-backdrop" id="toc-backdrop" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <div class="command-overlay" id="command-palette" hidden>
   <div class="command-dialog" role="dialog" aria-modal="true" aria-labelledby="command-title">

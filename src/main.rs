@@ -7,6 +7,7 @@ use config::UiConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use pulldown_cmark::{html, Options, Parser};
 use regex::Regex;
+use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
@@ -158,9 +159,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 #[derive(Default)]
 struct VaultIndex {
     files: Vec<PathBuf>,
-    by_relative_path: HashMap<String, PathBuf>,
-    by_name: HashMap<String, Vec<PathBuf>>,
-    by_stem: HashMap<String, Vec<PathBuf>>,
+    // Store indices into `files` instead of cloning full paths into every map.
+    by_relative_path: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
+    by_stem: HashMap<String, Vec<usize>>,
 }
 
 impl VaultIndex {
@@ -189,20 +191,11 @@ impl VaultIndex {
                 .file_stem()
                 .map(|v| v.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            index
-                .by_relative_path
-                .insert(relative_key, canonical.clone());
-            index
-                .by_name
-                .entry(name_key)
-                .or_default()
-                .push(canonical.clone());
-            index
-                .by_stem
-                .entry(stem_key)
-                .or_default()
-                .push(canonical.clone());
+            let file_index = index.files.len();
             index.files.push(canonical);
+            index.by_relative_path.insert(relative_key, file_index);
+            index.by_name.entry(name_key).or_default().push(file_index);
+            index.by_stem.entry(stem_key).or_default().push(file_index);
         }
         index
     }
@@ -229,13 +222,24 @@ struct CachedFrontmatter {
     len: u64,
     modified: Option<SystemTime>,
     properties: Arc<Vec<(String, String)>>,
+    bytes: usize,
+}
+
+const FRONTMATTER_CACHE_LIMIT: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct FrontmatterCache {
+    entries: HashMap<PathBuf, CachedFrontmatter>,
+    oldest: VecDeque<PathBuf>,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct BacklinkIndexState {
     ready: bool,
-    by_target: HashMap<PathBuf, Vec<PathBuf>>,
-    by_source: HashMap<PathBuf, Vec<PathBuf>>,
+    by_target: HashMap<usize, Vec<usize>>,
+    by_source: HashMap<usize, Vec<usize>>,
+    graph_json: OnceLock<Arc<str>>,
 }
 
 struct AppState {
@@ -244,7 +248,7 @@ struct AppState {
     nav_html: String,
     index_page: Option<PathBuf>,
     note_cache: Mutex<NoteCache>,
-    frontmatter_cache: Mutex<HashMap<PathBuf, CachedFrontmatter>>,
+    frontmatter_cache: Mutex<FrontmatterCache>,
     backlinks: RwLock<BacklinkIndexState>,
     config_json: String,
     token: String,
@@ -269,7 +273,7 @@ fn session_token() -> String {
 }
 
 fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)> {
-    const CACHE_LIMIT: usize = 32 * 1024 * 1024;
+    const CACHE_LIMIT: usize = 8 * 1024 * 1024;
     let metadata = fs::metadata(path)?;
     let modified = metadata.modified().ok();
     let len = metadata.len();
@@ -345,11 +349,13 @@ fn clean_relative(base: &Path, target: &Path) -> Option<String> {
 
 fn find_case_insensitive(index: &VaultIndex, target: &str) -> Option<PathBuf> {
     let normalized_target = target.replace('\\', "/");
-    if let Some(found) = index
+    if let Some(&found) = index
         .by_relative_path
         .get(&normalized_target.to_lowercase())
     {
-        return Some(found.clone());
+        if let Some(path) = index.files.get(found) {
+            return Some(path.clone());
+        }
     }
     let target_name = Path::new(&normalized_target)
         .file_name()?
@@ -359,6 +365,7 @@ fn find_case_insensitive(index: &VaultIndex, target: &str) -> Option<PathBuf> {
         .by_name
         .get(&target_name)
         .and_then(|matches| matches.first())
+        .and_then(|&file_index| index.files.get(file_index))
         .cloned()
 }
 
@@ -383,9 +390,11 @@ fn resolve_file(root: &Path, from: &Path, target: &str, index: &VaultIndex) -> O
     let from_parent = from.parent().unwrap_or(Path::new(""));
     for base in [from_parent, Path::new("")] {
         if let Some(key) = clean_relative(base, target_path) {
-            if let Some(found) = index.by_relative_path.get(&key.to_lowercase()) {
-                if found.starts_with(root) {
-                    return Some(found.clone());
+            if let Some(&found) = index.by_relative_path.get(&key.to_lowercase()) {
+                if let Some(path) = index.files.get(found) {
+                    if path.starts_with(root) {
+                        return Some(path.clone());
+                    }
                 }
             }
         }
@@ -485,8 +494,16 @@ fn resolve_embed_target(
     } else {
         requested_parent
     };
-    let matches = index.by_stem.get(&requested_name)?;
-    let same_folder = matches.iter().find(|candidate| {
+    let matches: Vec<&PathBuf> = index
+        .by_stem
+        .get(&requested_name)?
+        .iter()
+        .filter_map(|&file_index| index.files.get(file_index))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let same_folder = matches.iter().copied().find(|candidate| {
         let relative = candidate.strip_prefix(root).unwrap_or(candidate);
         relative
             .parent()
@@ -499,12 +516,13 @@ fn resolve_embed_target(
         .and_then(|candidate| {
             matches
                 .iter()
+                .copied()
                 .find(|path| is_image(path) && path.parent() == candidate.parent())
                 .cloned()
         })
         .or_else(|| same_folder.cloned())
-        .or_else(|| matches.iter().find(|path| is_image(path)).cloned())
-        .or_else(|| matches.first().cloned())
+        .or_else(|| matches.iter().copied().find(|path| is_image(path)).cloned())
+        .or_else(|| matches.first().copied().cloned())
 }
 
 fn resolve_wiki_target(
@@ -516,16 +534,24 @@ fn resolve_wiki_target(
     resolve_markdown_target(root, from, target, index)
 }
 
+fn index_of_path(root: &Path, index: &VaultIndex, path: &Path) -> Option<usize> {
+    let relative = path.strip_prefix(root).ok()?;
+    index
+        .by_relative_path
+        .get(&normalized_rel(relative).to_lowercase())
+        .copied()
+}
+
 fn build_backlink_index(
     root: &Path,
     index: &VaultIndex,
-) -> (
-    HashMap<PathBuf, Vec<PathBuf>>,
-    HashMap<PathBuf, Vec<PathBuf>>,
-) {
-    let mut by_target: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    let mut by_source: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for source_path in index.files.iter().filter(|path| is_markdown(path)) {
+) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
+    let mut by_target: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_source: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (source_index, source_path) in index.files.iter().enumerate() {
+        if !is_markdown(source_path) {
+            continue;
+        }
         let Ok(source) = fs::read_to_string(source_path) else {
             continue;
         };
@@ -543,8 +569,12 @@ fn build_backlink_index(
                 continue;
             }
             if let Some(target_path) = resolve_wiki_target(root, relative_source, target, index) {
-                if is_markdown(&target_path) && target_path.as_path() != source_path.as_path() {
-                    targets_from_note.insert(target_path);
+                if is_markdown(&target_path) {
+                    if let Some(target_index) = index_of_path(root, index, &target_path) {
+                        if target_index != source_index {
+                            targets_from_note.insert(target_index);
+                        }
+                    }
                 }
             }
         }
@@ -563,35 +593,101 @@ fn build_backlink_index(
                 continue;
             }
             if let Some(target_path) = resolve_file(root, relative_source, &target, index) {
-                if is_markdown(&target_path) && target_path.as_path() != source_path.as_path() {
-                    targets_from_note.insert(target_path);
+                if is_markdown(&target_path) {
+                    if let Some(target_index) = index_of_path(root, index, &target_path) {
+                        if target_index != source_index {
+                            targets_from_note.insert(target_index);
+                        }
+                    }
                 }
             }
         }
 
-        let mut targets: Vec<PathBuf> = targets_from_note.into_iter().collect();
-        targets.sort();
-        for target_path in &targets {
+        let mut targets: Vec<usize> = targets_from_note.into_iter().collect();
+        targets.sort_unstable();
+        for &target_index in &targets {
             by_target
-                .entry(target_path.clone())
+                .entry(target_index)
                 .or_default()
-                .push(source_path.clone());
+                .push(source_index);
         }
-        by_source.insert(source_path.clone(), targets);
+        if !targets.is_empty() {
+            by_source.insert(source_index, targets);
+        }
     }
     for sources in by_target.values_mut() {
-        sources.sort();
+        sources.sort_unstable();
         sources.dedup();
     }
     (by_target, by_source)
 }
 
-fn render_link_list(root: &Path, links: &[PathBuf], empty: &str) -> String {
+fn build_graph_json(
+    root: &Path,
+    index: &VaultIndex,
+    by_source: &HashMap<usize, Vec<usize>>,
+) -> Arc<str> {
+    let markdown_indices: Vec<usize> = index
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| is_markdown(path))
+        .map(|(file_index, _)| file_index)
+        .collect();
+    let mut node_ids = HashMap::with_capacity(markdown_indices.len());
+    for (node_id, &file_index) in markdown_indices.iter().enumerate() {
+        node_ids.insert(file_index, node_id);
+    }
+
+    let mut output = String::with_capacity(markdown_indices.len() * 96);
+    output.push_str("{\"nodes\":[");
+    for (node_id, &file_index) in markdown_indices.iter().enumerate() {
+        let path = &index.files[file_index];
+        let relative = path
+            .strip_prefix(root)
+            .map(normalized_rel)
+            .unwrap_or_default();
+        let title = path.file_stem().unwrap_or_default().to_string_lossy();
+        if node_id > 0 {
+            output.push(',');
+        }
+        let _ = write!(
+            output,
+            "{{\"title\":\"{}\",\"path\":\"{}\"}}",
+            config::json_escape(&title),
+            config::json_escape(&relative)
+        );
+    }
+    output.push_str("],\"links\":[");
+    let mut first_link = true;
+    for (source_node, &source_file_index) in markdown_indices.iter().enumerate() {
+        let Some(targets) = by_source.get(&source_file_index) else {
+            continue;
+        };
+        for &target_file_index in targets {
+            let Some(&target_node) = node_ids.get(&target_file_index) else {
+                continue;
+            };
+            if !first_link {
+                output.push(',');
+            }
+            first_link = false;
+            let _ = write!(output, "[{},{}]", source_node, target_node);
+        }
+    }
+    output.push_str("]}");
+    output.into()
+}
+
+fn render_link_list(root: &Path, index: &VaultIndex, links: &[usize], empty: &str) -> String {
     if links.is_empty() {
         return format!("<span class=\"muted\">{}</span>", empty);
     }
     let mut output = String::from("<div class=\"backlink-list\">");
-    for path in links {
+    for file_index in links {
+        let Some(path) = index.files.get(*file_index) else {
+            continue;
+        };
         let relative = path
             .strip_prefix(root)
             .map(normalized_rel)
@@ -609,11 +705,16 @@ fn render_link_list(root: &Path, links: &[PathBuf], empty: &str) -> String {
     output
 }
 
-fn render_backlinks(root: &Path, backlinks: &[PathBuf], outgoing: &[PathBuf]) -> String {
+fn render_backlinks(
+    root: &Path,
+    index: &VaultIndex,
+    backlinks: &[usize],
+    outgoing: &[usize],
+) -> String {
     format!(
         "<section id=\"backlinks\" class=\"backlinks\"><table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td>{}</td><td>{}</td></tr></tbody></table></section>",
-        render_link_list(root, backlinks, "No backlinks"),
-        render_link_list(root, outgoing, "No outgoing links")
+        render_link_list(root, index, backlinks, "No backlinks"),
+        render_link_list(root, index, outgoing, "No outgoing links")
     )
 }
 
@@ -1495,27 +1596,50 @@ fn frontmatter_properties(path: &Path) -> Vec<(String, String)> {
 
 fn cached_frontmatter(
     path: &Path,
-    cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
+    cache: &Mutex<FrontmatterCache>,
     len: u64,
     modified: Option<SystemTime>,
 ) -> Arc<Vec<(String, String)>> {
-    if let Ok(entries) = cache.lock() {
-        if let Some(entry) = entries.get(path) {
+    if let Ok(cache) = cache.lock() {
+        if let Some(entry) = cache.entries.get(path) {
             if entry.len == len && entry.modified == modified {
                 return entry.properties.clone();
             }
         }
     }
     let properties = Arc::new(frontmatter_properties(path));
-    if let Ok(mut entries) = cache.lock() {
-        entries.insert(
-            path.to_path_buf(),
-            CachedFrontmatter {
-                len,
-                modified,
-                properties: properties.clone(),
-            },
-        );
+    let size = path.as_os_str().len()
+        + properties
+            .iter()
+            .map(|(key, value)| key.len() + value.len() + 32)
+            .sum::<usize>()
+        + 64;
+    if size <= FRONTMATTER_CACHE_LIMIT {
+        if let Ok(mut cache) = cache.lock() {
+            if let Some(previous) = cache.entries.remove(path) {
+                cache.bytes = cache.bytes.saturating_sub(previous.bytes);
+                cache.oldest.retain(|candidate| candidate != path);
+            }
+            while cache.bytes.saturating_add(size) > FRONTMATTER_CACHE_LIMIT {
+                let Some(oldest) = cache.oldest.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = cache.entries.remove(&oldest) {
+                    cache.bytes = cache.bytes.saturating_sub(evicted.bytes);
+                }
+            }
+            cache.bytes = cache.bytes.saturating_add(size);
+            cache.oldest.push_back(path.to_path_buf());
+            cache.entries.insert(
+                path.to_path_buf(),
+                CachedFrontmatter {
+                    len,
+                    modified,
+                    properties: properties.clone(),
+                    bytes: size,
+                },
+            );
+        }
     }
     properties
 }
@@ -1575,11 +1699,7 @@ impl<'a> BaseFile<'a> {
         }
     }
 
-    fn property(
-        &mut self,
-        field: &str,
-        cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
-    ) -> String {
+    fn property(&mut self, field: &str, cache: &Mutex<FrontmatterCache>) -> String {
         match field.trim() {
             "file.name" => self.label.clone(),
             "file.path" => self.relative.clone(),
@@ -1607,11 +1727,7 @@ impl<'a> BaseFile<'a> {
         }
     }
 
-    fn frontmatter(
-        &mut self,
-        wanted: &str,
-        cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
-    ) -> String {
+    fn frontmatter(&mut self, wanted: &str, cache: &Mutex<FrontmatterCache>) -> String {
         if !is_markdown(self.path) {
             return String::new();
         }
@@ -1798,6 +1914,12 @@ fn render_canvas(root: &Path, path: &Path) -> String {
             encoded
         ),
     )
+}
+
+/// Graph view shell. Nodes and links arrive as compact cached JSON from
+/// `/graph-data` and are laid out and drawn client-side on a single canvas.
+fn render_graph() -> String {
+    "<div class=\"layout single graph-layout\"><main><h1 class=\"note-title\">Graph</h1><div class=\"graph-host\" id=\"graph-host\" data-graph-url=\"/graph-data\"><div class=\"graph-status\">Loading graph…</div></div></main></div>".into()
 }
 
 /// Symbol identifiers from the inline SVG sprite in `assets/page.html`.
@@ -2286,11 +2408,45 @@ fn respond(request: tiny_http::Request, state: &AppState) {
                 "text/html; charset=utf-8",
             ),
             Ok(index) => {
-                let sources = index.by_target.get(&path).map(Vec::as_slice).unwrap_or(&[]);
-                let outgoing = index.by_source.get(&path).map(Vec::as_slice).unwrap_or(&[]);
-                send_html(request, render_backlinks(&state.root, sources, outgoing));
+                let file_index = index_of_path(&state.root, &state.index, &path);
+                let sources = file_index
+                    .and_then(|file_index| index.by_target.get(&file_index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let outgoing = file_index
+                    .and_then(|file_index| index.by_source.get(&file_index))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                send_html(
+                    request,
+                    render_backlinks(&state.root, &state.index, sources, outgoing),
+                );
             }
             Err(_) => send_error(request, 500, "Unable to read backlink index"),
+        }
+        return;
+    }
+
+    if url == "/graph-data" {
+        match state.backlinks.read() {
+            Ok(index) if !index.ready => send_text(
+                request,
+                202,
+                "Preparing graph".into(),
+                "text/plain; charset=utf-8",
+            ),
+            Ok(index) => {
+                let graph_json = index
+                    .graph_json
+                    .get_or_init(|| build_graph_json(&state.root, &state.index, &index.by_source));
+                send_shared_text(
+                    request,
+                    200,
+                    Arc::clone(graph_json),
+                    "application/json; charset=utf-8",
+                );
+            }
+            Err(_) => send_error(request, 500, "Unable to read graph index"),
         }
         return;
     }
@@ -2311,8 +2467,12 @@ fn respond(request: tiny_http::Request, state: &AppState) {
     }
 
     // Fragment responses preserve the app shell and are used for quick in-page
-    // navigation among notes, images, Bases views, and canvases.
+    // navigation among notes, images, Bases views, canvases, and the graph.
     if let Some(fragment_route) = url.strip_prefix("/fragment/") {
+        if fragment_route == "graph" {
+            send_html(request, render_graph());
+            return;
+        }
         let Some((kind, encoded_path)) = fragment_route.split_once('/') else {
             send_not_found(request);
             return;
@@ -2359,6 +2519,11 @@ fn respond(request: tiny_http::Request, state: &AppState) {
         } else {
             send_file(request, &path, is_image(&path) || is_pdf(&path));
         }
+        return;
+    }
+
+    if url == "/graph" {
+        send_page(request, state, "Graph", &render_graph());
         return;
     }
 
@@ -2567,7 +2732,7 @@ fn run_cli() {
         nav_html,
         index_page: index,
         note_cache: Mutex::new(NoteCache::default()),
-        frontmatter_cache: Mutex::new(HashMap::new()),
+        frontmatter_cache: Mutex::new(FrontmatterCache::default()),
         backlinks: RwLock::new(BacklinkIndexState::default()),
         config_json,
         token,
@@ -2637,6 +2802,7 @@ fn start_server_for_vault(
     vault: &Path,
     index_page: Option<&str>,
     allow_lan: bool,
+    port: u16,
 ) -> Result<RunningServer, String> {
     let root = vault
         .canonicalize()
@@ -2674,7 +2840,7 @@ fn start_server_for_vault(
         nav_html,
         index_page: index,
         note_cache: Mutex::new(NoteCache::default()),
-        frontmatter_cache: Mutex::new(HashMap::new()),
+        frontmatter_cache: Mutex::new(FrontmatterCache::default()),
         backlinks: RwLock::new(BacklinkIndexState::default()),
         config_json,
         token,
@@ -2690,8 +2856,8 @@ fn start_server_for_vault(
         }
     });
 
-    // Bind port zero to let the OS choose a free localhost port.
-    let (server, bound_port, lan_ip) = bind_local_server(0, allow_lan)?;
+    // Bind the requested port; zero lets the OS choose a free port.
+    let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan)?;
     let url = format!("http://127.0.0.1:{}/", bound_port);
     let lan_url = lan_ip.map(|ip| lan_url(ip, bound_port));
     let stop = Arc::new(AtomicBool::new(false));
@@ -2722,7 +2888,21 @@ fn preferences_path() -> PathBuf {
 }
 
 fn is_valid_vault(path: &Path) -> bool {
-    path.is_dir() && path.join(".obsidian").is_dir()
+    path.is_dir()
+}
+
+fn is_obsidian_vault(path: &Path) -> bool {
+    path.join(".obsidian").is_dir()
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<u16>()
+        .map_err(|_| "Port must be a number between 0 and 65535 (0 picks a free port).".into())
 }
 
 #[derive(Default)]
@@ -2808,6 +2988,7 @@ impl LauncherPreferences {
 struct VaultLiteDesktop {
     vault: Option<PathBuf>,
     homepage: String,
+    port: String,
     allow_lan: bool,
     server: Option<RunningServer>,
     status: String,
@@ -2821,6 +3002,7 @@ impl Default for VaultLiteDesktop {
         Self {
             vault,
             homepage,
+            port: "0".into(),
             allow_lan: false,
             server: None,
             status: "Choose an Obsidian vault or select a recent one.".into(),
@@ -2841,13 +3023,31 @@ impl VaultLiteDesktop {
             tinyfiledialogs::select_folder_dialog("Select Obsidian vault folder", start)
         {
             let path = PathBuf::from(selected);
-            if is_valid_vault(&path) {
-                self.vault = Some(path.clone());
-                self.preferences.remember_vault(path);
-                self.status = "Vault selected. Start the server when ready.".into();
-            } else {
-                self.status = "This folder is not an Obsidian vault: it does not contain a .obsidian folder. It was not added to Recent vaults.".into();
+            if !is_valid_vault(&path) {
+                self.status = "Selected path is not a folder.".into();
+                return;
             }
+            let obsidian_vault = is_obsidian_vault(&path);
+            if !obsidian_vault {
+                let choice = tinyfiledialogs::message_box_ok_cancel(
+                    "Folder is not an Obsidian vault",
+                    "This folder does not contain an .obsidian folder.\n\nVaultLite can still browse Markdown and other files in it, but it may not be an Obsidian vault. Are you sure you want to use this folder?",
+                    tinyfiledialogs::MessageBoxIcon::Warning,
+                    tinyfiledialogs::OkCancel::Cancel,
+                );
+                if choice != tinyfiledialogs::OkCancel::Ok {
+                    self.status =
+                        "Folder was not added because it is not an Obsidian vault.".into();
+                    return;
+                }
+            }
+            self.vault = Some(path.clone());
+            self.preferences.remember_vault(path);
+            self.status = if obsidian_vault {
+                "Vault selected. Start the server when ready.".into()
+            } else {
+                "Folder selected without an .obsidian folder. Start the server when ready.".into()
+            };
         }
     }
     fn choose_homepage(&mut self) {
@@ -2926,6 +3126,17 @@ impl eframe::App for VaultLiteDesktop {
                 });
             }
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label("Port");
+                ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut self.port)
+                        .desired_width(90.0)
+                        .hint_text("0"),
+                );
+                ui.label(egui::RichText::new("0 = automatic").small().weak());
+            });
+            ui.add_space(10.0);
             ui.add_enabled(
                 !running,
                 egui::Checkbox::new(&mut self.allow_lan, "Allow LAN access (0.0.0.0)"),
@@ -2943,17 +3154,22 @@ impl eframe::App for VaultLiteDesktop {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running && self.vault.is_some(), egui::Button::new("▶  Start server")).clicked() {
                     if let Some(vault) = self.vault.as_ref() {
-                        self.preferences.remember_vault(vault.clone());
-                        self.preferences.remember_homepage(self.homepage.clone());
-                        match start_server_for_vault(vault, Some(&self.homepage), self.allow_lan) {
-                            Ok(server) => {
-                                open_default_browser(&server.url);
-                                self.status = match &server.lan_url {
-                                    Some(link) => format!("Running at {} · LAN link: {}", server.url, link),
-                                    None if self.allow_lan => format!("Running at {} · LAN enabled, but no LAN IP was detected", server.url),
-                                    None => format!("Running at {}", server.url),
-                                };
-                                self.server = Some(server);
+                        match parse_port(&self.port) {
+                            Ok(port) => {
+                                self.preferences.remember_vault(vault.clone());
+                                self.preferences.remember_homepage(self.homepage.clone());
+                                match start_server_for_vault(vault, Some(&self.homepage), self.allow_lan, port) {
+                                    Ok(server) => {
+                                        open_default_browser(&server.url);
+                                        self.status = match &server.lan_url {
+                                            Some(link) => format!("Running at {} · LAN link: {}", server.url, link),
+                                            None if self.allow_lan => format!("Running at {} · LAN enabled, but no LAN IP was detected", server.url),
+                                            None => format!("Running at {}", server.url),
+                                        };
+                                        self.server = Some(server);
+                                    }
+                                    Err(error) => self.status = error,
+                                }
                             }
                             Err(error) => self.status = error,
                         }
@@ -2983,8 +3199,8 @@ impl eframe::App for VaultLiteDesktop {
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 480.0])
-            .with_min_inner_size([520.0, 400.0]),
+            .with_inner_size([620.0, 540.0])
+            .with_min_inner_size([520.0, 460.0]),
         ..Default::default()
     };
     if let Err(error) = eframe::run_native(
@@ -3106,6 +3322,16 @@ mod page_tests {
     }
 
     #[test]
+    fn parse_port_accepts_auto_and_valid_ports() {
+        assert_eq!(parse_port("").unwrap(), 0);
+        assert_eq!(parse_port(" 0 ").unwrap(), 0);
+        assert_eq!(parse_port("8080").unwrap(), 8080);
+        assert_eq!(parse_port("65535").unwrap(), 65535);
+        assert!(parse_port("65536").is_err());
+        assert!(parse_port("http").is_err());
+    }
+
+    #[test]
     fn lan_url_uses_device_ip_and_port() {
         use std::net::{Ipv4Addr, Ipv6Addr};
         assert_eq!(
@@ -3116,6 +3342,62 @@ mod page_tests {
             lan_url(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
             "http://[::1]:8080/"
         );
+    }
+
+    #[test]
+    fn backlink_index_resolves_links_via_file_indices() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultlite-backlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("A.md"), "See [[B]].\n").unwrap();
+        fs::write(dir.join("B.md"), "See [C](C.md).\n").unwrap();
+        fs::write(dir.join("C.md"), "# C\n").unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let (by_target, by_source) = build_backlink_index(&root, &index);
+        let a = index_of_path(&root, &index, &root.join("A.md")).unwrap();
+        let b = index_of_path(&root, &index, &root.join("B.md")).unwrap();
+        let c = index_of_path(&root, &index, &root.join("C.md")).unwrap();
+
+        assert_eq!(by_source.get(&a), Some(&vec![b]));
+        assert_eq!(by_target.get(&b), Some(&vec![a]));
+        assert_eq!(by_source.get(&b), Some(&vec![c]));
+        assert_eq!(by_target.get(&c), Some(&vec![b]));
+
+        let html = render_backlinks(
+            &root,
+            &index,
+            by_target.get(&b).map(Vec::as_slice).unwrap_or(&[]),
+            by_source.get(&b).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        assert!(html.contains("href=\"/note/A%2Emd\""));
+        assert!(html.contains("href=\"/note/C%2Emd\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graph_json_lists_markdown_nodes_and_links() {
+        let dir = std::env::temp_dir().join(format!("vaultlite-graph-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("A.md"), "[[B]] and [[C]]\n").unwrap();
+        fs::write(dir.join("B.md"), "[C](C.md)\n").unwrap();
+        fs::write(dir.join("C.md"), "# C\n").unwrap();
+        fs::write(dir.join("D.md"), "# D isolated\n").unwrap();
+        fs::write(dir.join("image.png"), [0u8; 4]).unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let (_, by_source) = build_backlink_index(&root, &index);
+        let json = build_graph_json(&root, &index, &by_source);
+
+        assert!(json.contains("{\"title\":\"A\",\"path\":\"A.md\"}"));
+        assert!(json.contains("{\"title\":\"D\",\"path\":\"D.md\"}"));
+        assert!(!json.contains("image.png"));
+        assert!(json.contains("\"links\":[[0,1],[0,2],[1,2]]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
