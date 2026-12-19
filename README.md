@@ -56,14 +56,14 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### Notes and links
 
 - Renders CommonMark Markdown, including tables, strikethrough, task lists, and footnotes.
-- Supports Obsidian wiki links: `[[Note]]`, `[[folder/Note]]`, and `[[Note|Alias]]`.
+- Supports Obsidian wiki links: `[[Note]]`, `[[folder/Note]]`, `[[Note|Alias]]`, heading links such as `[[Note#Heading]]` and `[[#Heading]]`, and normalized heading anchors (spaces/Unicode become matching slug ids).
 - Resolves wiki links relative to the current note first, then relative to the vault. A case-insensitive filename fallback is also supported.
 - Opens `[[document.pdf]]` in a new browser tab. PDF responses are served inline so the browser's PDF viewer can display them.
 - Resolves other local file links within the vault. Image links open in the VaultLite reading pane.
 - Supports Markdown image and file links relative to the current note, including destinations with spaces, angle-bracket destinations, and optional Markdown link titles.
 - Supports image embeds such as `![[image.png]]`, `![[image.png|Alt text]]`, and width hints such as `![[image.png|320]]`.
 - Resolves extensionless image embeds by attachment filename stem, including dotted titles such as `1.04) Wudu (Ablution)`.
-- Supports note embeds with `![[Note]]` and `![[Note.md]]`. Embedded notes render inline as Markdown and include a control for opening the source note.
+- Supports note embeds with `![[Note]]` and `![[Note.md]]`, plus heading-section embeds such as `![[Note#Heading]]` (only that section, including nested subheadings, is rendered). Embedded notes render inline as Markdown and include a control for opening the source note.
 - Detects direct and indirect recursive note embeds and displays a **Recursive embed stopped** notice instead of entering an infinite loop. Depth and total-size limits protect against very large embed graphs.
 - Re-renders embedded notes on each request so edits to their source files appear immediately.
 
@@ -86,12 +86,12 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Clicking a TOC heading scrolls it to the top and expands its subheadings. Collapsing and reopening a section reveals the next heading level.
 - Keeps the TOC and file navigator in separate, full-height sidebars. Both sidebars can be resized independently.
 - Provides a toolbar control to collapse all TOC headings to level 1.
-- Displays inbound backlinks and outgoing note links in a two-column section at the bottom of each note.
+- Displays inbound backlinks and outgoing links in a two-column section at the bottom of notes and image views. Links to images, PDFs, canvases, Bases, and other media are included too.
 
 ### Graph view
 
 - Opens an interactive vault link graph from the toolbar, the **Open graph view** command, or `Alt+G`.
-- Shows every Markdown note as a node (including isolated notes) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
+- Shows every indexed vault file as a node (notes, images, PDFs, canvases, Bases, and other attachments, including isolated files) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
 - Drawn on a single canvas with a spatial-grid force layout that stops once stable, pan/zoom around the cursor, draggable nodes, search highlighting, **Fit**, **Reheat**, and click-to-open-note navigation.
 - Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
 - Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its direct incoming/outgoing links (up to 80 neighbors) as a lightweight radial canvas with wheel zoom (up to 16×), drag-to-pan, **Fit**, hover labels, and click-to-open; the selection persists across views.
@@ -342,7 +342,7 @@ VaultLite is designed to be a lightweight local viewer, not a complete Obsidian 
 - Obsidian plugins
 - Dataview
 - Full Obsidian Bases expression evaluation, including filters, formulas, grouping, and sorting
-- Graph features
+- Advanced graph controls such as filters, groups, and force-tuning sliders
 - Live reload
 
 The vault directory index is built at startup. Restart VaultLite after adding or renaming files so the navigator and link index can be refreshed.

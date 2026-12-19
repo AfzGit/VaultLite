@@ -740,7 +740,9 @@
     const token = ++backlinkLoadToken;
     const container = document.getElementById('backlinks');
     if (!container) return;
-    const route = '/backlinks/' + encodedPath;
+    const targetPath = encodedPath || container.dataset.notePath;
+    if (!targetPath) return;
+    const route = '/backlinks/' + targetPath;
     for (let attempt = 0; attempt < 90; attempt++) {
       try {
         const response = await fetch(route, { cache: 'no-store' });
@@ -1173,7 +1175,21 @@
   /* Graph view ------------------------------------------------------------- */
 
   let cleanupGraph = null;
-  const graphHref = path => '/note/' + String(path).split('/').map(encodeURIComponent).join('/');
+  const graphRoute = path => {
+    const name = String(path);
+    const extension = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+    if (extension === 'md') return 'note';
+    if (extension === 'base') return 'base';
+    if (extension === 'canvas') return 'canvas';
+    if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'bmp', 'ico', 'tif', 'tiff'].includes(extension)) return 'image';
+    return 'file';
+  };
+  const graphHref = path => '/' + graphRoute(path) + '/' + String(path).split('/').map(encodeURIComponent).join('/');
+  const openGraphNode = path => {
+    const href = graphHref(path);
+    if (graphRoute(path) === 'file') window.open(href, '_blank', 'noopener');
+    else navigateNote(href, true);
+  };
 
   const renderGraphView = (host, data) => {
     const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
@@ -1231,7 +1247,7 @@
     toolbar.className = 'graph-toolbar';
     const stats = document.createElement('span');
     stats.className = 'graph-stats';
-    stats.textContent = `${nodes.length} ${nodes.length === 1 ? 'note' : 'notes'} · ${links.length} ${links.length === 1 ? 'link' : 'links'}`;
+    stats.textContent = `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · ${links.length} ${links.length === 1 ? 'link' : 'links'}`;
     const search = document.createElement('input');
     search.type = 'search';
     search.placeholder = 'Find a note in the graph…';
@@ -1607,7 +1623,7 @@
         dragging = -1;
         if (event.type === 'pointerup' && !dragMoved) {
           const node = nodes[openIndex];
-          if (node) navigateNote(graphHref(node.path), true);
+          if (node) openGraphNode(node.path);
         }
       }
       if (panning) {
@@ -1907,7 +1923,7 @@
       if (!pointerActive) return;
       if (event.type === 'pointerup' && !dragMoved && pointerNode >= 0) {
         const node = nodes[pointerNode];
-        if (node) navigateNote(graphHref(node.path), true);
+        if (node) openGraphNode(node.path);
       }
       pointerActive = false;
       pointerNode = -1;
@@ -2268,7 +2284,7 @@
       setupGraph();
       setupLocalGraph();
       syncEditModeButtons();
-      if (kind === 'note') hydrateBacklinks(encodedPath);
+      if (kind === 'note' || kind === 'image') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
         const id = decodeURIComponent(target.hash.slice(1));
@@ -2584,7 +2600,6 @@
   setupGraph();
   setupLocalGraph();
   syncEditModeButtons();
-  const initialNotePath = location.pathname.startsWith('/note/') ? location.pathname.slice('/note/'.length) :
-    (location.pathname.startsWith('/file/') && location.pathname.toLowerCase().endsWith('.md') ? location.pathname.slice('/file/'.length) : null);
-  if (initialNotePath) hydrateBacklinks(initialNotePath);
+  const initialBacklinks = document.getElementById('backlinks');
+  if (initialBacklinks) hydrateBacklinks(initialBacklinks.dataset.notePath || null);
 })();

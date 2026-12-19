@@ -131,7 +131,8 @@ When adding a new file type, update the `is_*` helpers, `content_type`,
 
 `build_backlink_index` scans Markdown notes and records source→target and
 target→source maps keyed by compact indices into `VaultIndex::files` rather than
-cloned paths. It runs on a background thread at startup; while `ready == false`,
+cloned paths. Targets include all indexed vault files (Markdown, images, PDFs,
+canvases, Bases, and other attachments), not only notes. It runs on a background thread at startup; while `ready == false`,
 the `/backlinks/` route returns `202` and the client keeps polling (see
 `hydrateBacklinks`). The index is rebuilt on a timer/trigger rather than
 incrementally, so new links can take a moment to appear. `build_graph_json`
@@ -147,9 +148,12 @@ until viewed and are then served as shared `Arc<str>` JSON.
    body and renders a compact property list.
 2. **Wikilinks and embeds** — `rewrite_wikilinks` replaces `[[target]]` with
    anchors and `![[target]]` with either an image/attachment or an embedded note.
-   Markdown embeds are rendered immediately but represented in the output by a
-   unique token (`EmbedScope::token`). Embedded headings therefore do not appear
-   in the outer table of contents.
+   Heading links normalize `#Heading` fragments to slug ids; heading embeds use
+   `extract_heading_section` to render only the matched heading through its
+   nested subheadings. Markdown embeds are represented by a token
+   (`EmbedScope::token`) and substituted after the surrounding Markdown renders,
+   so embedded headings do not appear in the outer TOC and raw HTML cannot
+   swallow following lines.
 3. **Markdown path rewriting** — `rewrite_markdown_paths` resolves relative
    image and file links without breaking ordinary web links.
 4. **Markdown rendering** — `render_markdown_fragment` uses `pulldown-cmark`

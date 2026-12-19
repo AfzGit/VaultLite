@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Fix Obsidian heading syntax: `![[Note#Heading]]` now embeds only that heading section (including nested subheadings), `[[Note#Heading]]` and `[[#Heading]]` links use slug anchors with readable labels, and Markdown `#Heading` fragments normalize to matching anchor ids.
+- Include images, PDFs, canvases, Bases, and other media in backlink/outgoing lists, full graph nodes/edges, local graphs, and image-view backlinks; graph node clicks route by file type.
+
 ## [1.0.1] - 2026-12-19
 
 - Add optional raw Markdown edit mode: toggle from the right-sidebar pencil button, **Toggle edit mode** palette command, or `Alt+E`; edit in the reading pane with Save/Cancel, `Ctrl/Cmd+S` save, `Escape` cancel, cache invalidation, and background backlink/graph refresh via token-protected loopback-only `POST /api/note/<path>`.

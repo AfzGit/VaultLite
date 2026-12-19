@@ -569,11 +569,9 @@ fn build_backlink_index(
                 continue;
             }
             if let Some(target_path) = resolve_wiki_target(root, relative_source, target, index) {
-                if is_markdown(&target_path) {
-                    if let Some(target_index) = index_of_path(root, index, &target_path) {
-                        if target_index != source_index {
-                            targets_from_note.insert(target_index);
-                        }
+                if let Some(target_index) = index_of_path(root, index, &target_path) {
+                    if target_index != source_index {
+                        targets_from_note.insert(target_index);
                     }
                 }
             }
@@ -593,11 +591,9 @@ fn build_backlink_index(
                 continue;
             }
             if let Some(target_path) = resolve_file(root, relative_source, &target, index) {
-                if is_markdown(&target_path) {
-                    if let Some(target_index) = index_of_path(root, index, &target_path) {
-                        if target_index != source_index {
-                            targets_from_note.insert(target_index);
-                        }
+                if let Some(target_index) = index_of_path(root, index, &target_path) {
+                    if target_index != source_index {
+                        targets_from_note.insert(target_index);
                     }
                 }
             }
@@ -627,40 +623,23 @@ fn build_graph_json(
     index: &VaultIndex,
     by_source: &HashMap<usize, Vec<usize>>,
 ) -> Arc<str> {
-    let markdown_indices: Vec<usize> = index
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| is_markdown(path))
-        .map(|(file_index, _)| file_index)
-        .collect();
-    let mut node_ids = HashMap::with_capacity(markdown_indices.len());
-    for (node_id, &file_index) in markdown_indices.iter().enumerate() {
+    let file_indices: Vec<usize> = (0..index.files.len()).collect();
+    let mut node_ids = HashMap::with_capacity(file_indices.len());
+    for (node_id, &file_index) in file_indices.iter().enumerate() {
         node_ids.insert(file_index, node_id);
     }
 
-    let mut output = String::with_capacity(markdown_indices.len() * 96);
+    let mut output = String::with_capacity(file_indices.len() * 96);
     output.push_str("{\"nodes\":[");
-    for (node_id, &file_index) in markdown_indices.iter().enumerate() {
-        let path = &index.files[file_index];
-        let relative = path
-            .strip_prefix(root)
-            .map(normalized_rel)
-            .unwrap_or_default();
-        let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    for (node_id, &file_index) in file_indices.iter().enumerate() {
         if node_id > 0 {
             output.push(',');
         }
-        let _ = write!(
-            output,
-            "{{\"title\":\"{}\",\"path\":\"{}\"}}",
-            config::json_escape(&title),
-            config::json_escape(&relative)
-        );
+        write_graph_node(&mut output, &index.files[file_index], root);
     }
     output.push_str("],\"links\":[");
     let mut first_link = true;
-    for (source_node, &source_file_index) in markdown_indices.iter().enumerate() {
+    for (source_node, &source_file_index) in file_indices.iter().enumerate() {
         let Some(targets) = by_source.get(&source_file_index) else {
             continue;
         };
@@ -686,7 +665,17 @@ fn write_graph_node(output: &mut String, path: &Path, root: &Path) {
         .strip_prefix(root)
         .map(normalized_rel)
         .unwrap_or_default();
-    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    let title = if is_markdown(path) {
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
     let _ = write!(
         output,
         "{{\"title\":\"{}\",\"path\":\"{}\"}}",
@@ -783,16 +772,47 @@ fn render_link_list(root: &Path, index: &VaultIndex, links: &[usize], empty: &st
             .map(normalized_rel)
             .unwrap_or_default();
         let encoded = url_path(&relative);
-        let label = path.file_stem().unwrap_or_default().to_string_lossy();
+        let label = if is_markdown(path) {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let target_attr = if is_pdf(path) {
+            " target=\"_blank\" rel=\"noopener\""
+        } else {
+            ""
+        };
         output.push_str(&format!(
-            "<a class=\"backlink-item\" href=\"/note/{}\" title=\"Open {}\">{}</a>",
+            "<a class=\"backlink-item\" href=\"/{}/{}\"{} title=\"Open {}\">{}</a>",
+            content_route(path),
             encoded,
+            target_attr,
             esc(&label),
             esc(&label)
         ));
     }
     output.push_str("</div>");
     output
+}
+
+fn content_route(path: &Path) -> &'static str {
+    if is_markdown(path) {
+        "note"
+    } else if is_base(path) {
+        "base"
+    } else if is_canvas(path) {
+        "canvas"
+    } else if is_image(path) {
+        "image"
+    } else {
+        "file"
+    }
 }
 
 fn render_backlinks(
@@ -908,10 +928,11 @@ const EMBED_OPEN_ICON: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\
 /// Obsidian-style control in the top-right corner of an embedded note. It is a
 /// regular link, so middle-click and keyboard activation also open the source
 /// note alongside the current one.
-fn embed_open_link(encoded: &str, title: &str) -> String {
+fn embed_open_link(encoded: &str, title: &str, fragment: &str) -> String {
     format!(
-        "<a class=\"markdown-embed-link\" href=\"/note/{}\" aria-label=\"Open {}\" title=\"Open {}\">{}</a>",
+        "<a class=\"markdown-embed-link\" href=\"/note/{}{}\" aria-label=\"Open {}\" title=\"Open {}\">{}</a>",
         encoded,
+        fragment,
         esc(title),
         esc(title),
         EMBED_OPEN_ICON
@@ -924,57 +945,131 @@ fn embed_notice(root: &Path, path: &Path, title: &str, message: &str) -> String 
     let encoded = url_path(&normalized_rel(relative));
     format!(
         "<section class=\"note-embed note-embed-error\">{}<div class=\"note-embed-title\"><a href=\"/note/{}\">{}</a></div><p>{}</p></section>",
-        embed_open_link(&encoded, title),
+        embed_open_link(&encoded, title, ""),
         encoded,
         esc(title),
         esc(message)
     )
 }
 
+fn heading_line(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let level = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let rest = &trimmed[level..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let text = rest.trim().trim_end_matches('#').trim();
+    Some((level, text))
+}
+
+fn extract_heading_section<'a>(body: &'a str, heading: &str) -> Option<&'a str> {
+    let wanted = heading.trim().trim_start_matches('#').trim();
+    let wanted = wanted.rsplit('#').next().unwrap_or(wanted).trim();
+    if wanted.is_empty() {
+        return Some(body);
+    }
+    let mut offset = 0usize;
+    let mut section_start = None;
+    let mut section_level = 0usize;
+    for line in body.split_inclusive('\n') {
+        if let Some((level, text)) = heading_line(line) {
+            if let Some(start) = section_start {
+                if level <= section_level {
+                    return Some(&body[start..offset]);
+                }
+            } else if text.eq_ignore_ascii_case(wanted) {
+                section_start = Some(offset);
+                section_level = level;
+            }
+        }
+        offset += line.len();
+    }
+    section_start.map(|start| &body[start..])
+}
+
+fn heading_anchor(fragment: &str) -> String {
+    let raw = fragment.trim();
+    if let Some(block) = raw.strip_prefix('^') {
+        return format!("#^{}", block);
+    }
+    let last = raw.rsplit('#').next().unwrap_or(raw).trim();
+    format!("#{}", slug(last))
+}
+
+fn link_fragment(target: &str) -> String {
+    target
+        .find('#')
+        .map(|index| heading_anchor(&target[index + 1..]))
+        .unwrap_or_default()
+}
+
 /// Render the body of an embedded Markdown note. The calling scope keeps the
 /// chain of notes being expanded, so a note can never embed itself directly or
-/// through another note.
-fn embed_note(root: &Path, index: &VaultIndex, path: &Path, scope: &mut EmbedScope) -> String {
+/// through another note. An optional heading embeds only that heading section.
+fn embed_note(
+    root: &Path,
+    index: &VaultIndex,
+    path: &Path,
+    scope: &mut EmbedScope,
+    heading: Option<&str>,
+) -> String {
     let title = path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    let display_title = match heading {
+        Some(heading) => format!("{} > {}", title, heading),
+        None => title.clone(),
+    };
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if scope.depth >= MAX_EMBED_DEPTH {
-        return embed_notice(root, path, &title, "Embed depth limit reached.");
+        return embed_notice(root, path, &display_title, "Embed depth limit reached.");
     }
     if scope.stack.iter().any(|entry| entry == &canonical) {
-        return embed_notice(root, path, &title, "Recursive embed stopped.");
+        return embed_notice(root, path, &display_title, "Recursive embed stopped.");
     }
     let Ok(metadata) = fs::metadata(path) else {
-        return embed_notice(root, path, &title, "Unable to read embedded note.");
+        return embed_notice(root, path, &display_title, "Unable to read embedded note.");
     };
     if metadata.len() > scope.budget as u64 {
-        return embed_notice(root, path, &title, "Embed size limit reached.");
+        return embed_notice(root, path, &display_title, "Embed size limit reached.");
     }
     let Ok(source) = fs::read_to_string(path) else {
-        return embed_notice(root, path, &title, "Unable to read embedded note.");
+        return embed_notice(root, path, &display_title, "Unable to read embedded note.");
     };
     if source.len() > scope.budget {
-        return embed_notice(root, path, &title, "Embed size limit reached.");
+        return embed_notice(root, path, &display_title, "Embed size limit reached.");
     }
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let (_properties, body) = split_frontmatter(&source);
+    let body = match heading {
+        Some(heading) => match extract_heading_section(body, heading) {
+            Some(section) => section,
+            None => return embed_notice(root, path, &display_title, "Heading not found."),
+        },
+        None => body,
+    };
     scope.budget = scope.budget.saturating_sub(source.len());
     scope.stack.push(canonical);
     scope.depth += 1;
 
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let (_properties, body) = split_frontmatter(&source);
     let content = render_body_with_embeds(root, index, relative, body, scope);
 
     scope.depth -= 1;
     scope.stack.pop();
     let encoded = url_path(&normalized_rel(relative));
+    let fragment = heading.map(heading_anchor).unwrap_or_default();
     format!(
-        "<section class=\"note-embed\">{}<div class=\"note-embed-title\"><a href=\"/note/{}\">{}</a></div><div class=\"note-embed-body\">{}</div></section>",
-        embed_open_link(&encoded, &title),
+        "<section class=\"note-embed\">{}<div class=\"note-embed-title\"><a href=\"/note/{}{}\">{}</a></div><div class=\"note-embed-body\">{}</div></section>",
+        embed_open_link(&encoded, &display_title, &fragment),
         encoded,
-        esc(&title),
+        fragment,
+        esc(&display_title),
         content
     )
 }
@@ -1019,12 +1114,37 @@ fn rewrite_wikilinks<'a>(
             let mut parts = raw.splitn(2, '|');
             let target = parts.next().unwrap_or("").trim();
             let option = parts.next().unwrap_or("").trim();
-            let fragment = target
+            let heading = target
                 .find('#')
-                .map(|index| &target[index..])
-                .unwrap_or("");
-
-            if let Some(path) = if embedded { resolve_embed_target(root, relative_note, target, index) } else { resolve_wiki_target(root, relative_note, target, index) } {
+                .map(|index| target[index + 1..].trim())
+                .filter(|value| !value.is_empty());
+            let fragment = link_fragment(target);
+            let default_label = if !option.is_empty() {
+                option.to_string()
+            } else if target.starts_with('#') {
+                heading
+                    .unwrap_or(target)
+                    .rsplit('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else if heading.is_some() {
+                target.replace('#', " > ")
+            } else {
+                target.to_string()
+            };
+            let resolved = if target.starts_with('#') {
+                root.join(relative_note)
+                    .canonicalize()
+                    .ok()
+                    .filter(|path| path.is_file())
+            } else if embedded {
+                resolve_embed_target(root, relative_note, target, index)
+            } else {
+                resolve_wiki_target(root, relative_note, target, index)
+            };
+            if let Some(path) = resolved {
                 // Embedded content is represented by a token until the
                 // surrounding Markdown has rendered. This keeps raw HTML from
                 // starting an HTML block that would swallow following lines
@@ -1033,7 +1153,13 @@ fn rewrite_wikilinks<'a>(
                 // out of the outer TOC.
                 if embedded {
                     let html = if is_markdown(&path) {
-                        embed_note(root, index, &path, scope)
+                        embed_note(
+                            root,
+                            index,
+                            &path,
+                            scope,
+                            heading.filter(|value| !value.starts_with('^')),
+                        )
                     } else {
                         let Some(encoded) = relative_url(root, &path) else {
                             return format!("<span class=\"missing\">{}</span>", esc(target));
@@ -1060,16 +1186,16 @@ fn rewrite_wikilinks<'a>(
                                 style
                             )
                         } else if is_base(&path) {
-                            format!("<a href=\"/base/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
+                            format!("<a href=\"/base/{}\">{}</a>", encoded, esc(&default_label))
                         } else if is_canvas(&path) {
-                            format!("<a href=\"/canvas/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
+                            format!("<a href=\"/canvas/{}\">{}</a>", encoded, esc(&default_label))
                         } else {
                             let target_attr = if is_pdf(&path) { " target=\"_blank\" rel=\"noopener\"" } else { "" };
                             format!(
                                 "<a href=\"/file/{}\"{}>{}</a>",
                                 encoded,
                                 target_attr,
-                                esc(if option.is_empty() { target } else { option })
+                                esc(&default_label)
                             )
                         }
                     };
@@ -1088,7 +1214,7 @@ fn rewrite_wikilinks<'a>(
                 {
                     format!(
                         "[{}](/note/{}{})",
-                        esc(if option.is_empty() { target } else { option }),
+                        esc(&default_label),
                         encoded,
                         fragment
                     )
@@ -1097,18 +1223,18 @@ fn rewrite_wikilinks<'a>(
                         "<a href=\"/file/{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
                         encoded,
                         fragment,
-                        esc(if option.is_empty() { target } else { option })
+                        esc(&default_label)
                     )
                 } else if is_base(&path) {
-                    format!("[{}](/base/{})", esc(if option.is_empty() { target } else { option }), encoded)
+                    format!("[{}](/base/{})", esc(&default_label), encoded)
                 } else if is_canvas(&path) {
-                    format!("[{}](/canvas/{})", esc(if option.is_empty() { target } else { option }), encoded)
+                    format!("[{}](/canvas/{})", esc(&default_label), encoded)
                 } else if is_image(&path) {
-                    format!("[{}](/image/{})", esc(if option.is_empty() { target } else { option }), encoded)
+                    format!("[{}](/image/{})", esc(&default_label), encoded)
                 } else {
                     format!(
                         "[{}](/file/{}{})",
-                        esc(if option.is_empty() { target } else { option }),
+                        esc(&default_label),
                         encoded,
                         fragment
                     )
@@ -1116,7 +1242,7 @@ fn rewrite_wikilinks<'a>(
             } else {
                 format!(
                     "<span class=\"missing\">{}</span>",
-                    esc(if option.is_empty() { target } else { option })
+                    esc(&default_label)
                 )
             }
         })
@@ -1210,7 +1336,7 @@ fn rewrite_markdown_paths<'a>(
         if let Some((_kind, local_path)) = local_vault_route(&target) {
             if let Some(path) = resolve_file(root, relative_note, &local_path, index) {
                 if let Some(encoded) = relative_url(root, &path) {
-                    let fragment = local_path.find('#').map(|i| &local_path[i..]).unwrap_or("");
+                    let fragment = link_fragment(&local_path);
                     let is_md = path
                         .extension()
                         .and_then(|v| v.to_str())
@@ -1259,7 +1385,7 @@ fn rewrite_markdown_paths<'a>(
         }
         if let Some(path) = resolve_markdown_target(root, relative_note, &target, index) {
             if let Some(encoded) = relative_url(root, &path) {
-                let fragment = target.find('#').map(|index| &target[index..]).unwrap_or("");
+                let fragment = link_fragment(&target);
                 if is_markdown(&path) {
                     return format!("[{}](/note/{}{})", label, encoded, fragment);
                 }
@@ -1673,9 +1799,8 @@ fn render_note(
     output.push_str("<article>");
     output.push_str(&with_ids);
     output.push_str("</article>");
-    output.push_str("<section id=\"backlinks\" class=\"backlinks\" data-note-path=\"");
-    output.push_str(&esc(&backlink_route));
-    output.push_str("\"><table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Loading…</td><td class=\"muted\">Loading…</td></tr></tbody></table></section></main>");
+    output.push_str(&backlinks_placeholder(&backlink_route));
+    output.push_str("</main>");
     output.push_str(&toc_aside(&toc));
     output.push_str("</div>");
     output
@@ -1998,6 +2123,13 @@ fn render_base(state: &AppState, path: &Path) -> String {
     html_out
 }
 
+fn backlinks_placeholder(route: &str) -> String {
+    format!(
+        "<section id=\"backlinks\" class=\"backlinks\" data-note-path=\"{}\"><table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Loading…</td><td class=\"muted\">Loading…</td></tr></tbody></table></section>",
+        esc(route)
+    )
+}
+
 fn single_page(title: &str, body: &str) -> String {
     format!(
         "<div class=\"layout\"><main><h1 class=\"note-title\">{}</h1>{}</main>{}</div>",
@@ -2014,12 +2146,14 @@ fn render_image(root: &Path, path: &Path) -> String {
         .map(normalized_rel)
         .unwrap_or_default();
     let encoded = url_path(&relative);
+    let backlinks = backlinks_placeholder(&encoded);
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview\"><img src=\"/asset/{}\" alt=\"{}\" decoding=\"async\"></article>",
+            "<article class=\"file-preview\"><img src=\"/asset/{}\" alt=\"{}\" decoding=\"async\"></article>{}",
             encoded,
-            esc(&title)
+            esc(&title),
+            backlinks
         ),
     )
 }
@@ -2631,10 +2765,6 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             send_not_found(request);
             return;
         };
-        if !is_markdown(&path) {
-            send_error(request, 404, "Not a Markdown note");
-            return;
-        }
         match state.backlinks.read() {
             Ok(index) if !index.ready => send_text(
                 request,
@@ -3647,6 +3777,102 @@ mod page_tests {
     }
 
     #[test]
+    fn obsidian_heading_embeds_and_links_render_sections_and_anchors() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultlite-heading-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Target.md"),
+            "# Intro\n\nIntro text\n\n## Part One\n\nPart one **body**.\n\n### Child\n\nChild text.\n\n## Part Two\n\nPart two text.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Ref.md"),
+            "# Heading\n\n[[#Heading]]\n\n[[Target#Part One|see part]]\n\n[Part](Target.md#Part One)\n\n![[Target#Part One]]\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Self.md"),
+            "# Top\n\n## Section\n\nSection text.\n\n## Next\n\nNext text.\n\n[[#Section]]\n",
+        )
+        .unwrap();
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let ref_source = fs::read_to_string(root.join("Ref.md")).unwrap();
+        let ref_html = render_note(&root, &index, Path::new("Ref.md"), "Ref", &ref_source);
+        assert!(ref_html.contains("href=\"/note/Ref%2Emd#heading\">Heading</a>"));
+        assert!(ref_html.contains("href=\"/note/Target%2Emd#part-one\">see part</a>"));
+        assert!(ref_html.contains("href=\"/note/Target%2Emd#part-one\">Part</a>"));
+        assert!(ref_html.contains("Part one <strong>body</strong>."));
+        assert!(ref_html.contains("Child text."));
+        assert!(!ref_html.contains("Part two text."));
+        assert!(!ref_html.contains("Intro text"));
+
+        let self_source = fs::read_to_string(root.join("Self.md")).unwrap();
+        let self_html = render_note(&root, &index, Path::new("Self.md"), "Self", &self_source);
+        assert!(self_html.contains("href=\"/note/Self%2Emd#section\">Section</a>"));
+        assert!(self_html.contains("Section text."));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_files_participate_in_backlinks_graph_and_local_graph() {
+        let dir = std::env::temp_dir().join(format!("vaultlite-media-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Note.md"), "![[photo.png]] and [[doc.pdf]]\n").unwrap();
+        fs::write(dir.join("photo.png"), b"png").unwrap();
+        fs::write(dir.join("doc.pdf"), b"%PDF").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let (by_target, by_source) = build_backlink_index(&root, &index);
+        let note = index_of_path(&root, &index, &root.join("Note.md")).unwrap();
+        let photo = index_of_path(&root, &index, &root.join("photo.png")).unwrap();
+        let doc = index_of_path(&root, &index, &root.join("doc.pdf")).unwrap();
+
+        assert_eq!(by_target.get(&photo), Some(&vec![note]));
+        assert_eq!(by_target.get(&doc), Some(&vec![note]));
+        assert!(by_source.get(&note).unwrap().contains(&photo));
+        assert!(by_source.get(&note).unwrap().contains(&doc));
+
+        let backlinks = render_backlinks(
+            &root,
+            &index,
+            by_target.get(&photo).map(Vec::as_slice).unwrap_or(&[]),
+            &[],
+        );
+        assert!(backlinks.contains("href=\"/note/Note%2Emd\""));
+        let outgoing = render_backlinks(
+            &root,
+            &index,
+            &[],
+            by_source.get(&note).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        assert!(outgoing.contains("href=\"/image/photo%2Epng\""));
+        assert!(outgoing.contains("href=\"/file/doc%2Epdf\" target=\"_blank\" rel=\"noopener\""));
+        assert!(outgoing.contains(">doc.pdf</a>"));
+        assert!(outgoing.contains(">photo.png</a>"));
+
+        let graph = build_graph_json(&root, &index, &by_source);
+        assert!(graph.contains("{\"title\":\"photo.png\",\"path\":\"photo.png\"}"));
+        assert!(graph.contains("{\"title\":\"doc.pdf\",\"path\":\"doc.pdf\"}"));
+        assert!(graph.contains("\"links\":[[0,1],[0,2]]"));
+
+        let local = build_local_graph_json(
+            &root,
+            &index,
+            &by_target,
+            &by_source,
+            &root.join("photo.png"),
+        );
+        assert!(local.contains("{\"title\":\"photo.png\",\"path\":\"photo.png\"}"));
+        assert!(local.contains("{\"title\":\"Note\",\"path\":\"Note.md\"}"));
+        assert!(local.contains("\"links\":[[1,0]]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn local_graph_json_contains_center_neighbors_and_edges() {
         let dir =
             std::env::temp_dir().join(format!("vaultlite-local-graph-test-{}", std::process::id()));
@@ -3728,11 +3954,11 @@ mod page_tests {
         let dir = std::env::temp_dir().join(format!("vaultlite-graph-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("A.md"), "[[B]] and [[C]]\n").unwrap();
+        fs::write(dir.join("A.md"), "[[B]] and [[C]] and ![[photo.png]]\n").unwrap();
         fs::write(dir.join("B.md"), "[C](C.md)\n").unwrap();
         fs::write(dir.join("C.md"), "# C\n").unwrap();
         fs::write(dir.join("D.md"), "# D isolated\n").unwrap();
-        fs::write(dir.join("image.png"), [0u8; 4]).unwrap();
+        fs::write(dir.join("photo.png"), [0u8; 4]).unwrap();
 
         let root = dir.canonicalize().unwrap();
         let index = VaultIndex::build(&root);
@@ -3741,8 +3967,8 @@ mod page_tests {
 
         assert!(json.contains("{\"title\":\"A\",\"path\":\"A.md\"}"));
         assert!(json.contains("{\"title\":\"D\",\"path\":\"D.md\"}"));
-        assert!(!json.contains("image.png"));
-        assert!(json.contains("\"links\":[[0,1],[0,2],[1,2]]"));
+        assert!(json.contains("{\"title\":\"photo.png\",\"path\":\"photo.png\"}"));
+        assert!(json.contains("\"links\":[[0,1],[0,2],[0,4],[1,2]]"));
         let _ = fs::remove_dir_all(&dir);
     }
 
