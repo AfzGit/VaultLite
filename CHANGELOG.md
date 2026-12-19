@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Keep the right sidebar (table of contents) and its toggle button visible on every view, including Canvas, Bases, images, graph, and the landing page, showing a “No headings” placeholder when there is no outline.
+- Fix Markdown links after wiki embeds inside callouts (and other adjacent lines) by keeping embedded image/asset HTML behind post-render tokens instead of starting a raw HTML block that swallowed following Markdown.
+- Add the Local graph panel above the right-sidebar TOC: toggle from the sidebar button, palette command, or `Alt+Shift+G`; shows up to 80 direct neighbors on a lightweight static radial canvas with click-to-open; selection persists across views.
+- Speed up graph rendering with batched canvas paths and faster layout settling, increase maximum zoom to 16×, and space graph nodes further apart.
+
 ## [0.11.0-preview.1] - 2026-12-19
 
 - Add the interactive graph view: canvas-rendered notes/links with grid-accelerated force layout, pan/zoom, node dragging, search highlighting, click-to-open, graph icon button, `open-graph` palette command (`Alt+G`), and lazily cached `/graph-data` JSON built from the backlink index.

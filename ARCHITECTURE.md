@@ -80,6 +80,7 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/fragment/graph` | Content-only graph view fragment. |
 | `/canvas-data/<path>` | Raw `.canvas` JSON for the client renderer. |
 | `/graph-data` | Compact JSON of Markdown-note nodes and resolved links, cached lazily from the backlink index (`202` while indexing). |
+| `/local-graph/<path>` | Local graph JSON for one Markdown note: center node plus direct incoming/outgoing neighbors and links (`202` while indexing). |
 | `/asset/<path>` | Image bytes referenced by notes. |
 | `/raw/<path>` | Raw Markdown used by the “Copy note” command. |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML, possibly `202` while indexing. |
@@ -221,9 +222,9 @@ sections:
    160–520 px, both defaulting to 312 px), the far-right right-sidebar toggle, and
    the collapse-all-to-level-1 mode. On mobile (`<= 760px`) both sidebars are
    fixed slide-in drawers with backdrops; opening one closes the other. The
-   toggle stays visible whenever a TOC exists and swaps between `panel-right`
-   and `panel-right-close`; the aside reserves `--top-rail` plus extra space so
-   outline rows never sit under the fixed controls.
+   toggle stays visible wherever a TOC exists; every content view (notes,
+   Canvas, Bases, images, graph, landing) renders the aside shell with a
+   “No headings” placeholder so the sidebar and its button never disappear.
 3. **File tree and fuzzy search** — folders persist their state; search ranks
    filenames and paths (substring, subsequence, bounded typo distance). The
    command palette reuses `fuzzyScoreTokens`. Normalized file words and query

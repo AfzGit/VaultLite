@@ -1213,9 +1213,13 @@
       nodes[source].degree++;
       nodes[target].degree++;
     }
+    for (const node of nodes) {
+      // Smaller base radii keep neighbouring notes visually separated.
+      node.baseRadius = 3.0 + Math.sqrt(node.degree) * 1.35;
+    }
     // Deterministic golden-angle spiral: cheap, stable initial positions.
     nodes.forEach((node, index) => {
-      const radius = 12 * Math.sqrt(index + 1);
+      const radius = 18 * Math.sqrt(index + 1);
       const angle = index * 2.399963229728653;
       node.x = Math.cos(angle) * radius;
       node.y = Math.sin(angle) * radius;
@@ -1255,6 +1259,12 @@
 
     const controller = new AbortController();
     const { signal } = controller;
+    const ALPHA_STOP = 0.022;
+    const MIN_ZOOM = 0.05;
+    const MAX_ZOOM = 16;
+    const IDEAL_LINK = 150;
+    const CELL_SIZE = 190;
+    const REPULSION = 2400;
     let width = 1;
     let height = 1;
     let dpr = 1;
@@ -1262,17 +1272,16 @@
     let offsetX = 0;
     let offsetY = 0;
     let alpha = 1;
-    let frame = 0;
     let hovered = -1;
     let dragging = -1;
     let panning = false;
     let dragMoved = false;
+    let userAdjusted = false;
     let pointerStart = { x: 0, y: 0 };
     let pointerStartOffset = { x: 0, y: 0 };
     let query = '';
     let rafId = 0;
     let colors = null;
-    let lastColorFrame = -100;
 
     const readColors = () => {
       const style = getComputedStyle(root);
@@ -1283,9 +1292,8 @@
         text: value('--fg'),
         muted: value('--muted'),
       };
-      lastColorFrame = frame;
     };
-    const nodeRadius = node => clamp((3.6 + Math.sqrt(node.degree) * 1.8) * scale, 2.1, 13);
+    const nodeRadius = node => clamp(node.baseRadius * scale, 2.1, 52);
     const screenToWorld = (clientX, clientY) => {
       const rect = canvas.getBoundingClientRect();
       return {
@@ -1295,8 +1303,6 @@
     };
     const nodeAt = (clientX, clientY) => {
       const world = screenToWorld(clientX, clientY);
-      const pick = 14 / scale;
-      const pickSq = pick * pick;
       let best = -1;
       let bestDistance = Infinity;
       for (let i = 0; i < nodes.length; i++) {
@@ -1304,7 +1310,8 @@
         const dx = node.x - world.x;
         const dy = node.y - world.y;
         const distance = dx * dx + dy * dy;
-        if (distance <= pickSq && distance < bestDistance) {
+        const pick = (nodeRadius(node) + 6) / scale;
+        if (distance <= pick * pick && distance < bestDistance) {
           best = i;
           bestDistance = distance;
         }
@@ -1331,7 +1338,7 @@
       }
       const graphWidth = Math.max(1, maxX - minX);
       const graphHeight = Math.max(1, maxY - minY);
-      scale = clamp(Math.min((width - 48) / graphWidth, (height - 48) / graphHeight), 0.15, 2.5);
+      scale = clamp(Math.min((width - 48) / graphWidth, (height - 48) / graphHeight), 0.08, 6);
       offsetX = (width - graphWidth * scale) / 2 - minX * scale;
       offsetY = (height - graphHeight * scale) / 2 - minY * scale;
       requestDraw();
@@ -1340,13 +1347,12 @@
     // Lightweight force layout: spatial-grid repulsion is O(n) on average and
     // the simulation stops once alpha cools, leaving a single static canvas.
     const tick = () => {
-      if (alpha < 0.018) return;
-      const cellSize = 110;
+      if (alpha < ALPHA_STOP) return;
       const grid = new Map();
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        const gx = Math.floor(node.x / cellSize);
-        const gy = Math.floor(node.y / cellSize);
+        const gx = Math.floor(node.x / CELL_SIZE);
+        const gy = Math.floor(node.y / CELL_SIZE);
         const key = (gx + 100000) * 200003 + (gy + 100000);
         let bucket = grid.get(key);
         if (!bucket) { bucket = []; grid.set(key, bucket); }
@@ -1354,8 +1360,8 @@
       }
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        const gx = Math.floor(node.x / cellSize);
-        const gy = Math.floor(node.y / cellSize);
+        const gx = Math.floor(node.x / CELL_SIZE);
+        const gy = Math.floor(node.y / CELL_SIZE);
         for (let ox = -1; ox <= 1; ox++) {
           for (let oy = -1; oy <= 1; oy++) {
             const bucket = grid.get((gx + ox + 100000) * 200003 + (gy + oy + 100000));
@@ -1371,8 +1377,8 @@
                 dy = (j - i) * 0.01 + 0.01;
                 distanceSq = dx * dx + dy * dy;
               }
-              if (distanceSq > cellSize * cellSize * 2.25) continue;
-              const push = (900 / Math.max(distanceSq, 36)) * alpha;
+              if (distanceSq > CELL_SIZE * CELL_SIZE * 2.25) continue;
+              const push = (REPULSION / Math.max(distanceSq, 49)) * alpha;
               const factor = push / Math.sqrt(distanceSq);
               const fx = dx * factor;
               const fy = dy * factor;
@@ -1384,7 +1390,6 @@
           }
         }
       }
-      const ideal = 84;
       for (const link of links) {
         const source = nodes[link[0]];
         const target = nodes[link[1]];
@@ -1392,7 +1397,7 @@
         let dy = target.y - source.y;
         let distance = Math.hypot(dx, dy);
         if (distance < 0.001) { dx = 0.01; dy = 0.01; distance = 0.014; }
-        const pull = ((distance - ideal) / distance) * 0.014 * alpha;
+        const pull = ((distance - IDEAL_LINK) / distance) * 0.014 * alpha;
         const fx = dx * pull;
         const fy = dy * pull;
         source.vx += fx;
@@ -1401,22 +1406,22 @@
         target.vy -= fy;
       }
       for (const node of nodes) {
-        node.vx = (node.vx - node.x * 0.0016 * alpha) * 0.86;
-        node.vy = (node.vy - node.y * 0.0016 * alpha) * 0.86;
+        node.vx = (node.vx - node.x * 0.0012 * alpha) * 0.86;
+        node.vy = (node.vy - node.y * 0.0012 * alpha) * 0.86;
         const speed = Math.hypot(node.vx, node.vy);
-        if (speed > 24) {
-          node.vx = node.vx / speed * 24;
-          node.vy = node.vy / speed * 24;
+        if (speed > 32) {
+          node.vx = node.vx / speed * 32;
+          node.vy = node.vy / speed * 32;
         }
         node.x += node.vx;
         node.y += node.vy;
       }
-      alpha *= 0.986;
+      alpha *= 0.975;
     };
 
     const draw = () => {
       if (!context) return;
-      if (!colors || frame - lastColorFrame > 45) readColors();
+      if (!colors) readColors();
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
       const filter = query;
@@ -1428,44 +1433,99 @@
         }
       }
       context.lineWidth = Math.max(0.55, Math.min(1.4, scale * 0.85));
-      for (const link of links) {
-        const source = nodes[link[0]];
-        const target = nodes[link[1]];
-        const highlighted = !filter || (source.matches && target.matches);
-        context.globalAlpha = filter ? (highlighted ? 0.6 : 0.07) : 0.45;
-        context.strokeStyle = colors.edge;
+      context.strokeStyle = colors.edge;
+      // Batch every group of edges into a single path and stroke once.
+      if (filter) {
+        context.globalAlpha = 0.07;
         context.beginPath();
-        context.moveTo(source.x * scale + offsetX, source.y * scale + offsetY);
-        context.lineTo(target.x * scale + offsetX, target.y * scale + offsetY);
+        for (const link of links) {
+          const source = nodes[link[0]];
+          const target = nodes[link[1]];
+          if (source.matches && target.matches) continue;
+          context.moveTo(source.x * scale + offsetX, source.y * scale + offsetY);
+          context.lineTo(target.x * scale + offsetX, target.y * scale + offsetY);
+        }
+        context.stroke();
+        context.globalAlpha = 0.6;
+        context.beginPath();
+        for (const link of links) {
+          const source = nodes[link[0]];
+          const target = nodes[link[1]];
+          if (!(source.matches && target.matches)) continue;
+          context.moveTo(source.x * scale + offsetX, source.y * scale + offsetY);
+          context.lineTo(target.x * scale + offsetX, target.y * scale + offsetY);
+        }
+        context.stroke();
+      } else {
+        context.globalAlpha = 0.45;
+        context.beginPath();
+        for (const link of links) {
+          const source = nodes[link[0]];
+          const target = nodes[link[1]];
+          context.moveTo(source.x * scale + offsetX, source.y * scale + offsetY);
+          context.lineTo(target.x * scale + offsetX, target.y * scale + offsetY);
+        }
         context.stroke();
       }
       const showAllLabels = nodes.length <= 140 || scale >= 1.22;
       const showSearchLabels = filter && matchCount <= 220;
+      // Batch node fills by colour/state instead of one fill call per node.
+      const fillNodes = (isolated, matches, opacity) => {
+        context.globalAlpha = opacity;
+        context.fillStyle = isolated ? colors.muted : colors.node;
+        context.beginPath();
+        let any = false;
+        for (const node of nodes) {
+          if ((node.degree === 0) !== isolated) continue;
+          if (filter && node.matches !== matches) continue;
+          const x = node.x * scale + offsetX;
+          const y = node.y * scale + offsetY;
+          const radius = nodeRadius(node);
+          if (x < -radius || y < -radius || x > width + radius || y > height + radius) continue;
+          context.moveTo(x + radius, y);
+          context.arc(x, y, radius, 0, Math.PI * 2);
+          any = true;
+        }
+        if (any) context.fill();
+      };
+      if (filter) {
+        fillNodes(false, true, 1);
+        fillNodes(true, true, 1);
+        fillNodes(false, false, 0.16);
+        fillNodes(true, false, 0.16);
+      } else {
+        fillNodes(false, true, 1);
+        fillNodes(true, true, 1);
+      }
+      if (hovered >= 0 && hovered < nodes.length) {
+        const node = nodes[hovered];
+        const x = node.x * scale + offsetX;
+        const y = node.y * scale + offsetY;
+        const radius = nodeRadius(node);
+        if (x >= -radius && y >= -radius && x <= width + radius && y <= height + radius) {
+          context.globalAlpha = 1;
+          context.lineWidth = 2;
+          context.strokeStyle = colors.text;
+          context.beginPath();
+          context.arc(x, y, radius + 1, 0, Math.PI * 2);
+          context.stroke();
+        }
+      }
+      const labelFont = clamp(11 * Math.sqrt(scale), 11, 22);
       context.textAlign = 'center';
       context.textBaseline = 'middle';
-      context.font = '11px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      context.font = `${labelFont}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      context.fillStyle = colors.text;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
+        const highlighted = !filter || node.matches;
+        if (i !== hovered && !(highlighted && (showAllLabels || showSearchLabels))) continue;
         const x = node.x * scale + offsetX;
         const y = node.y * scale + offsetY;
         const radius = nodeRadius(node);
         if (x < -radius || y < -radius || x > width + radius || y > height + radius) continue;
-        const highlighted = !filter || node.matches;
-        context.globalAlpha = highlighted ? 1 : 0.16;
-        context.beginPath();
-        context.arc(x, y, radius, 0, Math.PI * 2);
-        context.fillStyle = node.degree === 0 ? colors.muted : colors.node;
-        context.fill();
-        if (i === hovered) {
-          context.lineWidth = 2;
-          context.strokeStyle = colors.text;
-          context.stroke();
-        }
-        if (i === hovered || (highlighted && (showAllLabels || showSearchLabels))) {
-          context.globalAlpha = 1;
-          context.fillStyle = colors.text;
-          context.fillText(node.title, x, y - radius - 7);
-        }
+        context.globalAlpha = i === hovered || highlighted ? 1 : 0.16;
+        context.fillText(node.title, x, y - radius - 8);
       }
       context.globalAlpha = 1;
     };
@@ -1486,12 +1546,13 @@
         themeObserver.disconnect();
         return;
       }
-      if (alpha >= 0.018) {
+      if (alpha >= ALPHA_STOP) {
         tick();
-        frame++;
+        // Fit once when the initial layout settles unless the user moved the view.
+        if (alpha < ALPHA_STOP && !userAdjusted) fitView();
       }
       draw();
-      if (alpha >= 0.018) rafId = requestAnimationFrame(frameLoop);
+      if (alpha >= ALPHA_STOP) rafId = requestAnimationFrame(frameLoop);
     };
     const requestDraw = () => {
       if (!rafId && host.isConnected) rafId = requestAnimationFrame(frameLoop);
@@ -1499,6 +1560,7 @@
 
     canvas.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
+      userAdjusted = true;
       pointerStart = { x: event.clientX, y: event.clientY };
       dragMoved = false;
       const hit = nodeAt(event.clientX, event.clientY);
@@ -1561,12 +1623,13 @@
     window.addEventListener('pointercancel', endPointer, { signal });
     canvas.addEventListener('wheel', event => {
       event.preventDefault();
+      userAdjusted = true;
       const rect = canvas.getBoundingClientRect();
       const focusX = event.clientX - rect.left;
       const focusY = event.clientY - rect.top;
       const worldX = (focusX - offsetX) / scale;
       const worldY = (focusY - offsetY) / scale;
-      scale = clamp(scale * Math.exp(-event.deltaY * 0.0015), 0.12, 4);
+      scale = clamp(scale * Math.exp(-event.deltaY * 0.0018), MIN_ZOOM, MAX_ZOOM);
       offsetX = focusX - worldX * scale;
       offsetY = focusY - worldY * scale;
       requestDraw();
@@ -1577,9 +1640,13 @@
     }, { signal });
     reheatButton.addEventListener('click', () => {
       alpha = 1;
+      userAdjusted = false;
       requestDraw();
     }, { signal });
-    fitButton.addEventListener('click', fitView, { signal });
+    fitButton.addEventListener('click', () => {
+      userAdjusted = true;
+      fitView();
+    }, { signal });
 
     resize();
     fitView();
@@ -1629,6 +1696,273 @@
     load();
   };
 
+  /* Local graph in right sidebar ------------------------------------------- */
+
+  let cleanupLocalGraph = null;
+  let localGraphEnabled = store.get('local-graph') === '1';
+
+  const syncLocalGraphButtons = () => {
+    const shortcut = formatShortcut(BINDINGS['toggle-local-graph'] || '');
+    document.querySelectorAll('[data-local-graph-toggle]').forEach(button => {
+      const label = localGraphEnabled ? 'Hide local graph' : 'Show local graph';
+      button.title = shortcut ? `${label} (${shortcut})` : label;
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', String(localGraphEnabled));
+    });
+  };
+
+  const renderLocalGraphCanvas = (host, data) => {
+    const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
+      .filter(node => node && typeof node === 'object' && typeof node.path === 'string')
+      .map(node => {
+        const path = node.path;
+        const fallback = path.split('/').pop().replace(/\.md$/i, '');
+        const title = typeof node.title === 'string' && node.title ? node.title : fallback;
+        return { title, path };
+      });
+    const links = [];
+    const rawLinks = Array.isArray(data.links) ? data.links : [];
+    for (const link of rawLinks) {
+      if (!Array.isArray(link) || link.length < 2) continue;
+      const source = Number(link[0]);
+      const target = Number(link[1]);
+      if (!Number.isInteger(source) || !Number.isInteger(target) || source < 0 || target < 0 ||
+          source >= nodes.length || target >= nodes.length) continue;
+      links.push([source, target]);
+    }
+    if (nodes.length <= 1) return null;
+    const angles = nodes.map((_, index) => {
+      if (index === 0) return null;
+      return ((index - 1) / Math.max(1, nodes.length - 1)) * Math.PI * 2 - Math.PI / 2;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', 'Local note graph. Click a node to open its note.');
+    host.append(canvas);
+    const context = canvas.getContext('2d');
+    const controller = new AbortController();
+    const { signal } = controller;
+    let width = 1;
+    let height = 1;
+    let dpr = 1;
+    let hovered = -1;
+
+    const layout = () => {
+      const centerX = width / 2;
+      const centerY = height / 2;
+      const ring = Math.max(24, Math.min(width, height) * 0.34);
+      return nodes.map((_, index) => {
+        if (index === 0) return { x: centerX, y: centerY, radius: 5.5 };
+        const angle = angles[index];
+        return {
+          x: centerX + Math.cos(angle) * ring,
+          y: centerY + Math.sin(angle) * ring,
+          radius: nodes.length <= 14 ? 4.2 : 3.4,
+        };
+      });
+    };
+
+    const draw = () => {
+      if (!context) return;
+      const style = getComputedStyle(root);
+      const value = name => style.getPropertyValue(name).trim() || '#888';
+      const edgeColor = value('--line');
+      const accent = value('--accent');
+      const textColor = value('--fg');
+      const muted = value('--muted');
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, width, height);
+      const points = layout();
+      context.strokeStyle = edgeColor;
+      context.lineWidth = 1;
+      context.globalAlpha = 0.75;
+      context.beginPath();
+      for (const link of links) {
+        const source = points[link[0]];
+        const target = points[link[1]];
+        if (!source || !target) continue;
+        context.moveTo(source.x, source.y);
+        context.lineTo(target.x, target.y);
+      }
+      context.stroke();
+      context.globalAlpha = 1;
+      for (let index = 0; index < nodes.length; index++) {
+        const point = points[index];
+        if (!point) continue;
+        context.beginPath();
+        context.arc(point.x, point.y, point.radius, 0, Math.PI * 2);
+        context.fillStyle = index === 0 ? accent : muted;
+        context.fill();
+        if (index === hovered) {
+          context.lineWidth = 2;
+          context.strokeStyle = textColor;
+          context.stroke();
+        }
+      }
+      const showAllLabels = nodes.length <= 9;
+      context.font = '10px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+      context.fillStyle = textColor;
+      for (let index = 0; index < nodes.length; index++) {
+        if (!showAllLabels && index !== 0 && index !== hovered) continue;
+        const point = points[index];
+        if (!point) continue;
+        const label = nodes[index].title.length > 22 ? nodes[index].title.slice(0, 21) + '…' : nodes[index].title;
+        const y = point.y - point.radius - 7 < 8 ? point.y + point.radius + 8 : point.y - point.radius - 7;
+        context.fillText(label, point.x, y);
+      }
+    };
+
+    const resize = () => {
+      const rect = host.getBoundingClientRect();
+      width = Math.max(1, Math.round(rect.width));
+      height = Math.max(1, Math.round(rect.height));
+      dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.max(1, Math.round(width * dpr));
+      canvas.height = Math.max(1, Math.round(height * dpr));
+      draw();
+    };
+    const nodeAt = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const points = layout();
+      let best = -1;
+      let bestDistance = 13 * 13;
+      for (let index = 0; index < points.length; index++) {
+        const dx = points[index].x - x;
+        const dy = points[index].y - y;
+        const distance = dx * dx + dy * dy;
+        if (distance <= bestDistance) {
+          best = index;
+          bestDistance = distance;
+        }
+      }
+      return best;
+    };
+
+    const observer = new ResizeObserver(resize);
+    observer.observe(host);
+    const themeObserver = new MutationObserver(draw);
+    themeObserver.observe(root, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+    canvas.addEventListener('pointermove', event => {
+      const hit = nodeAt(event.clientX, event.clientY);
+      if (hit !== hovered) {
+        hovered = hit;
+        canvas.classList.toggle('is-node-hover', hit >= 0);
+        draw();
+      }
+    }, { signal });
+    canvas.addEventListener('pointerleave', () => {
+      if (hovered !== -1) {
+        hovered = -1;
+        canvas.classList.remove('is-node-hover');
+        draw();
+      }
+    }, { signal });
+    canvas.addEventListener('click', event => {
+      const hit = nodeAt(event.clientX, event.clientY);
+      if (hit < 0) return;
+      const node = nodes[hit];
+      if (node) navigateNote(graphHref(node.path), true);
+    }, { signal });
+
+    resize();
+    return () => {
+      controller.abort();
+      observer.disconnect();
+      themeObserver.disconnect();
+    };
+  };
+
+  const setupLocalGraph = () => {
+    if (cleanupLocalGraph) {
+      cleanupLocalGraph();
+      cleanupLocalGraph = null;
+    }
+    syncLocalGraphButtons();
+    const aside = document.querySelector('.layout > aside');
+    if (!aside) return;
+    let panel = aside.querySelector('.local-graph-panel');
+    if (!localGraphEnabled) {
+      if (panel) panel.remove();
+      return;
+    }
+    if (!panel) {
+      panel = document.createElement('section');
+      panel.className = 'local-graph-panel';
+      panel.id = 'local-graph-panel';
+      const heading = document.createElement('div');
+      heading.className = 'local-graph-heading';
+      const title = document.createElement('b');
+      title.textContent = 'Local graph';
+      const status = document.createElement('span');
+      status.className = 'local-graph-status';
+      heading.append(title, status);
+      const body = document.createElement('div');
+      body.className = 'local-graph-body';
+      panel.append(heading, body);
+      aside.insertBefore(panel, aside.firstChild);
+    }
+    const status = panel.querySelector('.local-graph-status');
+    const body = panel.querySelector('.local-graph-body');
+    body.replaceChildren();
+    if (status) status.textContent = '';
+    const encoded = currentNotePath();
+    if (!encoded) {
+      const empty = document.createElement('div');
+      empty.className = 'local-graph-empty';
+      empty.textContent = 'Open a note to view its local graph.';
+      body.append(empty);
+      return;
+    }
+    const controller = new AbortController();
+    let retryTimer = 0;
+    let cleanupView = null;
+    cleanupLocalGraph = () => {
+      controller.abort();
+      window.clearTimeout(retryTimer);
+      if (cleanupView) cleanupView();
+    };
+    let attempts = 0;
+    const load = async () => {
+      if (!body.isConnected) return;
+      try {
+        const response = await fetch('/local-graph/' + encoded, { cache: 'no-store', signal: controller.signal });
+        if (!body.isConnected) return;
+        if (response.status === 202 && attempts++ < 300) {
+          retryTimer = window.setTimeout(load, 200);
+          return;
+        }
+        if (!response.ok) throw new Error('Unable to load local graph');
+        const data = await response.json();
+        if (!body.isConnected) return;
+        const count = Array.isArray(data.nodes) ? Math.max(0, data.nodes.length - 1) : 0;
+        if (status) status.textContent = count === 0 ? 'No linked notes' : `${count} ${count === 1 ? 'neighbor' : 'neighbors'}`;
+        if (count === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'local-graph-empty';
+          empty.textContent = 'No linked notes';
+          body.append(empty);
+          return;
+        }
+        cleanupView = renderLocalGraphCanvas(body, data);
+      } catch (error) {
+        if (error.name === 'AbortError' || !body.isConnected) return;
+        if (status) status.textContent = 'Unable to load';
+      }
+    };
+    load();
+  };
+
+  const toggleLocalGraph = () => {
+    localGraphEnabled = !localGraphEnabled;
+    store.set('local-graph', localGraphEnabled ? '1' : '0');
+    setupLocalGraph();
+  };
+
   /* In-page navigation ----------------------------------------------------- */
 
   let navigationController = null;
@@ -1655,6 +1989,10 @@
         cleanupGraph();
         cleanupGraph = null;
       }
+      if (cleanupLocalGraph) {
+        cleanupLocalGraph();
+        cleanupLocalGraph = null;
+      }
       content.innerHTML = await response.text();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
@@ -1667,6 +2005,7 @@
       setupToc();
       setupCanvas();
       setupGraph();
+      setupLocalGraph();
       if (kind === 'note') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
@@ -1730,6 +2069,7 @@
     { id: 'choose-palette', title: 'Choose color palette', keywords: 'theme colors appearance', run: () => setPaletteMenu(paletteMenu.hidden) },
     { id: 'go-home', title: 'Go to vault home', keywords: 'start index home', run: () => { if (location.pathname !== '/') location.assign('/'); } },
     { id: 'open-graph', title: 'Open graph view', keywords: 'links connections network notes graph', run: openGraph },
+    { id: 'toggle-local-graph', title: 'Toggle local graph', keywords: 'sidebar neighborhood connections links graph', run: toggleLocalGraph },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
@@ -1979,6 +2319,7 @@
   syncActiveFile();
   setupCanvas();
   setupGraph();
+  setupLocalGraph();
   const initialNotePath = location.pathname.startsWith('/note/') ? location.pathname.slice('/note/'.length) :
     (location.pathname.startsWith('/file/') && location.pathname.toLowerCase().endsWith('.md') ? location.pathname.slice('/file/'.length) : null);
   if (initialNotePath) hydrateBacklinks(initialNotePath);

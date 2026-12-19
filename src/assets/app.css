@@ -725,6 +725,16 @@ body.command-open { overflow: hidden; }
 .graph-host canvas.is-node-hover { cursor: pointer; }
 .graph-status { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px; pointer-events: none; }
 
+/* Local graph in the right sidebar */
+.local-graph-panel { margin: 0 0 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.local-graph-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 6px; }
+.local-graph-heading b { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg); margin: 0; white-space: nowrap; }
+.local-graph-status { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.local-graph-body { position: relative; height: 190px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.local-graph-body canvas { display: block; width: 100%; height: 100%; cursor: default; }
+.local-graph-body canvas.is-node-hover { cursor: pointer; }
+.local-graph-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; color: var(--muted); font-size: 11px; text-align: center; }
+
 /* Toast feedback for commands */
 .toast {
   position: fixed;

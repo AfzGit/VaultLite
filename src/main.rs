@@ -679,6 +679,96 @@ fn build_graph_json(
     output.into()
 }
 
+const LOCAL_GRAPH_MAX_NEIGHBORS: usize = 80;
+
+fn write_graph_node(output: &mut String, path: &Path, root: &Path) {
+    let relative = path
+        .strip_prefix(root)
+        .map(normalized_rel)
+        .unwrap_or_default();
+    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    let _ = write!(
+        output,
+        "{{\"title\":\"{}\",\"path\":\"{}\"}}",
+        config::json_escape(&title),
+        config::json_escape(&relative)
+    );
+}
+
+fn build_local_graph_json(
+    root: &Path,
+    index: &VaultIndex,
+    by_target: &HashMap<usize, Vec<usize>>,
+    by_source: &HashMap<usize, Vec<usize>>,
+    path: &Path,
+) -> String {
+    let center_index = index_of_path(root, index, path);
+    let mut neighbor_indices = Vec::new();
+    let mut seen = HashSet::new();
+    let mut outgoing = Vec::new();
+    let mut incoming = Vec::new();
+    if let Some(center) = center_index {
+        if let Some(targets) = by_source.get(&center) {
+            for &target in targets {
+                if target == center {
+                    continue;
+                }
+                outgoing.push(target);
+                if neighbor_indices.len() < LOCAL_GRAPH_MAX_NEIGHBORS && seen.insert(target) {
+                    neighbor_indices.push(target);
+                }
+            }
+        }
+        if let Some(sources) = by_target.get(&center) {
+            for &source in sources {
+                if source == center {
+                    continue;
+                }
+                incoming.push(source);
+                if neighbor_indices.len() < LOCAL_GRAPH_MAX_NEIGHBORS && seen.insert(source) {
+                    neighbor_indices.push(source);
+                }
+            }
+        }
+    }
+    let mut node_ids = HashMap::new();
+    let mut output = String::with_capacity(128 + neighbor_indices.len() * 96);
+    output.push_str("{\"nodes\":[");
+    write_graph_node(&mut output, path, root);
+    for (position, &file_index) in neighbor_indices.iter().enumerate() {
+        let Some(file_path) = index.files.get(file_index) else {
+            continue;
+        };
+        node_ids.insert(file_index, position + 1);
+        output.push(',');
+        write_graph_node(&mut output, file_path, root);
+    }
+    output.push_str("],\"links\":[");
+    let mut first_link = true;
+    for target in outgoing {
+        let Some(&node_id) = node_ids.get(&target) else {
+            continue;
+        };
+        if !first_link {
+            output.push(',');
+        }
+        first_link = false;
+        let _ = write!(output, "[0,{}]", node_id);
+    }
+    for source in incoming {
+        let Some(&node_id) = node_ids.get(&source) else {
+            continue;
+        };
+        if !first_link {
+            output.push(',');
+        }
+        first_link = false;
+        let _ = write!(output, "[{},0]", node_id);
+    }
+    output.push_str("]}");
+    output
+}
+
 fn render_link_list(root: &Path, index: &VaultIndex, links: &[usize], empty: &str) -> String {
     if links.is_empty() {
         return format!("<span class=\"muted\">{}</span>", empty);
@@ -935,56 +1025,62 @@ fn rewrite_wikilinks<'a>(
                 .unwrap_or("");
 
             if let Some(path) = if embedded { resolve_embed_target(root, relative_note, target, index) } else { resolve_wiki_target(root, relative_note, target, index) } {
-                // Markdown embeds are expanded after the surrounding Markdown
-                // has been rendered. A token keeps the embed out of the TOC and
-                // lets nested formatting render normally.
-                if embedded && is_markdown(&path) {
+                // Embedded content is represented by a token until the
+                // surrounding Markdown has rendered. This keeps raw HTML from
+                // starting an HTML block that would swallow following lines
+                // (for example a Markdown link immediately after an image
+                // embed inside a callout), and keeps embedded note headings
+                // out of the outer TOC.
+                if embedded {
+                    let html = if is_markdown(&path) {
+                        embed_note(root, index, &path, scope)
+                    } else {
+                        let Some(encoded) = relative_url(root, &path) else {
+                            return format!("<span class=\"missing\">{}</span>", esc(target));
+                        };
+                        if is_image(&path) {
+                            let filename = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| target.to_string());
+                            let (alt, width) = if option.is_empty() {
+                                (filename, None)
+                            } else if option.chars().all(|ch| ch.is_ascii_digit()) {
+                                (filename, Some(option.to_string()))
+                            } else {
+                                (option.to_string(), None)
+                            };
+                            let style = width
+                                .map(|value| format!(" style=\"width:{}px;max-width:100%\"", value))
+                                .unwrap_or_default();
+                            format!(
+                                "<img class=\"vault-image\" src=\"/asset/{}\" alt=\"{}\" loading=\"lazy\"{}>",
+                                encoded,
+                                esc(&alt),
+                                style
+                            )
+                        } else if is_base(&path) {
+                            format!("<a href=\"/base/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
+                        } else if is_canvas(&path) {
+                            format!("<a href=\"/canvas/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
+                        } else {
+                            let target_attr = if is_pdf(&path) { " target=\"_blank\" rel=\"noopener\"" } else { "" };
+                            format!(
+                                "<a href=\"/file/{}\"{}>{}</a>",
+                                encoded,
+                                target_attr,
+                                esc(if option.is_empty() { target } else { option })
+                            )
+                        }
+                    };
                     let token = scope.token();
-                    let html = embed_note(root, index, &path, scope);
                     embeds.push((token.clone(), html));
                     return token;
                 }
                 let Some(encoded) = relative_url(root, &path) else {
                     return format!("<span class=\"missing\">{}</span>", esc(target));
                 };
-                if embedded {
-                    if is_image(&path) {
-                        let filename = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| target.to_string());
-                        let (alt, width) = if option.is_empty() {
-                            (filename, None)
-                        } else if option.chars().all(|ch| ch.is_ascii_digit()) {
-                            (filename, Some(option.to_string()))
-                        } else {
-                            (option.to_string(), None)
-                        };
-                        let style = width
-                            .map(|value| format!(" style=\"width:{}px;max-width:100%\"", value))
-                            .unwrap_or_default();
-                        format!(
-                            "<img class=\"vault-image\" src=\"/asset/{}\" alt=\"{}\" loading=\"lazy\"{}>",
-                            encoded,
-                            esc(&alt),
-                            style
-                        )
-                    } else if is_base(&path) {
-                        format!("<a href=\"/base/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
-                    } else if is_canvas(&path) {
-                        format!("<a href=\"/canvas/{}\">{}</a>", encoded, esc(if option.is_empty() { target } else { option }))
-                    } else {
-                        let route = if is_image(&path) { "/image/" } else { "/file/" };
-                        let target_attr = if is_pdf(&path) { " target=\"_blank\" rel=\"noopener\"" } else { "" };
-                        format!(
-                            "<a href=\"{}{}\"{}>{}</a>",
-                            route,
-                            encoded,
-                            target_attr,
-                            esc(if option.is_empty() { target } else { option })
-                        )
-                    }
-                } else if path
+                if path
                     .extension()
                     .and_then(|value| value.to_str())
                     .map(|value| value.eq_ignore_ascii_case("md"))
@@ -1473,6 +1569,18 @@ fn render_body_with_embeds(
     apply_embeds(rendered, embeds)
 }
 
+fn toc_aside(toc: &str) -> String {
+    let content = if toc.is_empty() {
+        "<span class=\"muted\">No headings</span>"
+    } else {
+        toc
+    };
+    format!(
+        "<aside aria-label=\"Table of contents\"><div class=\"toc-heading\"><b>On this page</b><div class=\"toc-actions\"><button class=\"icon-button\" data-toc-resize=\"larger\" type=\"button\" title=\"Increase right sidebar width\" aria-label=\"Increase right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-left\"/></svg></button><button class=\"icon-button\" data-toc-resize=\"smaller\" type=\"button\" title=\"Decrease right sidebar width\" aria-label=\"Decrease right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-right\"/></svg></button><button class=\"icon-button\" data-toc-level-one=\"true\" type=\"button\" title=\"Collapse all headings to level 1\" aria-label=\"Collapse all headings to level 1\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-levels\"/></svg></button><button class=\"icon-button\" data-wrap-control=\"right\" type=\"button\" title=\"Toggle wrapping in table of contents\" aria-label=\"Toggle wrapping in table of contents\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-wrap\"/></svg></button><button class=\"icon-button\" data-command=\"toggle-local-graph\" data-local-graph-toggle type=\"button\" title=\"Show local graph\" aria-label=\"Show local graph\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-graph\"/></svg></button><button class=\"icon-button\" id=\"hide-right-sidebar\" type=\"button\" title=\"Hide right sidebar\" aria-label=\"Hide right sidebar\" data-command=\"toggle-right-sidebar\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-panel-right-close\"/></svg></button></div></div><input id=\"heading-search\" type=\"search\" placeholder=\"Find headings…\" autocomplete=\"off\" aria-label=\"Search headings in this note\"><div class=\"toc\">{}</div></aside>",
+        content
+    )
+}
+
 fn render_note(
     root: &Path,
     index: &VaultIndex,
@@ -1549,13 +1657,9 @@ fn render_note(
     output.push_str("</article>");
     output.push_str("<section id=\"backlinks\" class=\"backlinks\" data-note-path=\"");
     output.push_str(&esc(&backlink_route));
-    output.push_str("\"><table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Loading…</td><td class=\"muted\">Loading…</td></tr></tbody></table></section></main><aside aria-label=\"Table of contents\"><div class=\"toc-heading\"><b>On this page</b><div class=\"toc-actions\"><button class=\"icon-button\" data-toc-resize=\"larger\" type=\"button\" title=\"Increase right sidebar width\" aria-label=\"Increase right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-left\"/></svg></button><button class=\"icon-button\" data-toc-resize=\"smaller\" type=\"button\" title=\"Decrease right sidebar width\" aria-label=\"Decrease right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-right\"/></svg></button><button class=\"icon-button\" data-toc-level-one=\"true\" type=\"button\" title=\"Collapse all headings to level 1\" aria-label=\"Collapse all headings to level 1\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-levels\"/></svg></button><button class=\"icon-button\" data-wrap-control=\"right\" type=\"button\" title=\"Toggle wrapping in table of contents\" aria-label=\"Toggle wrapping in table of contents\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-wrap\"/></svg></button><button class=\"icon-button\" id=\"hide-right-sidebar\" type=\"button\" title=\"Hide right sidebar\" aria-label=\"Hide right sidebar\" data-command=\"toggle-right-sidebar\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-panel-right-close\"/></svg></button></div></div><input id=\"heading-search\" type=\"search\" placeholder=\"Find headings…\" autocomplete=\"off\" aria-label=\"Search headings in this note\"><div class=\"toc\">");
-    if toc.is_empty() {
-        output.push_str("<span class=\"muted\">No headings</span>");
-    } else {
-        output.push_str(&toc);
-    }
-    output.push_str("</div></aside></div>");
+    output.push_str("\"><table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Loading…</td><td class=\"muted\">Loading…</td></tr></tbody></table></section></main>");
+    output.push_str(&toc_aside(&toc));
+    output.push_str("</div>");
     output
 }
 
@@ -1799,7 +1903,7 @@ fn render_base(state: &AppState, path: &Path) -> String {
         .clamp(1, 500) as usize;
     let has_filters =
         base.get("filters").is_some() || first_view.and_then(|view| view.get("filters")).is_some();
-    let mut html_out = format!("<div class=\"layout single\"><main><h1 class=\"note-title\">{}</h1><section class=\"base-view\"><p class=\"base-note\">{} · Showing up to {} files</p>", esc(&title), esc(view_name), limit);
+    let mut html_out = format!("<div class=\"layout\"><main><h1 class=\"note-title\">{}</h1><section class=\"base-view\"><p class=\"base-note\">{} · Showing up to {} files</p>", esc(&title), esc(view_name), limit);
     if has_filters {
         html_out.push_str("<p class=\"base-note\">This lightweight viewer displays the base columns but does not evaluate Bases filter expressions or formulas.</p>");
     }
@@ -1870,15 +1974,18 @@ fn render_base(state: &AppState, path: &Path) -> String {
         }
         html_out.push_str("</tbody></table></div>");
     }
-    html_out.push_str("</section></main></div>");
+    html_out.push_str("</section></main>");
+    html_out.push_str(&toc_aside(""));
+    html_out.push_str("</div>");
     html_out
 }
 
 fn single_page(title: &str, body: &str) -> String {
     format!(
-        "<div class=\"layout single\"><main><h1 class=\"note-title\">{}</h1>{}</main></div>",
+        "<div class=\"layout\"><main><h1 class=\"note-title\">{}</h1>{}</main>{}</div>",
         esc(title),
-        body
+        body,
+        toc_aside("")
     )
 }
 
@@ -1919,7 +2026,10 @@ fn render_canvas(root: &Path, path: &Path) -> String {
 /// Graph view shell. Nodes and links arrive as compact cached JSON from
 /// `/graph-data` and are laid out and drawn client-side on a single canvas.
 fn render_graph() -> String {
-    "<div class=\"layout single graph-layout\"><main><h1 class=\"note-title\">Graph</h1><div class=\"graph-host\" id=\"graph-host\" data-graph-url=\"/graph-data\"><div class=\"graph-status\">Loading graph…</div></div></main></div>".into()
+    format!(
+        "<div class=\"layout graph-layout\"><main><h1 class=\"note-title\">Graph</h1><div class=\"graph-host\" id=\"graph-host\" data-graph-url=\"/graph-data\"><div class=\"graph-status\">Loading graph…</div></div></main>{}</div>",
+        toc_aside("")
+    )
 }
 
 /// Symbol identifiers from the inline SVG sprite in `assets/page.html`.
@@ -2451,6 +2561,35 @@ fn respond(request: tiny_http::Request, state: &AppState) {
         return;
     }
 
+    if let Some(encoded_path) = url.strip_prefix("/local-graph/") {
+        let Some(path) =
+            safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_markdown(path))
+        else {
+            send_not_found(request);
+            return;
+        };
+        match state.backlinks.read() {
+            Ok(index) if !index.ready => send_text(
+                request,
+                202,
+                "Preparing local graph".into(),
+                "text/plain; charset=utf-8",
+            ),
+            Ok(index) => {
+                let json = build_local_graph_json(
+                    &state.root,
+                    &state.index,
+                    &index.by_target,
+                    &index.by_source,
+                    &path,
+                );
+                send_text(request, 200, json, "application/json; charset=utf-8");
+            }
+            Err(_) => send_error(request, 500, "Unable to read graph index"),
+        }
+        return;
+    }
+
     // Canvas JSON is fetched by the client-side board renderer.
     if let Some(encoded_path) = url.strip_prefix("/canvas-data/") {
         let Some(path) =
@@ -2532,8 +2671,11 @@ fn respond(request: tiny_http::Request, state: &AppState) {
             send_note_page(request, state, &state.root.join(index_path));
             return;
         }
-        let content = "<div class=\"layout single\"><main><h1 class=\"note-title\">Vault</h1><p class=\"empty\">Browse folders and files from the navigator, or search above. Press Ctrl+P for commands or Ctrl+O to search.</p></main></div>";
-        send_page(request, state, "Vault", content);
+        let content = format!(
+            "<div class=\"layout\"><main><h1 class=\"note-title\">Vault</h1><p class=\"empty\">Browse folders and files from the navigator, or search above. Press Ctrl+P for commands or Ctrl+O to search.</p></main>{}</div>",
+            toc_aside("")
+        );
+        send_page(request, state, "Vault", &content);
         return;
     }
 
@@ -3332,6 +3474,18 @@ mod page_tests {
     }
 
     #[test]
+    fn single_page_and_graph_keep_the_toc_sidebar_visible() {
+        let page = single_page("Board", "<div>body</div>");
+        assert!(page.contains("<div class=\"layout\"><main>"));
+        assert!(page.contains("<aside aria-label=\"Table of contents\""));
+        assert!(page.contains("No headings"));
+        let graph = render_graph();
+        assert!(graph.contains("<div class=\"layout graph-layout\">"));
+        assert!(graph.contains("<aside aria-label=\"Table of contents\""));
+        assert!(graph.contains("No headings"));
+    }
+
+    #[test]
     fn lan_url_uses_device_ip_and_port() {
         use std::net::{Ipv4Addr, Ipv6Addr};
         assert_eq!(
@@ -3342,6 +3496,52 @@ mod page_tests {
             lan_url(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
             "http://[::1]:8080/"
         );
+    }
+
+    #[test]
+    fn markdown_link_after_embed_in_callout_renders() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultlite-callout-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("dua.webp"), b"fake").unwrap();
+        fs::write(
+            dir.join("Dua.md"),
+            ">[!Dua]\n>![[dua.webp]]\n>[The Difference\\~ Link](https://www.youtube.com/shorts/UTFsRfCY2-4)\n",
+        )
+        .unwrap();
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let source = fs::read_to_string(root.join("Dua.md")).unwrap();
+        let html = render_note(&root, &index, Path::new("Dua.md"), "Dua", &source);
+        assert!(html.contains("class=\"vault-image\""));
+        assert!(html.contains("href=\"https://www.youtube.com/shorts/UTFsRfCY2-4\""));
+        assert!(html.contains(">The Difference~ Link</a>"));
+        assert!(!html.contains("[The Difference"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_graph_json_contains_center_neighbors_and_edges() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultlite-local-graph-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("A.md"), "[[B]] [[C]]\n").unwrap();
+        fs::write(dir.join("B.md"), "[[A]]\n").unwrap();
+        fs::write(dir.join("C.md"), "# C\n").unwrap();
+        fs::write(dir.join("D.md"), "# isolated\n").unwrap();
+        let root = dir.canonicalize().unwrap();
+        let index = VaultIndex::build(&root);
+        let (by_target, by_source) = build_backlink_index(&root, &index);
+        let json =
+            build_local_graph_json(&root, &index, &by_target, &by_source, &root.join("A.md"));
+        assert!(json.contains("{\"title\":\"A\",\"path\":\"A.md\"}"));
+        assert!(json.contains("{\"title\":\"B\",\"path\":\"B.md\"}"));
+        assert!(json.contains("{\"title\":\"C\",\"path\":\"C.md\"}"));
+        assert!(!json.contains("D.md"));
+        assert!(json.contains("\"links\":[[0,1],[0,2],[1,0]]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

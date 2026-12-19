@@ -23,6 +23,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("choose-palette", "Alt+P"),
     ("go-home", "Alt+H"),
     ("open-graph", "Alt+G"),
+    ("toggle-local-graph", "Alt+Shift+G"),
     // These commands are available from the palette and have no default
     // shortcut, so they cannot be triggered accidentally.
     ("toggle-justify", ""),
@@ -248,7 +249,7 @@ fn write_template(path: &Path) -> std::io::Result<()> {
          #   toggle-right-sidebar, toggle-theme, collapse-folders,\n\
          #   expand-folders, font-increase, font-decrease, reset-font-size,\n\
          #   toggle-left-wrap, toggle-right-wrap, choose-palette, go-home,\n\
-         #   open-graph, toggle-toc-level-one, toggle-justify, copy-note,\n\
+         #   open-graph, toggle-local-graph, toggle-toc-level-one, toggle-justify, copy-note,\n\
          #   open-in-obsidian, exit-app, open-config-folder\n\
          \n\
          [commands]\n",
