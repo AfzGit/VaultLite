@@ -1,6 +1,12 @@
 ## Unreleased
 
-- Allow wheel zoom (up to 16×), drag-to-pan, and a **Fit** reset button in the right-sidebar Local graph, matching the main graph's zoom behavior while remaining animation-free and interaction-driven.
+## [1.0.0] - 2026-12-19
+
+- **VaultLite 1.0:** add the interactive full-vault graph view with grid-accelerated force layout, batched canvas rendering, pan/zoom up to 16×, draggable nodes, search highlighting, click-to-open, toolbar button, and `Alt+G`.
+- Add the right-sidebar **Local graph** panel above the TOC with wheel zoom up to 16×, drag-to-pan, a **Fit** reset, hover labels, click-to-open, and `Alt+Shift+G`; it stays available on every view with a placeholder when no note is open.
+- Keep the TOC sidebar and its toggle button visible on every view (Canvas, Bases, images, graph, landing), and fix the mobile right-sidebar drawer, custom port selection, and non-Obsidian folder confirmation warning.
+- Fix Markdown links after wiki embeds inside callouts and other adjacent lines by deferring embedded HTML until after Markdown rendering.
+- Improve performance and memory: compact file indices for vault/backlink maps, bounded 1 MiB frontmatter and 8 MiB note caches, faster keep-alive responses, batched graph drawing, opt-in LAN access with warning and LAN link, Android APK packaging, and benchmark documentation.
 
 ## [0.12.0-preview.1] - 2026-12-19
 
