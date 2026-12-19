@@ -234,6 +234,7 @@ sections:
 5. **Canvas** — `renderCanvasBoard` builds DOM nodes (no `innerHTML` for note
    content), renders basic Markdown in text nodes, supports drag-to-pan, and
    scales around the cursor while zooming.
+- **Note editing:** edit mode loads `/raw/<path>` into a textarea and saves with `POST /api/note/<path>` (loopback + session token only). The endpoint writes only existing Markdown files resolved through `safe_join`, invalidates the note and frontmatter caches, and rebuilds the backlink index (and resets cached graph JSON) in the background. `Ctrl/Cmd+S` saves and `Escape` cancels; save refreshes the current view through `navigateNote`.
 6. **Graph** — `setupGraph` polls `/graph-data`, then `renderGraphView` draws
    all note nodes and resolved links on one canvas. A spatial-grid repulsion +
    spring simulation stops at low alpha; pan/zoom/drag/search redraw on demand.

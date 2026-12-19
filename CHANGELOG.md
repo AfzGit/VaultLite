@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Add optional raw Markdown edit mode: toggle from the right-sidebar pencil button, **Toggle edit mode** palette command, or `Alt+E`; edit in the reading pane with Save/Cancel, `Ctrl/Cmd+S` save, `Escape` cancel, cache invalidation, and background backlink/graph refresh via token-protected loopback-only `POST /api/note/<path>`.
+- Fix Obsidian callouts whose body uses lazy continuation lines (unquoted text following the callout header until a blank line), keeping that text inside the callout box.
+
 ## [1.0.0] - 2026-12-19
 
 - **VaultLite 1.0:** add the interactive full-vault graph view with grid-accelerated force layout, batched canvas rendering, pan/zoom up to 16×, draggable nodes, search highlighting, click-to-open, toolbar button, and `Alt+G`.

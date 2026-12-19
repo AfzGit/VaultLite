@@ -1,13 +1,13 @@
 # VaultLite 1.0.0
 
-**VaultLite** is a lightweight, read-only browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network.
+**VaultLite** is a lightweight local browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network.
 
 The desktop launcher lets you choose a vault, optionally select a homepage note, and start or stop the local server. For scripts and headless workflows, VaultLite also provides a command-line mode.
 
 - **CLI memory usage:** less than `8 MB`
 - **Desktop launcher memory usage:** approximately `70 MB`
 - **Access:** local machine only by default (`127.0.0.1`); opt-in LAN mode (`--lan` or **Allow LAN access**) binds `0.0.0.0` and prints the LAN link
-- **Mode:** read-only
+- **Mode:** read-only by default, with optional raw Markdown edit mode
 
 ![VaultLite screenshot](https://github.com/user-attachments/assets/450f3c16-a64e-45bc-aee8-c884c14b8fd2)
 
@@ -33,7 +33,7 @@ The launcher includes the following controls:
 | **Recent homepages** | Reuse any of the last eight selected homepage entries. |
 | **Homepage note** | Optionally enter a path relative to the vault, such as `Home.md`. |
 | **Port** | Optional server port; `0` selects a free port automatically. |
-| **Start server** | Start the local read-only server and open the vault in your default browser. |
+| **Start server** | Start the local vault server and open the vault in your default browser. |
 | **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
@@ -95,6 +95,14 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Drawn on a single canvas with a spatial-grid force layout that stops once stable, pan/zoom around the cursor, draggable nodes, search highlighting, **Fit**, **Reheat**, and click-to-open-note navigation.
 - Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
 - Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its direct incoming/outgoing links (up to 80 neighbors) as a lightweight radial canvas with wheel zoom (up to 16×), drag-to-pan, **Fit**, hover labels, and click-to-open; the selection persists across views.
+
+### Editing
+
+- Toggle edit mode from the pencil button in the right sidebar, the **Toggle edit mode** command, or `Alt+E`.
+- Opens the current Markdown note as raw text in the reading pane; **Save** writes it back to the vault, while **Cancel** restores the rendered view (and asks before discarding unsaved changes).
+- `Ctrl+S` / `Cmd+S` saves while editing; `Escape` cancels.
+- Saving refreshes the rendered note, frontmatter cache, backlinks, local graph, and full graph data automatically.
+- Only existing Markdown files inside the vault can be edited; creating, renaming, or deleting files is not supported.
 
 ### Reading and layout
 
@@ -169,6 +177,7 @@ Press `Ctrl+O` to open file search.
 | Go to vault home | `Alt+H` |
 | Open graph view | `Alt+G` |
 | Toggle local graph | `Alt+Shift+G` |
+| Toggle edit mode | `Alt+E` |
 
 The following commands are available from the palette and have no default shortcut:
 
@@ -326,9 +335,10 @@ Keyboard shortcut overrides are stored separately in `commands.conf` in the same
 
 ## Known limitations
 
-VaultLite is designed to be a lightweight, read-only viewer, not a complete Obsidian replacement. The following are not implemented:
+VaultLite is designed to be a lightweight local viewer, not a complete Obsidian replacement. The following are not implemented:
 
-- Editing notes or other vault files
+- Rich-text/WYSIWYG editing (edit mode edits raw Markdown only)
+- Creating, renaming, or deleting vault files and folders
 - Obsidian plugins
 - Dataview
 - Full Obsidian Bases expression evaluation, including filters, formulas, grouping, and sorting

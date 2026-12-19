@@ -1458,6 +1458,24 @@ fn render_markdown_fragment(source: &str) -> String {
         });
 
         if let Some((header_idx, kind, title, fold)) = callout_info {
+            // Obsidian allows the callout body to continue on unquoted lines
+            // after the header until a blank line. Treat those lazy
+            // continuation lines as quoted content so they stay inside the
+            // callout instead of becoming separate paragraphs.
+            while i < lines.len() {
+                let raw_line = lines[i];
+                let current = raw_line.trim_start();
+                if current.trim().is_empty() {
+                    break;
+                }
+                let content = if let Some(rest) = current.strip_prefix('>') {
+                    rest.strip_prefix(' ').unwrap_or(rest)
+                } else {
+                    raw_line
+                };
+                quoted.push(content.trim_end_matches(&['\r', '\n'][..]));
+                i += 1;
+            }
             let body_lines = quoted
                 .iter()
                 .enumerate()
@@ -1576,7 +1594,7 @@ fn toc_aside(toc: &str) -> String {
         toc
     };
     format!(
-        "<aside aria-label=\"Table of contents\"><div class=\"toc-heading\"><b>On this page</b><div class=\"toc-actions\"><button class=\"icon-button\" data-toc-resize=\"larger\" type=\"button\" title=\"Increase right sidebar width\" aria-label=\"Increase right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-left\"/></svg></button><button class=\"icon-button\" data-toc-resize=\"smaller\" type=\"button\" title=\"Decrease right sidebar width\" aria-label=\"Decrease right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-right\"/></svg></button><button class=\"icon-button\" data-toc-level-one=\"true\" type=\"button\" title=\"Collapse all headings to level 1\" aria-label=\"Collapse all headings to level 1\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-levels\"/></svg></button><button class=\"icon-button\" data-wrap-control=\"right\" type=\"button\" title=\"Toggle wrapping in table of contents\" aria-label=\"Toggle wrapping in table of contents\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-wrap\"/></svg></button><button class=\"icon-button\" data-command=\"toggle-local-graph\" data-local-graph-toggle type=\"button\" title=\"Show local graph\" aria-label=\"Show local graph\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-graph\"/></svg></button><button class=\"icon-button\" id=\"hide-right-sidebar\" type=\"button\" title=\"Hide right sidebar\" aria-label=\"Hide right sidebar\" data-command=\"toggle-right-sidebar\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-panel-right-close\"/></svg></button></div></div><input id=\"heading-search\" type=\"search\" placeholder=\"Find headings…\" autocomplete=\"off\" aria-label=\"Search headings in this note\"><div class=\"toc\">{}</div></aside>",
+        "<aside aria-label=\"Table of contents\"><div class=\"toc-heading\"><b>On this page</b><div class=\"toc-actions\"><button class=\"icon-button\" data-toc-resize=\"larger\" type=\"button\" title=\"Increase right sidebar width\" aria-label=\"Increase right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-left\"/></svg></button><button class=\"icon-button\" data-toc-resize=\"smaller\" type=\"button\" title=\"Decrease right sidebar width\" aria-label=\"Decrease right sidebar width\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chevron-right\"/></svg></button><button class=\"icon-button\" data-toc-level-one=\"true\" type=\"button\" title=\"Collapse all headings to level 1\" aria-label=\"Collapse all headings to level 1\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-levels\"/></svg></button><button class=\"icon-button\" data-wrap-control=\"right\" type=\"button\" title=\"Toggle wrapping in table of contents\" aria-label=\"Toggle wrapping in table of contents\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-wrap\"/></svg></button><button class=\"icon-button\" data-command=\"toggle-local-graph\" data-local-graph-toggle type=\"button\" title=\"Show local graph\" aria-label=\"Show local graph\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-graph\"/></svg></button><button class=\"icon-button\" data-command=\"toggle-edit-mode\" data-edit-mode-toggle type=\"button\" title=\"Edit note\" aria-label=\"Edit note\" aria-pressed=\"false\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-edit\"/></svg></button><button class=\"icon-button\" id=\"hide-right-sidebar\" type=\"button\" title=\"Hide right sidebar\" aria-label=\"Hide right sidebar\" data-command=\"toggle-right-sidebar\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-panel-right-close\"/></svg></button></div></div><input id=\"heading-search\" type=\"search\" placeholder=\"Find headings…\" autocomplete=\"off\" aria-label=\"Search headings in this note\"><div class=\"toc\">{}</div></aside>",
         content
     )
 }
@@ -2334,10 +2352,113 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
     }
 }
 
+const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
+
+fn invalidate_note_caches(state: &AppState, path: &Path) {
+    if let Ok(mut cache) = state.note_cache.lock() {
+        if let Some(previous) = cache.entries.remove(path) {
+            cache.bytes = cache.bytes.saturating_sub(previous.html.len());
+            cache.oldest.retain(|candidate| candidate != path);
+        }
+    }
+    if let Ok(mut cache) = state.frontmatter_cache.lock() {
+        if let Some(previous) = cache.entries.remove(path) {
+            cache.bytes = cache.bytes.saturating_sub(previous.bytes);
+            cache.oldest.retain(|candidate| candidate != path);
+        }
+    }
+}
+
+fn read_limited_body(request: &mut tiny_http::Request, limit: usize) -> Result<String, ()> {
+    let mut reader = request.as_reader().take((limit + 1) as u64);
+    let mut content = String::new();
+    reader
+        .read_to_string(&mut content)
+        .map(|_| content)
+        .map_err(|_| ())
+}
+
+fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, encoded_path: &str) {
+    if request
+        .body_length()
+        .is_some_and(|length| length > MAX_EDIT_BYTES)
+    {
+        send_text(
+            request,
+            413,
+            "Note is too large to save".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
+    let Some(path) =
+        safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_markdown(path))
+    else {
+        send_not_found(request);
+        return;
+    };
+    let content = match read_limited_body(&mut request, MAX_EDIT_BYTES) {
+        Ok(content) => content,
+        Err(_) => {
+            send_text(
+                request,
+                400,
+                "Note content must be valid UTF-8".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+    };
+    if content.len() > MAX_EDIT_BYTES {
+        send_text(
+            request,
+            413,
+            "Note is too large to save".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
+    if fs::write(&path, content.as_bytes()).is_err() {
+        send_text(
+            request,
+            500,
+            "Unable to save note".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
+    invalidate_note_caches(state, &path);
+    // Rebuild links/graph data in the background so backlinks and graphs
+    // reflect the edited note while readers keep being served.
+    if let Ok(mut guard) = state.backlinks.write() {
+        guard.ready = false;
+    }
+    let rebuild_state = Arc::clone(state);
+    thread::spawn(move || {
+        let (by_target, by_source) =
+            build_backlink_index(&rebuild_state.root, &rebuild_state.index);
+        if let Ok(mut guard) = rebuild_state.backlinks.write() {
+            *guard = BacklinkIndexState {
+                ready: true,
+                by_target,
+                by_source,
+                graph_json: OnceLock::new(),
+            };
+        }
+        eprintln!("Backlink index ready");
+    });
+    send_text(
+        request,
+        200,
+        "{\"ok\":true}".into(),
+        "application/json; charset=utf-8",
+    );
+}
+
 /// Local endpoints for actions that require filesystem or process access.
 /// They are POST-only and require the per-session token embedded in the page,
 /// which keeps other websites from triggering them through the localhost port.
-fn respond_api(request: tiny_http::Request, state: &AppState, route: &str) {
+fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) {
     if !matches!(request.method(), tiny_http::Method::Post) {
         send_text(
             request,
@@ -2367,6 +2488,10 @@ fn respond_api(request: tiny_http::Request, state: &AppState, route: &str) {
             "Invalid session token".into(),
             "text/plain; charset=utf-8",
         );
+        return;
+    }
+    if let Some(encoded_path) = route.strip_prefix("/api/note/") {
+        save_note_content(request, state, encoded_path);
         return;
     }
     match route {
@@ -2478,7 +2603,7 @@ fn send_image_page(request: tiny_http::Request, state: &AppState, path: &Path) {
     );
 }
 
-fn respond(request: tiny_http::Request, state: &AppState) {
+fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
     let url = request.url().split('?').next().unwrap_or("/").to_string();
 
     if url.starts_with("/api/") {
@@ -3575,6 +3700,27 @@ mod page_tests {
         assert!(html.contains("href=\"/note/A%2Emd\""));
         assert!(html.contains("href=\"/note/C%2Emd\""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn callout_lazy_continuation_lines_stay_inside_callout() {
+        let source = ">[!Note] Arabic\nنص عربي\n\n>[!Warning] Transliteration\nLatin text\n\n>[!tip] English\nEnglish text\n\n>1 \"Footnote quote\"\n";
+        let html = render_markdown_fragment(source);
+
+        let note_start = html.find("callout-note").expect("note callout missing");
+        let warning_start = html
+            .find("callout-warning")
+            .expect("warning callout missing");
+        let tip_start = html.find("callout-tip").expect("tip callout missing");
+        let quote_start = html.find("<blockquote>").expect("standalone quote missing");
+
+        assert!(html[note_start..warning_start].contains("نص عربي"));
+        assert!(html[note_start..warning_start].contains("callout-content"));
+        assert!(html[warning_start..tip_start].contains("Latin text"));
+        assert!(html[warning_start..tip_start].contains("callout-content"));
+        assert!(html[tip_start..quote_start].contains("English text"));
+        assert!(html[tip_start..quote_start].contains("callout-content"));
+        assert!(html[quote_start..].contains("Footnote quote"));
     }
 
     #[test]

@@ -749,6 +749,42 @@ body.command-open { overflow: hidden; }
 .local-graph-body canvas.is-node-hover { cursor: pointer; }
 .local-graph-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; color: var(--muted); font-size: 11px; text-align: center; }
 
+/* Note edit mode */
+body.edit-mode .properties,
+body.edit-mode .backlinks { display: none; }
+.note-editor { margin: 0 0 24px; }
+.note-editor-toolbar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
+.note-editor-status { flex: 1 1 auto; font-size: 12px; color: var(--muted); }
+.note-editor-button {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.note-editor-button.primary { border-color: var(--accent); color: var(--accent); }
+.note-editor-button:hover { background: var(--hover); }
+.note-editor-button:disabled { opacity: 0.55; cursor: default; }
+.note-editor-textarea {
+  display: block;
+  width: 100%;
+  min-height: min(68vh, 760px);
+  resize: vertical;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--fg);
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
+  tab-size: 2;
+  white-space: pre-wrap;
+  outline: none;
+}
+.note-editor-textarea:focus { border-color: var(--accent); }
+
 /* Toast feedback for commands */
 .toast {
   position: fixed;

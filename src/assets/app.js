@@ -2055,6 +2055,174 @@
     setupLocalGraph();
   };
 
+  /* Note edit mode --------------------------------------------------------- */
+
+  let editModeActive = false;
+  let editModeLoading = false;
+  let editSession = null;
+
+  const syncEditModeButtons = () => {
+    const noteAvailable = !!currentNotePath();
+    const shortcut = formatShortcut(BINDINGS['toggle-edit-mode'] || '');
+    document.querySelectorAll('[data-edit-mode-toggle]').forEach(button => {
+      const label = editModeActive ? 'Stop editing' : (noteAvailable ? 'Edit note' : 'Open a note to edit');
+      button.title = shortcut ? `${label} (${shortcut})` : label;
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', String(editModeActive));
+      button.disabled = !noteAvailable && !editModeActive;
+    });
+  };
+
+  const leaveNoteEdit = restore => {
+    const session = editSession;
+    editSession = null;
+    editModeActive = false;
+    body.classList.remove('edit-mode');
+    if (session) {
+      if (session.cleanup) session.cleanup();
+      if (session.wrapper && session.wrapper.isConnected) session.wrapper.remove();
+      if (restore && session.article && session.article.isConnected) session.article.hidden = false;
+    }
+    syncEditModeButtons();
+  };
+
+  const enterNoteEdit = (encoded, source) => {
+    const article = document.querySelector('.layout > main > article');
+    if (!article || !article.parentElement) {
+      showToast('Open a Markdown note before editing.', true);
+      return;
+    }
+    const main = article.parentElement;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'note-editor';
+    wrapper.id = 'note-editor';
+    const toolbar = document.createElement('div');
+    toolbar.className = 'note-editor-toolbar';
+    const status = document.createElement('span');
+    status.className = 'note-editor-status';
+    status.textContent = 'Editing raw Markdown';
+    const saveButton = document.createElement('button');
+    saveButton.type = 'button';
+    saveButton.className = 'note-editor-button primary';
+    saveButton.textContent = 'Save';
+    const cancelButton = document.createElement('button');
+    cancelButton.type = 'button';
+    cancelButton.className = 'note-editor-button';
+    cancelButton.textContent = 'Cancel';
+    toolbar.append(status, saveButton, cancelButton);
+    const textarea = document.createElement('textarea');
+    textarea.className = 'note-editor-textarea';
+    textarea.id = 'note-editor-textarea';
+    textarea.spellcheck = false;
+    textarea.setAttribute('aria-label', 'Edit note Markdown');
+    textarea.value = source;
+    wrapper.append(toolbar, textarea);
+    article.hidden = true;
+    main.insertBefore(wrapper, article);
+    body.classList.add('edit-mode');
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const session = {
+      encoded,
+      article,
+      wrapper,
+      textarea,
+      status,
+      original: source,
+      dirty: false,
+      saving: false,
+      cleanup: () => controller.abort(),
+    };
+    editSession = session;
+    editModeActive = true;
+
+    const cancel = () => {
+      if (session.dirty && !window.confirm('Discard unsaved changes?')) return;
+      leaveNoteEdit(true);
+    };
+    const save = async () => {
+      if (session.saving) return;
+      session.saving = true;
+      saveButton.disabled = true;
+      cancelButton.disabled = true;
+      status.textContent = 'Saving…';
+      try {
+        const response = await fetch('/api/note/' + encoded, {
+          method: 'POST',
+          headers: {
+            'X-VaultLite-Token': runtimeToken,
+            'Content-Type': 'text/plain; charset=utf-8',
+          },
+          body: textarea.value,
+        });
+        if (!response.ok) {
+          const message = await response.text();
+          throw new Error(message || 'Unable to save note');
+        }
+        session.original = textarea.value;
+        session.dirty = false;
+        session.saving = false;
+        leaveNoteEdit(false);
+        showToast('Note saved.');
+        await navigateNote(location.pathname + location.search + location.hash, false);
+      } catch (error) {
+        if (editSession === session) {
+          session.saving = false;
+          saveButton.disabled = false;
+          cancelButton.disabled = false;
+          status.textContent = 'Save failed';
+          showToast(error.message || 'Could not save note.', true);
+        }
+      }
+    };
+
+    textarea.addEventListener('input', () => {
+      session.dirty = textarea.value !== session.original;
+      if (session.dirty) status.textContent = 'Unsaved changes';
+      else status.textContent = 'Editing raw Markdown';
+    }, { signal });
+    textarea.addEventListener('keydown', event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        save();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        cancel();
+      }
+    }, { signal });
+    saveButton.addEventListener('click', save, { signal });
+    cancelButton.addEventListener('click', cancel, { signal });
+    syncEditModeButtons();
+    textarea.focus();
+  };
+
+  const toggleEditMode = async () => {
+    if (editModeActive) {
+      if (editSession && editSession.dirty && !window.confirm('Discard unsaved changes?')) return;
+      leaveNoteEdit(true);
+      return;
+    }
+    if (editModeLoading) return;
+    const encoded = currentNotePath();
+    if (!encoded) {
+      showToast('Open a Markdown note before editing.', true);
+      return;
+    }
+    editModeLoading = true;
+    try {
+      const response = await fetch('/raw/' + encoded, { cache: 'no-store' });
+      if (!response.ok) throw new Error('Could not load note source');
+      const source = await response.text();
+      if (currentNotePath() !== encoded) return;
+      if (!editModeActive) enterNoteEdit(encoded, source);
+    } catch (_) {
+      showToast('Could not load note source.', true);
+    } finally {
+      editModeLoading = false;
+    }
+  };
+
   /* In-page navigation ----------------------------------------------------- */
 
   let navigationController = null;
@@ -2085,6 +2253,7 @@
         cleanupLocalGraph();
         cleanupLocalGraph = null;
       }
+      if (editModeActive) leaveNoteEdit(false);
       content.innerHTML = await response.text();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
@@ -2098,6 +2267,7 @@
       setupCanvas();
       setupGraph();
       setupLocalGraph();
+      syncEditModeButtons();
       if (kind === 'note') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
@@ -2162,6 +2332,7 @@
     { id: 'go-home', title: 'Go to vault home', keywords: 'start index home', run: () => { if (location.pathname !== '/') location.assign('/'); } },
     { id: 'open-graph', title: 'Open graph view', keywords: 'links connections network notes graph', run: openGraph },
     { id: 'toggle-local-graph', title: 'Toggle local graph', keywords: 'sidebar neighborhood connections links graph', run: toggleLocalGraph },
+    { id: 'toggle-edit-mode', title: 'Toggle edit mode', keywords: 'edit write modify save markdown text note', run: toggleEditMode },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
@@ -2412,6 +2583,7 @@
   setupCanvas();
   setupGraph();
   setupLocalGraph();
+  syncEditModeButtons();
   const initialNotePath = location.pathname.startsWith('/note/') ? location.pathname.slice('/note/'.length) :
     (location.pathname.startsWith('/file/') && location.pathname.toLowerCase().endsWith('.md') ? location.pathname.slice('/file/'.length) : null);
   if (initialNotePath) hydrateBacklinks(initialNotePath);
