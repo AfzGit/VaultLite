@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [0.11.0-preview.1] - 2026-12-19
+
 - Add the interactive graph view: canvas-rendered notes/links with grid-accelerated force layout, pan/zoom, node dragging, search highlighting, click-to-open, graph icon button, `open-graph` palette command (`Alt+G`), and lazily cached `/graph-data` JSON built from the backlink index.
 - Add a custom port field to the desktop launcher and Android app (`0` keeps automatic free-port selection).
 - Allow non-Obsidian folders (no `.obsidian` directory) in the desktop launcher and Android app after a one-time warning/confirmation dialog.
