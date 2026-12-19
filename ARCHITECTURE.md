@@ -19,8 +19,9 @@ rendering workflows, and the quirks worth knowing before changing the code.
 | `src/assets/app.css` | Theme variables, reading layout, sidebar/TOC, canvas, palette, responsive rules. |
 | `README.md` | User-facing feature and configuration documentation. |
 | `CHANGELOG.md` | Per-release change log; the release workflow promotes `Unreleased` entries. |
-| `scripts/` | Dependency-free Node helpers for version bumps, changelog extraction, and tag verification. |
-| `.github/workflows/` | `ci.yml` (checks) and `release.yml` (version bump, build matrix, publish). |
+| `scripts/` | Dependency-free Node helpers for version bumps, changelog extraction, and tag verification, plus `build-android.sh` for cross-compiling the Android server binaries. |
+| `android/` | Gradle Android project: a WebView `MainActivity` that launches the bundled Rust server and opens its localhost URL. |
+| `.github/workflows/` | `ci.yml` (checks), `android.yml` (debug APK artifact), and `release.yml` (version bump, desktop + Android build matrix, publish). |
 
 `main.rs` is intentionally a single binary crate. Most server-side helpers are
 free functions; shared state lives in `AppState`. The file is large but divided
@@ -36,7 +37,11 @@ into clearly commented sections (index, rendering, routes, launcher, tests).
   thread. The launcher displays the URL and can open the browser.
 - **Any CLI argument** → `run_cli()` parses `--vault`, `--port`, `--index`, and
   related flags, then serves until interrupted. On Windows a console is
-  attached first (`attach_cli_console`).
+  attached first (`attach_cli_console`). On Android the CLI is the only runtime
+  mode: the APK's `MainActivity` starts the bundled binary with `--vault` and
+  `--port 0`, reads the printed localhost URL, and loads it in a WebView. The
+  desktop GUI dependencies (`eframe`, `tinyfiledialogs`) are excluded from
+  Android builds, and Android is treated as a CLI-only target.
 
 `start_server_for_vault` binds `tiny_http::Server` and returns a
 `RunningServer`; its `Drop` implementation stops the server thread when the
@@ -45,7 +50,10 @@ a server still holds `target/debug/vaultlite.exe`.
 
 ## HTTP server
 
-The server is deliberately synchronous and stateless per request. `respond`
+The server is deliberately synchronous and stateless per request. A single
+`bind_local_server` helper binds `127.0.0.1`, enables `TCP_NODELAY` on the
+listening socket (accepted sockets inherit it, avoiding Nagle/delayed-ACK stalls
+on keep-alive responses) and hands the listener to `tiny_http`. `respond`
 dispatches on the URL prefix:
 
 | Route | Behaviour |
@@ -67,7 +75,9 @@ All filesystem paths pass through `safe_join`, which percent-decodes, rejects
 absolute paths and `..` components, and canonicalizes the result under the vault
 root. Path components in links use `url_path`, which percent-encodes with
 `NON_ALPHANUMERIC`; as a result even `.` becomes `%2E` (for example
-`/note/B%2Emd`). Tests assert these encoded forms.
+`/note/B%2Emd`). Tests assert these encoded forms. Raw `/file/` and `/asset/`
+responses stream bytes from disk with `Response::from_file` rather than loading
+whole files into memory.
 
 ### Session token and APIs
 
@@ -156,12 +166,17 @@ navigation, while modifier/middle clicks retain browser behaviour.
 bounded by `CACHE_LIMIT`. The cache is keyed by canonical path and cleared when
 the vault changes. Because render output for an embedding note depends on other
 files, those notes bypass the cache. The cache stores final article HTML, not
-the full page shell.
+the full page shell. Cached title and HTML are held as `Arc<str>` values, so
+cache hits and `/fragment/` responses share them without copying; `page()`
+assembles the shell from pre-split template segments in a single allocation.
 
 ## Other renderers
 
 - `render_base` reads an Obsidian `.base` YAML definition and renders a table,
-  resolving note properties (`frontmatter_property`, `base_field`).
+  resolving note properties (`BaseFile`). Each file's metadata is read once per
+  render, and parsed frontmatter is cached in `AppState::frontmatter_cache`
+  keyed by size and modification time, so unchanged notes are not reparsed on
+  every view.
 - `render_canvas` emits a host element plus a data URL; `renderCanvasBoard` in
   `app.js` draws the board client-side. Canvas rendering is read-only.
 - `render_image` produces a standalone preview.
@@ -185,7 +200,8 @@ sections:
    fixed controls.
 3. **File tree and fuzzy search** — folders persist their state; search ranks
    filenames and paths (substring, subsequence, bounded typo distance). The
-   command palette reuses `fuzzyScore`.
+   command palette reuses `fuzzyScoreTokens`. Normalized file words and query
+   tokens are prepared once per search rather than per file.
 4. **Backlinks** — polls `/backlinks/` until the server index is ready, then
    replaces the placeholder table.
 5. **Canvas** — `renderCanvasBoard` builds DOM nodes (no `innerHTML` for note
@@ -267,6 +283,24 @@ VaultLite is a local-only reader. It still treats vault content as untrusted:
 
 There is no authentication on read routes; bind to loopback only. Do not expose
 the server on a public interface.
+
+## Android packaging
+
+`scripts/build-android.sh` cross-compiles the same `vaultlite` binary for
+`aarch64-linux-android` (`arm64-v8a`) and `x86_64-linux-android` (`x86_64`) with
+the NDK, copying each stripped PIE executable to
+`android/app/src/main/jniLibs/<abi>/libvaultlite.so`. The Gradle project packages
+those libraries with `useLegacyPackaging = true`, so the app can execute
+`libvaultlite.so` from `ApplicationInfo.nativeLibraryDir`.
+
+`MainActivity` keeps a path field for the vault folder, requests all-files access
+when the path is under shared external storage, and starts the bundled server
+with `HOME`, `XDG_CONFIG_HOME`, and `TMPDIR` pointed at app-writable directories.
+Servers bind a random localhost port; the activity parses the URL from server
+output and hands it to a WebView with JavaScript and DOM storage enabled (needed
+for preferences and in-page navigation). WebView links to non-localhost hosts
+open in the system browser. The Gradle `versionName`/`versionCode` are derived
+from `Cargo.toml`, so release bumps stay in sync automatically.
 
 ## Development workflow
 

@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(target_os = "android", allow(dead_code))]
 
 mod config;
 
@@ -9,7 +10,7 @@ use regex::Regex;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
-    io::Read,
+    io::{self, Read},
 };
 use std::{
     env, fs,
@@ -67,25 +68,36 @@ fn html_tag_regex() -> &'static Regex {
 }
 
 fn open_default_browser(url: &str) {
-    #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(url).spawn();
-    if let Err(error) = result {
-        eprintln!("Could not open the default browser automatically: {error}");
+    #[cfg(target_os = "android")]
+    let _ = url;
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open").arg(url).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open").arg(url).spawn();
+        if let Err(error) = result {
+            eprintln!("Could not open the default browser automatically: {error}");
+        }
     }
 }
 
 fn esc(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            _ => output.push(character),
+        }
+    }
+    output
 }
 
 fn url_path(value: &str) -> String {
@@ -199,7 +211,8 @@ impl VaultIndex {
 struct CachedNote {
     modified: Option<SystemTime>,
     len: u64,
-    html: String,
+    title: Arc<str>,
+    html: Arc<str>,
 }
 
 // FIFO eviction keeps inserts O(1) amortized. The previous implementation
@@ -210,6 +223,12 @@ struct NoteCache {
     entries: HashMap<PathBuf, CachedNote>,
     oldest: VecDeque<PathBuf>,
     bytes: usize,
+}
+
+struct CachedFrontmatter {
+    len: u64,
+    modified: Option<SystemTime>,
+    properties: Arc<Vec<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -225,6 +244,7 @@ struct AppState {
     nav_html: String,
     index_page: Option<PathBuf>,
     note_cache: Mutex<NoteCache>,
+    frontmatter_cache: Mutex<HashMap<PathBuf, CachedFrontmatter>>,
     backlinks: RwLock<BacklinkIndexState>,
     config_json: String,
     token: String,
@@ -248,28 +268,24 @@ fn session_token() -> String {
     format!("{:x}{:x}{:x}", nanos, process::id(), nanos >> 32)
 }
 
-fn cached_note(state: &AppState, path: &Path) -> std::io::Result<(String, String)> {
+fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)> {
     const CACHE_LIMIT: usize = 32 * 1024 * 1024;
     let metadata = fs::metadata(path)?;
     let modified = metadata.modified().ok();
     let len = metadata.len();
-    let title = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
 
     if let Ok(cache) = state.note_cache.lock() {
         if let Some(entry) = cache.entries.get(path) {
             if entry.len == len && entry.modified == modified {
-                return Ok((title, entry.html.clone()));
+                return Ok((entry.title.clone(), entry.html.clone()));
             }
         }
     }
 
+    let title: Arc<str> = stem_title(path).into();
     let source = fs::read_to_string(path)?;
     let relative = path.strip_prefix(&state.root).unwrap_or(path);
-    let html = render_note(&state.root, &state.index, relative, &title, &source);
+    let html: Arc<str> = render_note(&state.root, &state.index, relative, &title, &source).into();
 
     // Notes that embed other Markdown are rendered on every request so changes
     // in the embedded note show up without restarting. Other notes are safe to
@@ -298,6 +314,7 @@ fn cached_note(state: &AppState, path: &Path) -> std::io::Result<(String, String
                 CachedNote {
                     modified,
                     len,
+                    title: title.clone(),
                     html: html.clone(),
                 },
             );
@@ -1441,83 +1458,191 @@ fn render_note(
     output
 }
 
-fn frontmatter_property(path: &Path, wanted: &str) -> String {
+fn frontmatter_properties(path: &Path) -> Vec<(String, String)> {
     if !is_markdown(path) {
-        return String::new();
+        return Vec::new();
     }
     let Ok(file) = fs::File::open(path) else {
-        return String::new();
+        return Vec::new();
     };
     let mut source = String::new();
     if file.take(256 * 1024).read_to_string(&mut source).is_err() {
-        return String::new();
+        return Vec::new();
     }
     let source = source.trim_start_matches('\u{feff}');
     let mut lines = source.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return String::new();
+        return Vec::new();
     }
+    let mut properties = Vec::new();
     for line in lines {
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
             break;
         }
         if let Some((key, value)) = trimmed.split_once(':') {
-            if key.trim().eq_ignore_ascii_case(wanted) {
-                return value
+            properties.push((
+                key.trim().to_string(),
+                value
                     .trim()
                     .trim_matches(|ch| ch == '"' || ch == '\'')
-                    .to_string();
+                    .to_string(),
+            ));
+        }
+    }
+    properties
+}
+
+fn cached_frontmatter(
+    path: &Path,
+    cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
+    len: u64,
+    modified: Option<SystemTime>,
+) -> Arc<Vec<(String, String)>> {
+    if let Ok(entries) = cache.lock() {
+        if let Some(entry) = entries.get(path) {
+            if entry.len == len && entry.modified == modified {
+                return entry.properties.clone();
             }
         }
     }
-    String::new()
+    let properties = Arc::new(frontmatter_properties(path));
+    if let Ok(mut entries) = cache.lock() {
+        entries.insert(
+            path.to_path_buf(),
+            CachedFrontmatter {
+                len,
+                modified,
+                properties: properties.clone(),
+            },
+        );
+    }
+    properties
 }
 
-fn base_field(path: &Path, root: &Path, field: &str) -> String {
-    let relative = path
-        .strip_prefix(root)
-        .map(normalized_rel)
-        .unwrap_or_default();
-    let name = path
-        .file_stem()
-        .or_else(|| path.file_name())
-        .map(|v| v.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = path
-        .extension()
-        .map(|v| v.to_string_lossy().to_string())
-        .unwrap_or_default();
-    match field.trim() {
-        "file.name" => name,
-        "file.path" => relative,
-        "file.folder" => path
-            .parent()
-            .and_then(|p| p.strip_prefix(root).ok())
+struct BaseFile<'a> {
+    path: &'a Path,
+    relative: String,
+    folder: String,
+    label: String,
+    href: String,
+    target: &'static str,
+    metadata: Option<fs::Metadata>,
+    properties: Option<Arc<Vec<(String, String)>>>,
+}
+
+impl<'a> BaseFile<'a> {
+    fn new(root: &Path, path: &'a Path) -> Self {
+        let relative = path
+            .strip_prefix(root)
             .map(normalized_rel)
-            .unwrap_or_default(),
-        "file.ext" => ext,
-        "file.size" => fs::metadata(path)
-            .map(|m| m.len().to_string())
-            .unwrap_or_default(),
-        "file.mtime" => fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs().to_string())
-            .unwrap_or_default(),
-        value if value.starts_with("note.") => frontmatter_property(path, &value[5..]),
-        value if !value.contains('.') => frontmatter_property(path, value),
-        _ => String::new(),
+            .unwrap_or_default();
+        let folder = path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(root).ok())
+            .map(normalized_rel)
+            .unwrap_or_default();
+        let encoded = url_path(&relative);
+        let label = path
+            .file_stem()
+            .or_else(|| path.file_name())
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let route = if is_markdown(path) {
+            "note"
+        } else if is_image(path) {
+            "image"
+        } else if is_base(path) {
+            "base"
+        } else if is_canvas(path) {
+            "canvas"
+        } else {
+            "file"
+        };
+        Self {
+            path,
+            href: format!("/{}/{}", route, encoded),
+            relative,
+            folder,
+            label,
+            target: if is_pdf(path) {
+                " target=\"_blank\" rel=\"noopener\""
+            } else {
+                ""
+            },
+            metadata: fs::metadata(path).ok(),
+            properties: None,
+        }
+    }
+
+    fn property(
+        &mut self,
+        field: &str,
+        cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
+    ) -> String {
+        match field.trim() {
+            "file.name" => self.label.clone(),
+            "file.path" => self.relative.clone(),
+            "file.folder" => self.folder.clone(),
+            "file.ext" => self
+                .path
+                .extension()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            "file.size" => self
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.len().to_string())
+                .unwrap_or_default(),
+            "file.mtime" => self
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs().to_string())
+                .unwrap_or_default(),
+            value if value.starts_with("note.") => self.frontmatter(&value[5..], cache),
+            value if !value.contains('.') => self.frontmatter(value, cache),
+            _ => String::new(),
+        }
+    }
+
+    fn frontmatter(
+        &mut self,
+        wanted: &str,
+        cache: &Mutex<HashMap<PathBuf, CachedFrontmatter>>,
+    ) -> String {
+        if !is_markdown(self.path) {
+            return String::new();
+        }
+        if self.properties.is_none() {
+            let len = self
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            let modified = self
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok());
+            self.properties = Some(cached_frontmatter(self.path, cache, len, modified));
+        }
+        self.properties
+            .as_ref()
+            .and_then(|properties| {
+                properties
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value.clone())
+            })
+            .unwrap_or_default()
     }
 }
 
-fn render_base(root: &Path, index: &VaultIndex, path: &Path) -> String {
-    let title = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+fn render_base(state: &AppState, path: &Path) -> String {
+    let root = &state.root;
+    let index = &state.index;
+    let title = stem_title(path);
     let source = fs::read_to_string(path).unwrap_or_default();
     let base: serde_yaml::Value = serde_yaml::from_str(&source).unwrap_or(serde_yaml::Value::Null);
     let first_view = base
@@ -1562,79 +1687,34 @@ fn render_base(root: &Path, index: &VaultIndex, path: &Path) -> String {
     if has_filters {
         html_out.push_str("<p class=\"base-note\">This lightweight viewer displays the base columns but does not evaluate Bases filter expressions or formulas.</p>");
     }
-    let files: Vec<&PathBuf> = index
+    let mut files: Vec<BaseFile> = index
         .files
         .iter()
         .filter(|candidate| candidate.as_path() != path)
         .take(limit)
+        .map(|file| BaseFile::new(root, file))
         .collect();
     if view_type.eq_ignore_ascii_case("list") {
         html_out.push_str("<ul class=\"base-list\">");
         for file in &files {
-            let relative = file
-                .strip_prefix(root)
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let encoded = url_path(&relative);
-            let href = if is_markdown(file) {
-                format!("/note/{}", encoded)
-            } else if is_image(file) {
-                format!("/image/{}", encoded)
-            } else if is_base(file) {
-                format!("/base/{}", encoded)
-            } else if is_canvas(file) {
-                format!("/canvas/{}", encoded)
-            } else {
-                format!("/file/{}", encoded)
-            };
-            let label = file
-                .file_stem()
-                .or_else(|| file.file_name())
-                .map(|v| v.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let target = if is_pdf(file) {
-                " target=\"_blank\" rel=\"noopener\""
-            } else {
-                ""
-            };
             html_out.push_str(&format!(
                 "<li><a href=\"{}\"{}>{}</a></li>",
-                href,
-                target,
-                esc(&label)
+                file.href,
+                file.target,
+                esc(&file.label)
             ));
         }
         html_out.push_str("</ul>");
     } else if view_type.eq_ignore_ascii_case("cards") || view_type.eq_ignore_ascii_case("kanban") {
         html_out.push_str("<div class=\"base-cards\">");
         for file in &files {
-            let relative = file
-                .strip_prefix(root)
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let encoded = url_path(&relative);
-            let href = if is_markdown(file) {
-                format!("/note/{}", encoded)
-            } else if is_image(file) {
-                format!("/image/{}", encoded)
-            } else if is_base(file) {
-                format!("/base/{}", encoded)
-            } else if is_canvas(file) {
-                format!("/canvas/{}", encoded)
-            } else {
-                format!("/file/{}", encoded)
-            };
-            let label = file
-                .file_stem()
-                .or_else(|| file.file_name())
-                .map(|v| v.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let target = if is_pdf(file) {
-                " target=\"_blank\" rel=\"noopener\""
-            } else {
-                ""
-            };
-            html_out.push_str(&format!("<div class=\"base-card\"><a href=\"{}\"{}>{}</a><div class=\"base-note\">{}</div></div>", href, target, esc(&label), esc(&relative)));
+            html_out.push_str(&format!(
+                "<div class=\"base-card\"><a href=\"{}\"{}>{}</a><div class=\"base-note\">{}</div></div>",
+                file.href,
+                file.target,
+                esc(&file.label),
+                esc(&file.relative)
+            ));
         }
         html_out.push_str("</div>");
     } else {
@@ -1646,34 +1726,14 @@ fn render_base(root: &Path, index: &VaultIndex, path: &Path) -> String {
             ));
         }
         html_out.push_str("</tr></thead><tbody>");
-        for file in &files {
-            let relative = file
-                .strip_prefix(root)
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let encoded = url_path(&relative);
-            let href = if is_markdown(file) {
-                format!("/note/{}", encoded)
-            } else if is_image(file) {
-                format!("/image/{}", encoded)
-            } else if is_base(file) {
-                format!("/base/{}", encoded)
-            } else if is_canvas(file) {
-                format!("/canvas/{}", encoded)
-            } else {
-                format!("/file/{}", encoded)
-            };
+        for file in &mut files {
             html_out.push_str("<tr>");
             for (column_index, field) in fields.iter().enumerate() {
-                let value = base_field(file, root, field);
+                let value = file.property(field, &state.frontmatter_cache);
                 if field == "file.name" || column_index == 0 {
-                    let target = if is_pdf(file) {
-                        " target=\"_blank\" rel=\"noopener\""
-                    } else {
-                        ""
-                    };
                     let label = if value.is_empty() {
-                        file.file_name()
+                        file.path
+                            .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string()
@@ -1682,8 +1742,8 @@ fn render_base(root: &Path, index: &VaultIndex, path: &Path) -> String {
                     };
                     html_out.push_str(&format!(
                         "<td><a href=\"{}\"{}>{}</a></td>",
-                        href,
-                        target,
+                        file.href,
+                        file.target,
                         esc(&label)
                     ));
                 } else {
@@ -1698,37 +1758,45 @@ fn render_base(root: &Path, index: &VaultIndex, path: &Path) -> String {
     html_out
 }
 
+fn single_page(title: &str, body: &str) -> String {
+    format!(
+        "<div class=\"layout single\"><main><h1 class=\"note-title\">{}</h1>{}</main></div>",
+        esc(title),
+        body
+    )
+}
+
 fn render_image(root: &Path, path: &Path) -> String {
-    let title = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    let title = file_title(path);
     let relative = path
         .strip_prefix(root)
         .map(normalized_rel)
         .unwrap_or_default();
     let encoded = url_path(&relative);
-    format!("<div class=\"layout single\"><main><h1 class=\"note-title\">{}</h1><article class=\"file-preview\"><img src=\"/asset/{}\" alt=\"{}\" decoding=\"async\"></article></main></div>", esc(&title), encoded, esc(&title))
+    single_page(
+        &title,
+        &format!(
+            "<article class=\"file-preview\"><img src=\"/asset/{}\" alt=\"{}\" decoding=\"async\"></article>",
+            encoded,
+            esc(&title)
+        ),
+    )
 }
 
 /// Canvas files are rendered client-side from their JSON source so the board
 /// can be panned and zoomed without shipping a large HTML tree from Rust.
 fn render_canvas(root: &Path, path: &Path) -> String {
-    let title = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
     let relative = path
         .strip_prefix(root)
         .map(normalized_rel)
         .unwrap_or_default();
     let encoded = url_path(&relative);
-    format!(
-        "<div class=\"layout single\"><main><h1 class=\"note-title\">{}</h1><div class=\"canvas-host\" id=\"canvas-host\" data-canvas-url=\"/canvas-data/{}\"><div class=\"canvas-status\">Loading canvas…</div></div></main></div>",
-        esc(&title),
-        encoded
+    single_page(
+        &stem_title(path),
+        &format!(
+            "<div class=\"canvas-host\" id=\"canvas-host\" data-canvas-url=\"/canvas-data/{}\"><div class=\"canvas-status\">Loading canvas…</div></div>",
+            encoded
+        ),
     )
 }
 
@@ -1831,14 +1899,69 @@ const PAGE_TEMPLATE: &str = include_str!("assets/page.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
 
+struct PageTemplate {
+    before_title: &'static str,
+    after_title: &'static str,
+    after_css: &'static str,
+    after_nav: &'static str,
+    after_content: &'static str,
+    after_config: &'static str,
+    after_js: &'static str,
+}
+
+fn page_template() -> &'static PageTemplate {
+    static TEMPLATE: OnceLock<PageTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let (before_title, rest) = PAGE_TEMPLATE.split_once("__TITLE__").unwrap();
+        let (after_title, rest) = rest.split_once("__CSS__").unwrap();
+        let (after_css, rest) = rest.split_once("__NAV__").unwrap();
+        let (after_nav, rest) = rest.split_once("__CONTENT__").unwrap();
+        let (after_content, rest) = rest.split_once("__CONFIG__").unwrap();
+        let (after_config, after_js) = rest.split_once("__JS__").unwrap();
+        PageTemplate {
+            before_title,
+            after_title,
+            after_css,
+            after_nav,
+            after_content,
+            after_config,
+            after_js,
+        }
+    })
+}
+
 fn page(title: &str, content: &str, nav_html: &str, config_json: &str) -> String {
-    PAGE_TEMPLATE
-        .replace("__CSS__", APP_CSS)
-        .replace("__JS__", APP_JS)
-        .replace("__CONFIG__", config_json)
-        .replace("__TITLE__", &esc(title))
-        .replace("__NAV__", nav_html)
-        .replace("__CONTENT__", content)
+    let template = page_template();
+    let escaped_title = esc(title);
+    let mut output = String::with_capacity(
+        template.before_title.len()
+            + escaped_title.len()
+            + template.after_title.len()
+            + APP_CSS.len()
+            + template.after_css.len()
+            + nav_html.len()
+            + template.after_nav.len()
+            + content.len()
+            + template.after_content.len()
+            + config_json.len()
+            + template.after_config.len()
+            + APP_JS.len()
+            + template.after_js.len(),
+    );
+    output.push_str(template.before_title);
+    output.push_str(&escaped_title);
+    output.push_str(template.after_title);
+    output.push_str(APP_CSS);
+    output.push_str(template.after_css);
+    output.push_str(nav_html);
+    output.push_str(template.after_nav);
+    output.push_str(content);
+    output.push_str(template.after_content);
+    output.push_str(config_json);
+    output.push_str(template.after_config);
+    output.push_str(APP_JS);
+    output.push_str(template.after_js);
+    output
 }
 fn content_type(path: &Path) -> &'static str {
     match path
@@ -1884,30 +2007,66 @@ fn send_text(request: tiny_http::Request, status: u16, body: String, mime: &str)
     let _ = request.respond(response);
 }
 
-fn send_inline_image(request: tiny_http::Request, path: &Path) {
+struct SharedReader {
+    data: Arc<str>,
+    position: usize,
+}
+
+impl Read for SharedReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.data.as_bytes();
+        if self.position >= bytes.len() {
+            return Ok(0);
+        }
+        let count = buffer.len().min(bytes.len() - self.position);
+        buffer[..count].copy_from_slice(&bytes[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+fn send_shared_text(request: tiny_http::Request, status: u16, body: Arc<str>, mime: &str) {
+    let mut headers = Vec::with_capacity(1);
+    if let Ok(header) = Header::from_bytes("Content-Type", mime) {
+        headers.push(header);
+    }
+    let length = body.len();
+    let reader = SharedReader {
+        data: body,
+        position: 0,
+    };
+    let response = Response::new(StatusCode(status), headers, reader, Some(length), None);
+    let _ = request.respond(response);
+}
+
+fn send_file(request: tiny_http::Request, path: &Path, inline: bool) {
     match fs::File::open(path) {
         Ok(file) => {
-            // Stream image bytes from disk rather than loading large attachments
-            // into a temporary Vec for every request.
             let mut response = Response::from_file(file);
-            if let Ok(header) = Header::from_bytes("Content-Type", content_type(path)) {
-                response = response.with_header(header);
+            for (name, value) in [
+                ("Content-Type", content_type(path)),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Cache-Control", "public, max-age=3600"),
+            ] {
+                if let Ok(header) = Header::from_bytes(name, value) {
+                    response = response.with_header(header);
+                }
             }
-            if let Ok(header) = Header::from_bytes("Content-Disposition", "inline") {
-                response = response.with_header(header);
-            }
-            if let Ok(header) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
-                response = response.with_header(header);
-            }
-            if let Ok(header) = Header::from_bytes("Cache-Control", "public, max-age=3600") {
-                response = response.with_header(header);
+            if inline {
+                if let Ok(header) = Header::from_bytes("Content-Disposition", "inline") {
+                    response = response.with_header(header);
+                }
             }
             let _ = request.respond(response);
         }
         Err(_) => send_text(
             request,
             500,
-            "Unable to read image".into(),
+            if is_image(path) {
+                "Unable to read image".into()
+            } else {
+                "Unable to read file".into()
+            },
             "text/plain; charset=utf-8",
         ),
     }
@@ -1925,14 +2084,22 @@ fn api_authorized(request: &tiny_http::Request, state: &AppState) -> bool {
 }
 
 fn open_folder(path: &Path) -> std::io::Result<()> {
-    let child = if cfg!(target_os = "windows") {
-        process::Command::new("explorer").arg(path).spawn()
-    } else if cfg!(target_os = "macos") {
-        process::Command::new("open").arg(path).spawn()
-    } else {
-        process::Command::new("xdg-open").arg(path).spawn()
-    };
-    child.map(|_| ())
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let child = if cfg!(target_os = "windows") {
+            process::Command::new("explorer").arg(path).spawn()
+        } else if cfg!(target_os = "macos") {
+            process::Command::new("open").arg(path).spawn()
+        } else {
+            process::Command::new("xdg-open").arg(path).spawn()
+        };
+        child.map(|_| ())
+    }
 }
 
 /// Local endpoints for actions that require filesystem or process access.
@@ -1998,6 +2165,74 @@ fn respond_api(request: tiny_http::Request, state: &AppState, route: &str) {
     }
 }
 
+fn send_html(request: tiny_http::Request, content: String) {
+    send_text(request, 200, content, "text/html; charset=utf-8");
+}
+
+fn send_not_found(request: tiny_http::Request) {
+    send_text(
+        request,
+        404,
+        "Not found".into(),
+        "text/plain; charset=utf-8",
+    );
+}
+
+fn send_error(request: tiny_http::Request, status: u16, message: &str) {
+    send_text(request, status, message.into(), "text/plain; charset=utf-8");
+}
+
+fn stem_title(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_title(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn send_page(request: tiny_http::Request, state: &AppState, title: &str, content: &str) {
+    send_html(
+        request,
+        page(title, content, &state.nav_html, &state.config_json),
+    );
+}
+
+fn send_note_page(request: tiny_http::Request, state: &AppState, path: &Path) {
+    match cached_note(state, path) {
+        Ok((title, content)) => send_page(request, state, &title, &content),
+        Err(_) => send_error(request, 500, "Unable to render note"),
+    }
+}
+
+fn send_base_page(request: tiny_http::Request, state: &AppState, path: &Path) {
+    let content = render_base(state, path);
+    send_page(request, state, &stem_title(path), &content);
+}
+
+fn send_canvas_page(request: tiny_http::Request, state: &AppState, path: &Path) {
+    send_page(
+        request,
+        state,
+        &stem_title(path),
+        &render_canvas(&state.root, path),
+    );
+}
+
+fn send_image_page(request: tiny_http::Request, state: &AppState, path: &Path) {
+    send_page(
+        request,
+        state,
+        &file_title(path),
+        &render_image(&state.root, path),
+    );
+}
+
 fn respond(request: tiny_http::Request, state: &AppState) {
     let url = request.url().split('?').next().unwrap_or("/").to_string();
 
@@ -2008,432 +2243,218 @@ fn respond(request: tiny_http::Request, state: &AppState) {
 
     // Raw Markdown is used by the "Copy note" command.
     if let Some(encoded_path) = url.strip_prefix("/raw/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if path.is_file() && is_markdown(&path) {
-                match fs::read_to_string(&path) {
-                    Ok(source) => {
-                        send_text(request, 200, source, "text/plain; charset=utf-8");
-                        return;
-                    }
-                    Err(_) => {
-                        send_text(
-                            request,
-                            500,
-                            "Unable to read note".into(),
-                            "text/plain; charset=utf-8",
-                        );
-                        return;
-                    }
-                }
-            }
+        let Some(path) =
+            safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_markdown(path))
+        else {
+            send_not_found(request);
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(source) => send_text(request, 200, source, "text/plain; charset=utf-8"),
+            Err(_) => send_error(request, 500, "Unable to read note"),
         }
-        send_text(
-            request,
-            404,
-            "Not found".into(),
-            "text/plain; charset=utf-8",
-        );
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/backlinks/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if !is_markdown(&path) {
-                send_text(
-                    request,
-                    404,
-                    "Not a Markdown note".into(),
-                    "text/plain; charset=utf-8",
-                );
-                return;
-            }
-            match state.backlinks.read() {
-                Ok(index) if !index.ready => send_text(request, 202,
-                    "<table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Preparing index…</td><td class=\"muted\">Preparing index…</td></tr></tbody></table>".into(), "text/html; charset=utf-8"),
-                Ok(index) => {
-                    let sources = index.by_target.get(&path).map(Vec::as_slice).unwrap_or(&[]);
-                    let outgoing = index.by_source.get(&path).map(Vec::as_slice).unwrap_or(&[]);
-                    send_text(request, 200, render_backlinks(&state.root, sources, outgoing), "text/html; charset=utf-8");
-                }
-                Err(_) => send_text(request, 500, "Unable to read backlink index".into(), "text/plain; charset=utf-8"),
-            }
-        } else {
-            send_text(
+        let Some(path) = safe_join(&state.root, encoded_path) else {
+            send_not_found(request);
+            return;
+        };
+        if !is_markdown(&path) {
+            send_error(request, 404, "Not a Markdown note");
+            return;
+        }
+        match state.backlinks.read() {
+            Ok(index) if !index.ready => send_text(
                 request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+                202,
+                "<table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Preparing index…</td><td class=\"muted\">Preparing index…</td></tr></tbody></table>".into(),
+                "text/html; charset=utf-8",
+            ),
+            Ok(index) => {
+                let sources = index.by_target.get(&path).map(Vec::as_slice).unwrap_or(&[]);
+                let outgoing = index.by_source.get(&path).map(Vec::as_slice).unwrap_or(&[]);
+                send_html(request, render_backlinks(&state.root, sources, outgoing));
+            }
+            Err(_) => send_error(request, 500, "Unable to read backlink index"),
         }
         return;
     }
 
     // Canvas JSON is fetched by the client-side board renderer.
     if let Some(encoded_path) = url.strip_prefix("/canvas-data/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if path.is_file() && is_canvas(&path) {
-                match fs::read_to_string(&path) {
-                    Ok(source) => {
-                        send_text(request, 200, source, "application/json; charset=utf-8");
-                        return;
-                    }
-                    Err(_) => {
-                        send_text(
-                            request,
-                            500,
-                            "Unable to read canvas".into(),
-                            "text/plain; charset=utf-8",
-                        );
-                        return;
-                    }
-                }
-            }
+        let Some(path) =
+            safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_canvas(path))
+        else {
+            send_not_found(request);
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(source) => send_text(request, 200, source, "application/json; charset=utf-8"),
+            Err(_) => send_error(request, 500, "Unable to read canvas"),
         }
-        send_text(
-            request,
-            404,
-            "Not found".into(),
-            "text/plain; charset=utf-8",
-        );
         return;
     }
+
     // Fragment responses preserve the app shell and are used for quick in-page
     // navigation among notes, images, Bases views, and canvases.
     if let Some(fragment_route) = url.strip_prefix("/fragment/") {
-        if let Some((kind, encoded_path)) = fragment_route.split_once('/') {
-            if let Some(path) = safe_join(&state.root, encoded_path) {
-                if !path.is_file() {
-                    send_text(
-                        request,
-                        404,
-                        "Not found".into(),
-                        "text/plain; charset=utf-8",
-                    );
-                    return;
+        let Some((kind, encoded_path)) = fragment_route.split_once('/') else {
+            send_not_found(request);
+            return;
+        };
+        let Some(path) = safe_join(&state.root, encoded_path).filter(|path| path.is_file()) else {
+            send_not_found(request);
+            return;
+        };
+        match kind {
+            "note" if is_markdown(&path) => match cached_note(state, &path) {
+                Ok((_title, content)) => {
+                    send_shared_text(request, 200, content, "text/html; charset=utf-8")
                 }
-                match kind {
-                    "note" if is_markdown(&path) => match cached_note(state, &path) {
-                        Ok((_title, content)) => {
-                            send_text(request, 200, content, "text/html; charset=utf-8")
-                        }
-                        Err(_) => send_text(
-                            request,
-                            500,
-                            "Unable to render note".into(),
-                            "text/plain; charset=utf-8",
-                        ),
-                    },
-                    "image" if is_image(&path) => {
-                        let content = render_image(&state.root, &path);
-                        send_text(request, 200, content, "text/html; charset=utf-8");
-                    }
-                    "base" if is_base(&path) => {
-                        let content = render_base(&state.root, &state.index, &path);
-                        send_text(request, 200, content, "text/html; charset=utf-8");
-                    }
-                    "canvas" if is_canvas(&path) => {
-                        let content = render_canvas(&state.root, &path);
-                        send_text(request, 200, content, "text/html; charset=utf-8");
-                    }
-                    _ => send_text(
-                        request,
-                        404,
-                        "Not found".into(),
-                        "text/plain; charset=utf-8",
-                    ),
-                }
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not found".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+                Err(_) => send_error(request, 500, "Unable to render note"),
+            },
+            "image" if is_image(&path) => send_html(request, render_image(&state.root, &path)),
+            "base" if is_base(&path) => send_html(request, render_base(state, &path)),
+            "canvas" if is_canvas(&path) => send_html(request, render_canvas(&state.root, &path)),
+            _ => send_not_found(request),
         }
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/asset/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if path.is_file() && is_image(&path) {
-                send_inline_image(request, &path);
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not an image".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+        match safe_join(&state.root, encoded_path) {
+            Some(path) if path.is_file() && is_image(&path) => send_file(request, &path, true),
+            Some(_) => send_error(request, 404, "Not an image"),
+            None => send_not_found(request),
         }
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/file/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if path.is_file() {
-                if is_markdown(&path) {
-                    match cached_note(state, &path) {
-                        Ok((title, content)) => {
-                            let body = page(&title, &content, &state.nav_html, &state.config_json);
-                            send_text(request, 200, body, "text/html; charset=utf-8");
-                        }
-                        Err(_) => send_text(
-                            request,
-                            500,
-                            "Unable to render note".into(),
-                            "text/plain; charset=utf-8",
-                        ),
-                    }
-                    return;
-                }
-                if is_base(&path) {
-                    let content = render_base(&state.root, &state.index, &path);
-                    let title = path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let body = page(&title, &content, &state.nav_html, &state.config_json);
-                    send_text(request, 200, body, "text/html; charset=utf-8");
-                    return;
-                }
-                if is_canvas(&path) {
-                    let content = render_canvas(&state.root, &path);
-                    let title = path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let body = page(&title, &content, &state.nav_html, &state.config_json);
-                    send_text(request, 200, body, "text/html; charset=utf-8");
-                    return;
-                }
-                if is_image(&path) {
-                    send_inline_image(request, &path);
-                    return;
-                }
-                match fs::read(&path) {
-                    Ok(bytes) => {
-                        let mut response =
-                            Response::from_data(bytes).with_status_code(StatusCode(200));
-                        if let Ok(header) = Header::from_bytes("Content-Type", content_type(&path))
-                        {
-                            response = response.with_header(header);
-                        }
-                        if let Ok(header) = Header::from_bytes("X-Content-Type-Options", "nosniff")
-                        {
-                            response = response.with_header(header);
-                        }
-                        if let Ok(header) =
-                            Header::from_bytes("Cache-Control", "public, max-age=3600")
-                        {
-                            response = response.with_header(header);
-                        }
-                        if is_pdf(&path) {
-                            if let Ok(header) = Header::from_bytes("Content-Disposition", "inline")
-                            {
-                                response = response.with_header(header);
-                            }
-                        }
-                        let _ = request.respond(response);
-                        return;
-                    }
-                    Err(_) => {
-                        send_text(
-                            request,
-                            500,
-                            "Unable to read file".into(),
-                            "text/plain; charset=utf-8",
-                        );
-                        return;
-                    }
-                }
-            }
+        let Some(path) = safe_join(&state.root, encoded_path).filter(|path| path.is_file()) else {
+            send_not_found(request);
+            return;
+        };
+        if is_markdown(&path) {
+            send_note_page(request, state, &path);
+        } else if is_base(&path) {
+            send_base_page(request, state, &path);
+        } else if is_canvas(&path) {
+            send_canvas_page(request, state, &path);
+        } else {
+            send_file(request, &path, is_image(&path) || is_pdf(&path));
         }
-        send_text(
-            request,
-            404,
-            "Not found".into(),
-            "text/plain; charset=utf-8",
-        );
         return;
     }
 
     if url == "/" {
         if let Some(index_path) = &state.index_page {
-            let full_path = state.root.join(index_path);
-            match cached_note(state, &full_path) {
-                Ok((title, content)) => {
-                    let body = page(&title, &content, &state.nav_html, &state.config_json);
-                    send_text(request, 200, body, "text/html; charset=utf-8");
-                }
-                Err(_) => send_text(
-                    request,
-                    500,
-                    "Unable to render index note".into(),
-                    "text/plain; charset=utf-8",
-                ),
-            }
+            send_note_page(request, state, &state.root.join(index_path));
             return;
         }
         let content = "<div class=\"layout single\"><main><h1 class=\"note-title\">Vault</h1><p class=\"empty\">Browse folders and files from the navigator, or search above. Press Ctrl+P for commands or Ctrl+O to search.</p></main></div>";
-        let body = page("Vault", content, &state.nav_html, &state.config_json);
-        send_text(request, 200, body, "text/html; charset=utf-8");
+        send_page(request, state, "Vault", content);
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/image/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if is_image(&path) {
-                let content = render_image(&state.root, &path);
-                let title = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let body = page(&title, &content, &state.nav_html, &state.config_json);
-                send_text(request, 200, body, "text/html; charset=utf-8");
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not an image".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+        match safe_join(&state.root, encoded_path) {
+            Some(path) if is_image(&path) => send_image_page(request, state, &path),
+            Some(_) => send_error(request, 404, "Not an image"),
+            None => send_not_found(request),
         }
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/base/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if is_base(&path) {
-                let content = render_base(&state.root, &state.index, &path);
-                let title = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let body = page(&title, &content, &state.nav_html, &state.config_json);
-                send_text(request, 200, body, "text/html; charset=utf-8");
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not a Bases file".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+        match safe_join(&state.root, encoded_path) {
+            Some(path) if is_base(&path) => send_base_page(request, state, &path),
+            Some(_) => send_error(request, 404, "Not a Bases file"),
+            None => send_not_found(request),
         }
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/canvas/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if is_canvas(&path) {
-                let content = render_canvas(&state.root, &path);
-                let title = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let body = page(&title, &content, &state.nav_html, &state.config_json);
-                send_text(request, 200, body, "text/html; charset=utf-8");
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not a canvas file".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
+        match safe_join(&state.root, encoded_path) {
+            Some(path) if is_canvas(&path) => send_canvas_page(request, state, &path),
+            Some(_) => send_error(request, 404, "Not a canvas file"),
+            None => send_not_found(request),
         }
         return;
     }
 
     if let Some(encoded_path) = url.strip_prefix("/note/") {
-        if let Some(path) = safe_join(&state.root, encoded_path) {
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|v| v.to_str())
-                    .map(|v| v.eq_ignore_ascii_case("md"))
-                    .unwrap_or(false)
-            {
-                match cached_note(state, &path) {
-                    Ok((title, content)) => {
-                        let body = page(&title, &content, &state.nav_html, &state.config_json);
-                        send_text(request, 200, body, "text/html; charset=utf-8");
-                    }
-                    Err(_) => send_text(
-                        request,
-                        500,
-                        "Unable to render note".into(),
-                        "text/plain; charset=utf-8",
-                    ),
-                }
-            } else {
-                send_text(
-                    request,
-                    404,
-                    "Not found".into(),
-                    "text/plain; charset=utf-8",
-                );
-            }
-        } else {
-            send_text(
-                request,
-                404,
-                "Not found".into(),
-                "text/plain; charset=utf-8",
-            );
-        }
+        let Some(path) =
+            safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_markdown(path))
+        else {
+            send_not_found(request);
+            return;
+        };
+        send_note_page(request, state, &path);
         return;
     }
 
-    send_text(
-        request,
-        404,
-        "Not found".into(),
-        "text/plain; charset=utf-8",
-    );
+    send_not_found(request);
+}
+
+fn set_listener_nodelay(listener: &TcpListener) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let value: libc::c_int = 1;
+        // Accepted sockets inherit TCP_NODELAY from the listener on Unix.
+        let result = unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &value as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, IPPROTO_TCP, SOCKET_ERROR, TCP_NODELAY,
+        };
+        let value: i32 = 1;
+        let result = unsafe {
+            setsockopt(
+                listener.as_raw_socket() as _,
+                IPPROTO_TCP,
+                TCP_NODELAY,
+                &value as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if result != SOCKET_ERROR {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+fn bind_local_server(port: u16) -> Result<(Server, std::net::SocketAddr), String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|error| format!("Cannot bind localhost: {error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    // tiny_http flushes headers and body in separate writes. Without TCP_NODELAY,
+    // keep-alive responses can stall ~40 ms waiting for delayed ACKs.
+    set_listener_nodelay(&listener).map_err(|error| error.to_string())?;
+    let server = Server::from_listener(listener, None)
+        .map_err(|error| format!("Cannot start local server: {error}"))?;
+    Ok((server, address))
 }
 
 fn run_cli() {
@@ -2499,6 +2520,7 @@ fn run_cli() {
         nav_html,
         index_page: index,
         note_cache: Mutex::new(NoteCache::default()),
+        frontmatter_cache: Mutex::new(HashMap::new()),
         backlinks: RwLock::new(BacklinkIndexState::default()),
         config_json,
         token,
@@ -2518,14 +2540,10 @@ fn run_cli() {
         eprintln!("Backlink index ready");
     });
 
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| {
-        eprintln!("Cannot bind localhost: {error}");
+    let (server, address) = bind_local_server(port).unwrap_or_else(|error| {
+        eprintln!("{error}");
         process::exit(1);
     });
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-
-    let server = Server::http(address).expect("start local HTTP server");
     let url = format!("http://{}/", address);
     println!("VaultLite serving {} at {}", root.display(), url);
     open_default_browser(&url);
@@ -2594,6 +2612,7 @@ fn start_server_for_vault(vault: &Path, index_page: Option<&str>) -> Result<Runn
         nav_html,
         index_page: index,
         note_cache: Mutex::new(NoteCache::default()),
+        frontmatter_cache: Mutex::new(HashMap::new()),
         backlinks: RwLock::new(BacklinkIndexState::default()),
         config_json,
         token,
@@ -2610,11 +2629,7 @@ fn start_server_for_vault(vault: &Path, index_page: Option<&str>) -> Result<Runn
     });
 
     // Bind port zero to let the OS choose a free localhost port.
-    let probe =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("Cannot bind localhost: {e}"))?;
-    let address = probe.local_addr().map_err(|e| e.to_string())?;
-    drop(probe);
-    let server = Server::http(address).map_err(|e| format!("Cannot start local server: {e}"))?;
+    let (server, address) = bind_local_server(0)?;
     let url = format!("http://{}/", address);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
@@ -2747,6 +2762,7 @@ impl Default for VaultLiteDesktop {
         }
     }
 }
+#[cfg(not(target_os = "android"))]
 impl VaultLiteDesktop {
     fn choose_vault(&mut self) {
         let start = self
@@ -2788,6 +2804,7 @@ impl VaultLiteDesktop {
         }
     }
 }
+#[cfg(not(target_os = "android"))]
 impl eframe::App for VaultLiteDesktop {
     fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
         use eframe::egui;
@@ -2871,6 +2888,7 @@ impl eframe::App for VaultLiteDesktop {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -2907,7 +2925,13 @@ fn main() {
         attach_cli_console();
         run_cli();
     } else {
+        #[cfg(not(target_os = "android"))]
         run_gui();
+        #[cfg(target_os = "android")]
+        {
+            eprintln!("Usage: vaultlite --vault PATH [--index NOTE] [--port PORT]");
+            process::exit(2);
+        }
     }
 }
 

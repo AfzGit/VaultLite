@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+}
+
+def cargoToml = rootProject.file('../Cargo.toml')
+def cargoText = cargoToml.exists() ? cargoToml.text : ''
+def versionMatch = (cargoText =~ /(?m)^version\s*=\s*"([^"]+)"/)
+def appVersion = versionMatch.find() ? versionMatch.group(1) : '0.0.0'
+def versionParts = appVersion.tokenize('.')
+def appVersionCode = versionParts.size() >= 3
+    ? versionParts[0].toInteger() * 10000 + versionParts[1].toInteger() * 100 + versionParts[2].toInteger()
+    : 1
+
+android {
+    namespace 'com.afzgit.vaultlite'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.afzgit.vaultlite'
+        minSdk 24
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersion
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Extract libvaultlite.so so the app can execute the bundled Rust
+            // server binary from nativeLibraryDir.
+            useLegacyPackaging true
+        }
+    }
+}

@@ -292,6 +292,8 @@
     .normalize('NFD')
     .replace(/\p{Diacritic}/gu, '')
     .toLocaleLowerCase();
+  const normalizeSearchTokens = value => normalizeSearchText(value).split(/\s+/).filter(Boolean);
+  const searchWords = text => text.split(/[^\p{L}\p{N}]+/u);
 
   const editDistanceWithin = (a, b, limit) => {
     if (a === b) return 0;
@@ -325,7 +327,7 @@
     }
     return at === needle.length ? [start, end] : null;
   };
-  const searchTokenScore = (token, text) => {
+  const searchTokenScore = (token, text, words) => {
     if (!token) return 0;
     const direct = text.indexOf(token);
     if (direct !== -1) {
@@ -339,20 +341,21 @@
     }
     const threshold = token.length < 4 ? 1 : token.length < 7 ? 2 : 3;
     let best = -Infinity;
-    for (const word of text.split(/[^\p{L}\p{N}]+/u)) {
+    for (const word of words) {
       if (!word || Math.abs(word.length - token.length) > threshold) continue;
       const distance = editDistanceWithin(token, word, threshold);
       if (distance <= threshold) best = Math.max(best, 25 - distance * 8);
     }
     return best;
   };
-  const fuzzyScore = (query, name, path) => {
-    const tokens = normalizeSearchText(query).split(/\s+/).filter(Boolean);
+  // Query tokens and normalized words are prepared once per search instead of
+  // being recomputed for every file in the tree.
+  const fuzzyScoreTokens = (tokens, name, path, nameWords, pathWords) => {
     if (!tokens.length) return 0;
     let total = 0;
     for (const token of tokens) {
       // Folder names are searchable too, but filename matches rank higher.
-      const best = Math.max(searchTokenScore(token, name), searchTokenScore(token, path) - 15);
+      const best = Math.max(searchTokenScore(token, name, nameWords), searchTokenScore(token, path, pathWords) - 15);
       if (best === -Infinity) return -Infinity;
       total += best;
     }
@@ -373,6 +376,8 @@
   tree.querySelectorAll('a.file').forEach(node => {
     node._vaultName = normalizeSearchText(node.dataset.name);
     node._vaultPath = normalizeSearchText(node.dataset.path);
+    node._vaultNameWords = searchWords(node._vaultName);
+    node._vaultPathWords = searchWords(node._vaultPath);
     let path = new URL(node.href, location.href).pathname;
     if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) path = path.replace(/^\/file\//, '/note/');
     fileLinkByPath.set(path, node);
@@ -399,9 +404,9 @@
     });
     children.forEach(child => container.append(child));
   };
-  const scoreNode = (node, query) => {
+  const scoreNode = (node, query, tokens) => {
     if (node.matches('a.file')) {
-      node._matchScore = query ? fuzzyScore(query, node._vaultName, node._vaultPath) : 0;
+      node._matchScore = query ? fuzzyScoreTokens(tokens, node._vaultName, node._vaultPath, node._vaultNameWords, node._vaultPathWords) : 0;
       node.style.display = !query || node._matchScore !== -Infinity ? '' : 'none';
       return node._matchScore;
     }
@@ -410,7 +415,7 @@
       let best = query ? -Infinity : 0;
       if (children) {
         Array.from(children.children).forEach(child => {
-          const score = scoreNode(child, query);
+          const score = scoreNode(child, query, tokens);
           if (score > best) best = score;
         });
         sortChildren(children, !!query);
@@ -424,7 +429,8 @@
   };
   const applySearch = () => {
     const query = search.value.trim();
-    Array.from(tree.children).forEach(node => scoreNode(node, query));
+    const tokens = normalizeSearchTokens(query);
+    Array.from(tree.children).forEach(node => scoreNode(node, query, tokens));
     sortChildren(tree, !!query);
   };
   let searchTimer = 0;
@@ -1249,6 +1255,8 @@
     command.binding = BINDINGS[command.id] || '';
     command.parsed = parseBinding(command.binding);
     command.allowInInput = true;
+    command.searchText = normalizeSearchText(command.title + ' ' + (command.keywords || ''));
+    command.searchWords = searchWords(command.searchText);
   });
   const runCommand = id => {
     const command = commands.find(candidate => candidate.id === id);
@@ -1325,8 +1333,9 @@
   let paletteIndex = 0;
 
   const renderPalette = query => {
+    const tokens = normalizeSearchTokens(query);
     paletteItems = commands
-      .map(command => ({ command, score: fuzzyScore(query, normalizeSearchText(command.title + ' ' + (command.keywords || '')), '') }))
+      .map(command => ({ command, score: fuzzyScoreTokens(tokens, command.searchText, '', command.searchWords, []) }))
       .filter(entry => entry.score !== -Infinity)
       .sort((a, b) => b.score - a.score)
       .map(entry => entry.command);

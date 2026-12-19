@@ -12,6 +12,10 @@ pulldown-cmark = "0.12"
 percent-encoding = "2"
 regex = "1"
 serde_yaml = "0.9"
+
+# The desktop launcher is not part of the Android build; the APK bundles the
+# CLI server binary instead and hosts the web UI in a WebView.
+[target.'cfg(not(target_os = "android"))'.dependencies]
 # Keep the native launcher lean: OpenGL renderer only, without optional
 # Wayland/web-screen-reader/persistence integrations. Eframe 0.30 is pinned
 # to keep its dependency graph compatible with Rust 1.87.
@@ -25,5 +29,8 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.59.0", features = ["Win32_System_Console"] }
+windows-sys = { version = "=0.59.0", features = ["Win32_System_Console", "Win32_Networking_WinSock"] }

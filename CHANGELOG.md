@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Add Android APK packaging: a WebView app (`android/`) launches the bundled Rust CLI server for a selected vault folder, with `scripts/build-android.sh`, an Android CI workflow, and APK release assets for `arm64-v8a` and `x86_64`.
+- Enable `TCP_NODELAY` on the local listener so keep-alive responses no longer stall ~40 ms on delayed ACKs; bind the server listener directly instead of probing a port first.
+- Assemble the page shell in one pass instead of repeated full-document placeholder replacements, stream `/file/` and `/asset/` downloads from disk, and share cached note HTML/title via `Arc` without cloning.
+- Cache parsed Bases frontmatter by file size and mtime and read each file's metadata once per render instead of per cell; escape HTML in a single pass.
+- Precompute normalised search words and query tokens once per file search instead of recomputing them for every file on each keystroke.
+
 ## [0.9.0] - 2026-11-12
 
 - Fix the right sidebar layout so the table of contents always occupies its own grid column and cannot overlap the note or the top control rail.

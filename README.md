@@ -36,6 +36,17 @@ The launcher includes the following controls:
 
 The server binds only to `127.0.0.1`. It is not accessible from other devices on your LAN, and vault contents are not uploaded.
 
+### Android APK
+
+The Android package embeds the same Rust server binary and displays the VaultLite web UI in a WebView, so all rendering, search, Bases, Canvas, and embeds behave like the desktop CLI server.
+
+1. Install the `android` APK from the release assets, or build it locally.
+2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
+3. Enter the vault folder path, for example `/storage/emulated/0/Documents/Obsidian`, and tap **Open vault**.
+4. The app starts the bundled server on a random localhost port and loads it in the WebView.
+
+The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher or native folder picker.
+
 ## Features
 
 ### Notes and links
@@ -198,6 +209,19 @@ sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
 ```
 
+### Android build
+
+Install JDK 17, Gradle 8.9, Android SDK platform 35, build-tools 35.0.0, and NDK 27.0.12077973. Then run:
+
+```sh
+export ANDROID_HOME=/path/to/android-sdk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+bash scripts/build-android.sh --native-only
+gradle -p android assembleDebug
+```
+
+`scripts/build-android.sh` cross-compiles the CLI server for `aarch64-linux-android` and `x86_64-linux-android` and places each binary as `libvaultlite.so` under `android/app/src/main/jniLibs/`. The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Omit `--native-only` to build the native libraries and APK in one step when Gradle is on `PATH`.
+
 ## Cross-platform releases
 
 GitHub Actions builds release archives for:
@@ -206,6 +230,7 @@ GitHub Actions builds release archives for:
 - Windows x86_64
 - macOS Intel (x86_64)
 - macOS Apple Silicon (aarch64)
+- Android APK (`arm64-v8a` and `x86_64`)
 
 ### Release process
 
@@ -219,8 +244,8 @@ Releases follow semantic versioning (`MAJOR.MINOR.PATCH`) and use tags in the fo
    - updates `Cargo.toml`, `Cargo.lock`, and the README version heading;
    - commits the release as `chore(release): vX.Y.Z` and creates the matching annotated tag;
    - verifies that the tag, Cargo version, README, and changelog agree;
-   - builds archives for all four supported targets; and
-   - publishes a GitHub Release using that version's changelog section as the release notes, with all archives attached.
+   - builds archives for all four desktop targets and the Android APK; and
+   - publishes a GitHub Release using that version's changelog section as the release notes, with all archives and the APK attached.
 
 The workflow fails if `Unreleased` is empty, ensuring that each release has documented changes.
 
@@ -276,6 +301,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details about the server, rendering p
 - The local server is based on `tiny_http`.
 - The desktop launcher uses `eframe` 0.30 with the OpenGL renderer and X11 integration enabled.
 - The folder picker uses `tinyfiledialogs` to avoid a heavier asynchronous dialog stack.
+- Both desktop-only dependencies are excluded from Android builds via Cargo target configuration; the APK runs the CLI server binary inside `jniLibs`.
 - Optional `eframe` integrations, including the Wayland renderer, web screen reader, and persistence, are disabled.
 - Release builds strip symbols and use thin LTO with a single codegen unit to reduce executable size.
 - The unused direct URL, IDNA, and image dependencies have been removed.

@@ -169,10 +169,71 @@ jobs:
           path: vaultlite-*
           if-no-files-found: error
 
+  android:
+    name: android-apk
+    needs: [prepare, verify]
+    if: always() && (needs.prepare.result == 'success' || needs.verify.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android platform, build tools, and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.87.0
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ needs.prepare.outputs.tag }}"
+          else
+            version="$GITHUB_REF_NAME"
+          fi
+          echo "VERSION=${version#v}" >> "$GITHUB_ENV"
+
+      - name: Build native server libraries
+        run: bash scripts/build-android.sh --native-only
+
+      - name: Build debug APK
+        run: gradle --no-daemon -p android assembleDebug
+
+      - name: Name APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "vaultlite-${VERSION}-android.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: vaultlite-*-android.apk
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
-    needs: [prepare, verify, build]
-    if: always() && needs.build.result == 'success'
+    needs: [prepare, verify, build, android]
+    if: always() && needs.build.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

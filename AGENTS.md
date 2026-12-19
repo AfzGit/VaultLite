@@ -7,6 +7,7 @@ VaultLite is a single Rust binary crate: a native launcher + local HTTP server f
 - Checks matching CI: `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --all-targets --locked`, `node --check src/assets/app.js`, and `node --check` on each `scripts/*.mjs` file.
 - Single test: `cargo test --all-targets <name>` (e.g. `cargo test --all-targets embedded_notes_render_and_stop_recursion`). Tests live only in `src/main.rs` (`page_tests`) and `src/config.rs`.
 - Run against a vault: `cargo run -- --vault <vault-dir> --port <port>` (optional `--index <note>`). No arguments starts the eframe GUI, which requires `<vault>/.obsidian/`; the CLI only requires a directory.
+- Android: `bash scripts/build-android.sh --native-only` builds both ABI server binaries with the NDK/rustup targets; `gradle -p android assembleDebug` builds the APK (needs JDK 17, Android SDK 35, NDK 27.0.12077973, Gradle 8.9).
 - Isolate command config in tests/dev with `VAULTLITE_COMMANDS_FILE=<path>` instead of writing `%APPDATA%\vaultlite\commands.conf`.
 
 ## Toolchain constraints
