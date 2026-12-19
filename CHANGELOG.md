@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [0.10.0] - 2026-12-19
+
 - Add opt-in LAN access via `--lan` or the desktop launcher's **Allow LAN access (0.0.0.0)** checkbox: binds `0.0.0.0`, shows a security warning, prints the LAN link with the detected device IP, and keeps `/api/*` controls loopback-only.
 - Add Android APK packaging: a WebView app (`android/`) launches the bundled Rust CLI server for a selected vault folder, with `scripts/build-android.sh`, an Android CI workflow, and APK release assets for `arm64-v8a` and `x86_64`.
 - Enable `TCP_NODELAY` on the local listener so keep-alive responses no longer stall ~40 ms on delayed ACKs; bind the server listener directly instead of probing a port first.
