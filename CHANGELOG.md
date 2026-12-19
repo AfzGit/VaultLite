@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.0.1] - 2026-12-19
+
 - Add optional raw Markdown edit mode: toggle from the right-sidebar pencil button, **Toggle edit mode** palette command, or `Alt+E`; edit in the reading pane with Save/Cancel, `Ctrl/Cmd+S` save, `Escape` cancel, cache invalidation, and background backlink/graph refresh via token-protected loopback-only `POST /api/note/<path>`.
 - Fix Obsidian callouts whose body uses lazy continuation lines (unquoted text following the callout header until a blank line), keeping that text inside the callout box.
 
