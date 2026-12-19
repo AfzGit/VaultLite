@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.0.2] - 2026-12-19
+
 - Fix Obsidian heading syntax: `![[Note#Heading]]` now embeds only that heading section (including nested subheadings), `[[Note#Heading]]` and `[[#Heading]]` links use slug anchors with readable labels, and Markdown `#Heading` fragments normalize to matching anchor ids.
 - Include images, PDFs, canvases, Bases, and other media in backlink/outgoing lists, full graph nodes/edges, local graphs, and image-view backlinks; graph node clicks route by file type.
 

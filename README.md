@@ -1,4 +1,4 @@
-# VaultLite 1.0.1
+# VaultLite 1.0.2
 
 **VaultLite** is a lightweight local browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network.
 
