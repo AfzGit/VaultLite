@@ -1,6 +1,6 @@
 [package]
 name = "vaultlite"
-version = "0.11.0-preview.1"
+version = "0.12.0-preview.1"
 edition = "2021"
 rust-version = "1.87"
 description = "A tiny local web browser for Obsidian vaults"
