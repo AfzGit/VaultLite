@@ -94,7 +94,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Shows every Markdown note as a node (including isolated notes) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
 - Drawn on a single canvas with a spatial-grid force layout that stops once stable, pan/zoom around the cursor, draggable nodes, search highlighting, **Fit**, **Reheat**, and click-to-open-note navigation.
 - Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
-- Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its direct incoming/outgoing links (up to 80 neighbors) as a static radial canvas with hover labels and click-to-open; the selection persists across views.
+- Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its direct incoming/outgoing links (up to 80 neighbors) as a lightweight radial canvas with wheel zoom (up to 16×), drag-to-pan, **Fit**, hover labels, and click-to-open; the selection persists across views.
 
 ### Reading and layout
 

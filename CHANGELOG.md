@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Allow wheel zoom (up to 16×), drag-to-pan, and a **Fit** reset button in the right-sidebar Local graph, matching the main graph's zoom behavior while remaining animation-free and interaction-driven.
+
 ## [0.12.0-preview.1] - 2026-12-19
 
 - Keep the right sidebar (table of contents) and its toggle button visible on every view, including Canvas, Bases, images, graph, and the landing page, showing a “No headings” placeholder when there is no outline.

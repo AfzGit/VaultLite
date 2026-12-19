@@ -1711,7 +1711,7 @@
     });
   };
 
-  const renderLocalGraphCanvas = (host, data) => {
+  const renderLocalGraphCanvas = (host, data, fitButton) => {
     const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
       .filter(node => node && typeof node === 'object' && typeof node.path === 'string')
       .map(node => {
@@ -1731,36 +1731,65 @@
       links.push([source, target]);
     }
     if (nodes.length <= 1) return null;
-    const angles = nodes.map((_, index) => {
-      if (index === 0) return null;
-      return ((index - 1) / Math.max(1, nodes.length - 1)) * Math.PI * 2 - Math.PI / 2;
+    const worldPoints = nodes.map((_, index) => {
+      if (index === 0) return { x: 0, y: 0, baseRadius: 8.5 };
+      const angle = ((index - 1) / Math.max(1, nodes.length - 1)) * Math.PI * 2 - Math.PI / 2;
+      return {
+        x: Math.cos(angle) * 100,
+        y: Math.sin(angle) * 100,
+        baseRadius: nodes.length <= 14 ? 5.8 : 4.8,
+      };
     });
 
     const canvas = document.createElement('canvas');
     canvas.setAttribute('role', 'img');
-    canvas.setAttribute('aria-label', 'Local note graph. Click a node to open its note.');
+    canvas.setAttribute('aria-label', 'Local note graph. Drag to pan, use the wheel to zoom, and click a node to open its note.');
     host.append(canvas);
     const context = canvas.getContext('2d');
     const controller = new AbortController();
     const { signal } = controller;
+    const MIN_ZOOM = 0.05;
+    const MAX_ZOOM = 16;
     let width = 1;
     let height = 1;
     let dpr = 1;
+    let scale = 1;
+    let offsetX = 0;
+    let offsetY = 0;
     let hovered = -1;
+    let pointerActive = false;
+    let pointerNode = -1;
+    let dragMoved = false;
+    let userAdjusted = false;
+    let pointerStart = { x: 0, y: 0 };
+    let pointerStartOffset = { x: 0, y: 0 };
+    let rafId = 0;
 
-    const layout = () => {
-      const centerX = width / 2;
-      const centerY = height / 2;
-      const ring = Math.max(24, Math.min(width, height) * 0.34);
-      return nodes.map((_, index) => {
-        if (index === 0) return { x: centerX, y: centerY, radius: 5.5 };
-        const angle = angles[index];
-        return {
-          x: centerX + Math.cos(angle) * ring,
-          y: centerY + Math.sin(angle) * ring,
-          radius: nodes.length <= 14 ? 4.2 : 3.4,
-        };
-      });
+    const nodeRadius = point => clamp(point.baseRadius * scale, 2.2, 52);
+    const fitLocalView = () => {
+      scale = clamp(Math.min(width, height) * 0.34 / 100, 0.25, 4);
+      offsetX = width / 2;
+      offsetY = height / 2;
+      userAdjusted = false;
+    };
+    const nodeAt = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const worldX = (clientX - rect.left - offsetX) / scale;
+      const worldY = (clientY - rect.top - offsetY) / scale;
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let index = 0; index < worldPoints.length; index++) {
+        const point = worldPoints[index];
+        const dx = point.x - worldX;
+        const dy = point.y - worldY;
+        const distance = dx * dx + dy * dy;
+        const pick = (nodeRadius(point) + 6) / scale;
+        if (distance <= pick * pick && distance < bestDistance) {
+          best = index;
+          bestDistance = distance;
+        }
+      }
+      return best;
     };
 
     const draw = () => {
@@ -1773,9 +1802,13 @@
       const muted = value('--muted');
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
-      const points = layout();
+      const points = worldPoints.map(point => ({
+        x: point.x * scale + offsetX,
+        y: point.y * scale + offsetY,
+        radius: nodeRadius(point),
+      }));
       context.strokeStyle = edgeColor;
-      context.lineWidth = 1;
+      context.lineWidth = clamp(scale * 1.1, 0.6, 2);
       context.globalAlpha = 0.75;
       context.beginPath();
       for (const link of links) {
@@ -1801,7 +1834,8 @@
         }
       }
       const showAllLabels = nodes.length <= 9;
-      context.font = '10px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      const labelFont = clamp(10 * Math.sqrt(scale), 10, 20);
+      context.font = `${labelFont}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
       context.textAlign = 'center';
       context.textBaseline = 'middle';
       context.fillStyle = textColor;
@@ -1815,6 +1849,14 @@
       }
     };
 
+    const requestDraw = () => {
+      if (!rafId && host.isConnected) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          draw();
+        });
+      }
+    };
     const resize = () => {
       const rect = host.getBoundingClientRect();
       width = Math.max(1, Math.round(rect.width));
@@ -1822,58 +1864,99 @@
       dpr = Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.max(1, Math.round(width * dpr));
       canvas.height = Math.max(1, Math.round(height * dpr));
-      draw();
+      if (!userAdjusted) fitLocalView();
+      requestDraw();
     };
-    const nodeAt = (clientX, clientY) => {
-      const rect = canvas.getBoundingClientRect();
-      const x = clientX - rect.left;
-      const y = clientY - rect.top;
-      const points = layout();
-      let best = -1;
-      let bestDistance = 13 * 13;
-      for (let index = 0; index < points.length; index++) {
-        const dx = points[index].x - x;
-        const dy = points[index].y - y;
-        const distance = dx * dx + dy * dy;
-        if (distance <= bestDistance) {
-          best = index;
-          bestDistance = distance;
-        }
-      }
-      return best;
+    const fitToView = () => {
+      fitLocalView();
+      requestDraw();
     };
 
     const observer = new ResizeObserver(resize);
     observer.observe(host);
-    const themeObserver = new MutationObserver(draw);
+    const themeObserver = new MutationObserver(requestDraw);
     themeObserver.observe(root, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+    if (fitButton) {
+      fitButton.hidden = false;
+      fitButton.addEventListener('click', fitToView, { signal });
+    }
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      pointerActive = true;
+      dragMoved = false;
+      pointerNode = nodeAt(event.clientX, event.clientY);
+      pointerStart = { x: event.clientX, y: event.clientY };
+      pointerStartOffset = { x: offsetX, y: offsetY };
+      canvas.classList.add('is-panning');
+      if (canvas.setPointerCapture) canvas.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    }, { signal });
+    window.addEventListener('pointermove', event => {
+      if (!pointerActive) return;
+      const dx = event.clientX - pointerStart.x;
+      const dy = event.clientY - pointerStart.y;
+      if (Math.hypot(dx, dy) > 3) dragMoved = true;
+      if (dragMoved) {
+        offsetX = pointerStartOffset.x + dx;
+        offsetY = pointerStartOffset.y + dy;
+        userAdjusted = true;
+        requestDraw();
+      }
+    }, { signal });
+    const endPointer = event => {
+      if (!pointerActive) return;
+      if (event.type === 'pointerup' && !dragMoved && pointerNode >= 0) {
+        const node = nodes[pointerNode];
+        if (node) navigateNote(graphHref(node.path), true);
+      }
+      pointerActive = false;
+      pointerNode = -1;
+      canvas.classList.remove('is-panning');
+      if (canvas.releasePointerCapture && canvas.hasPointerCapture && canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      requestDraw();
+    };
+    window.addEventListener('pointerup', endPointer, { signal });
+    window.addEventListener('pointercancel', endPointer, { signal });
     canvas.addEventListener('pointermove', event => {
+      if (pointerActive) return;
       const hit = nodeAt(event.clientX, event.clientY);
       if (hit !== hovered) {
         hovered = hit;
         canvas.classList.toggle('is-node-hover', hit >= 0);
-        draw();
+        requestDraw();
       }
     }, { signal });
     canvas.addEventListener('pointerleave', () => {
-      if (hovered !== -1) {
+      if (!pointerActive && hovered !== -1) {
         hovered = -1;
         canvas.classList.remove('is-node-hover');
-        draw();
+        requestDraw();
       }
     }, { signal });
-    canvas.addEventListener('click', event => {
-      const hit = nodeAt(event.clientX, event.clientY);
-      if (hit < 0) return;
-      const node = nodes[hit];
-      if (node) navigateNote(graphHref(node.path), true);
-    }, { signal });
+    canvas.addEventListener('wheel', event => {
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const focusX = event.clientX - rect.left;
+      const focusY = event.clientY - rect.top;
+      const worldX = (focusX - offsetX) / scale;
+      const worldY = (focusY - offsetY) / scale;
+      scale = clamp(scale * Math.exp(-event.deltaY * 0.0018), MIN_ZOOM, MAX_ZOOM);
+      offsetX = focusX - worldX * scale;
+      offsetY = focusY - worldY * scale;
+      userAdjusted = true;
+      requestDraw();
+    }, { passive: false, signal });
 
     resize();
+    requestDraw();
     return () => {
       controller.abort();
       observer.disconnect();
       themeObserver.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+      if (fitButton) fitButton.hidden = true;
     };
   };
 
@@ -1900,7 +1983,14 @@
       title.textContent = 'Local graph';
       const status = document.createElement('span');
       status.className = 'local-graph-status';
-      heading.append(title, status);
+      const fitButton = document.createElement('button');
+      fitButton.type = 'button';
+      fitButton.className = 'local-graph-fit';
+      fitButton.textContent = 'Fit';
+      fitButton.title = 'Fit local graph to view';
+      fitButton.setAttribute('aria-label', 'Fit local graph to view');
+      fitButton.hidden = true;
+      heading.append(title, status, fitButton);
       const body = document.createElement('div');
       body.className = 'local-graph-body';
       panel.append(heading, body);
@@ -1908,8 +1998,10 @@
     }
     const status = panel.querySelector('.local-graph-status');
     const body = panel.querySelector('.local-graph-body');
+    const fitButton = panel.querySelector('.local-graph-fit');
     body.replaceChildren();
     if (status) status.textContent = '';
+    if (fitButton) fitButton.hidden = true;
     const encoded = currentNotePath();
     if (!encoded) {
       const empty = document.createElement('div');
@@ -1948,7 +2040,7 @@
           body.append(empty);
           return;
         }
-        cleanupView = renderLocalGraphCanvas(body, data);
+        cleanupView = renderLocalGraphCanvas(body, data, fitButton);
       } catch (error) {
         if (error.name === 'AbortError' || !body.isConnected) return;
         if (status) status.textContent = 'Unable to load';
