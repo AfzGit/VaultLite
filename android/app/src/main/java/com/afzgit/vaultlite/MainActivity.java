@@ -19,6 +19,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -26,6 +27,8 @@ import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,9 +36,13 @@ public class MainActivity extends Activity {
     private static final int STORAGE_REQUEST = 1001;
     private static final Pattern LOCAL_URL =
             Pattern.compile("http://127\\.0\\.0\\.1:\\d+/");
+    private static final Pattern LAN_URL =
+            Pattern.compile("http://\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/");
 
     private EditText vaultPathInput;
     private Button openButton;
+    private CheckBox lanCheckBox;
+    private TextView lanWarningView;
     private TextView statusView;
     private WebView webView;
     private SharedPreferences preferences;
@@ -70,8 +77,23 @@ public class MainActivity extends Activity {
         toolbar.addView(openButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        lanCheckBox = new CheckBox(this);
+        lanCheckBox.setText("Allow LAN access (0.0.0.0)");
+        lanCheckBox.setChecked(preferences.getBoolean("lan", false));
+        lanWarningView = new TextView(this);
+        lanWarningView.setText(
+                "Warning: anyone on your local network can read this vault while LAN access is active.");
+        lanWarningView.setTextColor(0xFFC85032);
+        lanWarningView.setPadding(padding, 0, padding, padding);
+        lanWarningView.setVisibility(lanCheckBox.isChecked() ? View.VISIBLE : View.GONE);
+        lanCheckBox.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean("lan", checked).apply();
+            lanWarningView.setVisibility(checked ? View.VISIBLE : View.GONE);
+        });
+
         statusView = new TextView(this);
         statusView.setPadding(padding, 0, padding, padding);
+        statusView.setTextIsSelectable(true);
         statusView.setText("Choose an Obsidian vault folder and tap Open vault.");
 
         webView = new WebView(this);
@@ -96,6 +118,8 @@ public class MainActivity extends Activity {
         });
 
         root.addView(toolbar);
+        root.addView(lanCheckBox);
+        root.addView(lanWarningView);
         root.addView(statusView);
         root.addView(webView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -140,9 +164,15 @@ public class MainActivity extends Activity {
             return;
         }
         preferences.edit().putString("vault", path).apply();
-        openButton.setEnabled(false);
+        setControlsEnabled(false);
         statusView.setText("Starting VaultLite server…");
-        new Thread(() -> startServer(path), "vaultlite-launcher").start();
+        new Thread(() -> startServer(path, lanCheckBox.isChecked()), "vaultlite-launcher")
+                .start();
+    }
+
+    private void setControlsEnabled(boolean enabled) {
+        openButton.setEnabled(enabled);
+        lanCheckBox.setEnabled(enabled);
     }
 
     private boolean needsStoragePermission(String path) {
@@ -192,7 +222,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startServer(String vaultPath) {
+    private void startServer(String vaultPath, boolean allowLan) {
         stopServer();
         final Process process;
         try {
@@ -200,8 +230,16 @@ public class MainActivity extends Activity {
             if (!binary.canExecute()) {
                 throw new IllegalStateException("Bundled server binary is missing: " + binary);
             }
-            ProcessBuilder builder = new ProcessBuilder(
-                    binary.getAbsolutePath(), "--vault", vaultPath, "--port", "0");
+            List<String> command = new ArrayList<>();
+            command.add(binary.getAbsolutePath());
+            command.add("--vault");
+            command.add(vaultPath);
+            command.add("--port");
+            command.add("0");
+            if (allowLan) {
+                command.add("--lan");
+            }
+            ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(true);
             File home = getFilesDir();
             builder.environment().put("HOME", home.getAbsolutePath());
@@ -216,7 +254,7 @@ public class MainActivity extends Activity {
                     : error.getMessage();
             runOnUiThread(() -> {
                 statusView.setText("Unable to start VaultLite: " + message);
-                openButton.setEnabled(true);
+                setControlsEnabled(true);
             });
             return;
         }
@@ -229,6 +267,17 @@ public class MainActivity extends Activity {
                 if (tail.length() < 4000) {
                     tail.append(line).append('\n');
                 }
+                if (line.startsWith("LAN link")) {
+                    Matcher lanMatcher = LAN_URL.matcher(line);
+                    if (lanMatcher.find()) {
+                        final String lanUrl = lanMatcher.group();
+                        runOnUiThread(() -> {
+                            if (serverProcess == process) {
+                                statusView.setText("Serving " + vaultPath + "\nLAN link: " + lanUrl);
+                            }
+                        });
+                    }
+                }
                 Matcher matcher = LOCAL_URL.matcher(line);
                 if (matcher.find()) {
                     final String url = matcher.group();
@@ -236,7 +285,7 @@ public class MainActivity extends Activity {
                         if (serverProcess == process) {
                             statusView.setText("Serving " + vaultPath);
                             webView.loadUrl(url);
-                            openButton.setEnabled(true);
+                            setControlsEnabled(true);
                         }
                     });
                 }
@@ -249,7 +298,7 @@ public class MainActivity extends Activity {
                         : "exit " + exitCode + ": " + tail.toString().trim();
                 runOnUiThread(() -> {
                     statusView.setText("VaultLite server stopped (" + detail + ")");
-                    openButton.setEnabled(true);
+                    setControlsEnabled(true);
                 });
             }
         } catch (Exception error) {
@@ -260,7 +309,7 @@ public class MainActivity extends Activity {
                         : error.getMessage();
                 runOnUiThread(() -> {
                     statusView.setText("VaultLite server error: " + message);
-                    openButton.setEnabled(true);
+                    setControlsEnabled(true);
                 });
             }
         }

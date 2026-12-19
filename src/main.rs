@@ -14,7 +14,7 @@ use std::{
 };
 use std::{
     env, fs,
-    net::TcpListener,
+    net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
     path::{Component, Path, PathBuf},
     process,
     sync::{
@@ -2115,6 +2115,19 @@ fn respond_api(request: tiny_http::Request, state: &AppState, route: &str) {
         );
         return;
     }
+    let from_loopback = request
+        .remote_addr()
+        .map(|address| address.ip().is_loopback())
+        .unwrap_or(false);
+    if !from_loopback {
+        send_text(
+            request,
+            403,
+            "Local access only".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
     if !api_authorized(&request, state) {
         send_text(
             request,
@@ -2445,16 +2458,48 @@ fn set_listener_nodelay(listener: &TcpListener) -> io::Result<()> {
     }
 }
 
-fn bind_local_server(port: u16) -> Result<(Server, std::net::SocketAddr), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|error| format!("Cannot bind localhost: {error}"))?;
+const LAN_WARNING: &str = "Warning: LAN access is enabled (binding 0.0.0.0). Anyone on your local network can read this vault. Only use this on trusted networks.";
+
+fn detect_lan_ip() -> Option<IpAddr> {
+    for destination in [
+        "8.8.8.8:80",
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+    ] {
+        let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
+            continue;
+        };
+        if socket.connect(destination).is_err() {
+            continue;
+        }
+        let Ok(address) = socket.local_addr() else {
+            continue;
+        };
+        let ip = address.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+fn lan_url(ip: IpAddr, port: u16) -> String {
+    format!("http://{}/", SocketAddr::new(ip, port))
+}
+
+fn bind_local_server(port: u16, allow_lan: bool) -> Result<(Server, u16, Option<IpAddr>), String> {
+    let bind_address = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((bind_address, port))
+        .map_err(|error| format!("Cannot bind {bind_address}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     // tiny_http flushes headers and body in separate writes. Without TCP_NODELAY,
     // keep-alive responses can stall ~40 ms waiting for delayed ACKs.
     set_listener_nodelay(&listener).map_err(|error| error.to_string())?;
     let server = Server::from_listener(listener, None)
         .map_err(|error| format!("Cannot start local server: {error}"))?;
-    Ok((server, address))
+    let lan_ip = if allow_lan { detect_lan_ip() } else { None };
+    Ok((server, address.port(), lan_ip))
 }
 
 fn run_cli() {
@@ -2462,6 +2507,7 @@ fn run_cli() {
     let mut vault = PathBuf::from(".");
     let mut index: Option<PathBuf> = None;
     let mut port = 0u16;
+    let mut allow_lan = false;
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -2480,8 +2526,9 @@ fn run_cli() {
                     port = value.parse().unwrap_or(0);
                 }
             }
+            "--lan" => allow_lan = true,
             "--help" | "-h" => {
-                println!("vaultlite [--vault PATH] [--index NOTE.md] [--port PORT]");
+                println!("vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan]");
                 return;
             }
             _ => {
@@ -2540,12 +2587,22 @@ fn run_cli() {
         eprintln!("Backlink index ready");
     });
 
-    let (server, address) = bind_local_server(port).unwrap_or_else(|error| {
+    let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan).unwrap_or_else(|error| {
         eprintln!("{error}");
         process::exit(1);
     });
-    let url = format!("http://{}/", address);
+    let url = format!("http://127.0.0.1:{}/", bound_port);
+    let lan_link = lan_ip.map(|ip| lan_url(ip, bound_port));
+    if allow_lan {
+        eprintln!("{LAN_WARNING}");
+        if lan_link.is_none() {
+            eprintln!("LAN access is enabled, but no LAN IP address could be detected.");
+        }
+    }
     println!("VaultLite serving {} at {}", root.display(), url);
+    if let Some(link) = &lan_link {
+        println!("LAN link (device IP): {}", link);
+    }
     open_default_browser(&url);
 
     for request in server.incoming_requests() {
@@ -2556,6 +2613,7 @@ fn run_cli() {
 
 struct RunningServer {
     url: String,
+    lan_url: Option<String>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -2575,7 +2633,11 @@ impl Drop for RunningServer {
     }
 }
 
-fn start_server_for_vault(vault: &Path, index_page: Option<&str>) -> Result<RunningServer, String> {
+fn start_server_for_vault(
+    vault: &Path,
+    index_page: Option<&str>,
+    allow_lan: bool,
+) -> Result<RunningServer, String> {
     let root = vault
         .canonicalize()
         .map_err(|e| format!("Cannot open vault: {e}"))?;
@@ -2629,8 +2691,9 @@ fn start_server_for_vault(vault: &Path, index_page: Option<&str>) -> Result<Runn
     });
 
     // Bind port zero to let the OS choose a free localhost port.
-    let (server, address) = bind_local_server(0)?;
-    let url = format!("http://{}/", address);
+    let (server, bound_port, lan_ip) = bind_local_server(0, allow_lan)?;
+    let url = format!("http://127.0.0.1:{}/", bound_port);
+    let lan_url = lan_ip.map(|ip| lan_url(ip, bound_port));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
     let worker = thread::spawn(move || {
@@ -2648,6 +2711,7 @@ fn start_server_for_vault(vault: &Path, index_page: Option<&str>) -> Result<Runn
     });
     Ok(RunningServer {
         url,
+        lan_url,
         stop,
         worker: Some(worker),
     })
@@ -2744,6 +2808,7 @@ impl LauncherPreferences {
 struct VaultLiteDesktop {
     vault: Option<PathBuf>,
     homepage: String,
+    allow_lan: bool,
     server: Option<RunningServer>,
     status: String,
     preferences: LauncherPreferences,
@@ -2756,6 +2821,7 @@ impl Default for VaultLiteDesktop {
         Self {
             vault,
             homepage,
+            allow_lan: false,
             server: None,
             status: "Choose an Obsidian vault or select a recent one.".into(),
             preferences,
@@ -2859,16 +2925,34 @@ impl eframe::App for VaultLiteDesktop {
                     }
                 });
             }
+            ui.add_space(10.0);
+            ui.add_enabled(
+                !running,
+                egui::Checkbox::new(&mut self.allow_lan, "Allow LAN access (0.0.0.0)"),
+            );
+            if self.allow_lan {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(LAN_WARNING)
+                            .color(egui::Color32::from_rgb(200, 80, 50)),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running && self.vault.is_some(), egui::Button::new("▶  Start server")).clicked() {
                     if let Some(vault) = self.vault.as_ref() {
                         self.preferences.remember_vault(vault.clone());
                         self.preferences.remember_homepage(self.homepage.clone());
-                        match start_server_for_vault(vault, Some(&self.homepage)) {
+                        match start_server_for_vault(vault, Some(&self.homepage), self.allow_lan) {
                             Ok(server) => {
                                 open_default_browser(&server.url);
-                                self.status = format!("Running at {}", server.url);
+                                self.status = match &server.lan_url {
+                                    Some(link) => format!("Running at {} · LAN link: {}", server.url, link),
+                                    None if self.allow_lan => format!("Running at {} · LAN enabled, but no LAN IP was detected", server.url),
+                                    None => format!("Running at {}", server.url),
+                                };
                                 self.server = Some(server);
                             }
                             Err(error) => self.status = error,
@@ -2882,8 +2966,15 @@ impl eframe::App for VaultLiteDesktop {
                     if ui.button("Open browser").clicked() { open_default_browser(&server.url); }
                 }
             });
-            ui.add_space(12.0); ui.separator(); ui.label(&self.status); ui.add_space(6.0);
-            ui.label(egui::RichText::new("The server is available only on this computer (127.0.0.1). Your vault is not uploaded anywhere.").small().weak());
+            ui.add_space(12.0); ui.separator();
+            ui.add(egui::Label::new(self.status.as_str()).selectable(true).wrap());
+            ui.add_space(6.0);
+            let footer = if self.server.is_some() && self.allow_lan {
+                "LAN access is active: devices on your local network can read this vault. Your vault is not uploaded anywhere."
+            } else {
+                "By default the server is available only on this computer (127.0.0.1). Your vault is not uploaded anywhere."
+            };
+            ui.add(egui::Label::new(egui::RichText::new(footer).small().weak()).wrap());
         });
     }
 }
@@ -2892,8 +2983,8 @@ impl eframe::App for VaultLiteDesktop {
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 390.0])
-            .with_min_inner_size([480.0, 330.0]),
+            .with_inner_size([620.0, 480.0])
+            .with_min_inner_size([520.0, 400.0]),
         ..Default::default()
     };
     if let Err(error) = eframe::run_native(
@@ -2929,7 +3020,7 @@ fn main() {
         run_gui();
         #[cfg(target_os = "android")]
         {
-            eprintln!("Usage: vaultlite --vault PATH [--index NOTE] [--port PORT]");
+            eprintln!("Usage: vaultlite --vault PATH [--index NOTE] [--port PORT] [--lan]");
             process::exit(2);
         }
     }
@@ -3012,6 +3103,19 @@ mod page_tests {
         let config_json = UiConfig::default().to_json();
         let html = page("Note", "", "", &config_json);
         assert!(html.contains("<html lang=\"en\" data-theme=\"dark\">"));
+    }
+
+    #[test]
+    fn lan_url_uses_device_ip_and_port() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        assert_eq!(
+            lan_url(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)), 8080),
+            "http://192.168.1.25:8080/"
+        );
+        assert_eq!(
+            lan_url(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080),
+            "http://[::1]:8080/"
+        );
     }
 
     #[test]

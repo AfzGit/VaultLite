@@ -1,4 +1,4 @@
-# VaultLite
+# VaultLite 0.9.0
 
 **VaultLite** is a lightweight, read-only browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network.
 
@@ -6,7 +6,7 @@ The desktop launcher lets you choose a vault, optionally select a homepage note,
 
 - **CLI memory usage:** less than `8 MB`
 - **Desktop launcher memory usage:** approximately `70 MB`
-- **Access:** local machine only (`127.0.0.1`)
+- **Access:** local machine only by default (`127.0.0.1`); opt-in LAN mode (`--lan` or **Allow LAN access**) binds `0.0.0.0` and prints the LAN link
 - **Mode:** read-only
 
 ![VaultLite screenshot](https://github.com/user-attachments/assets/450f3c16-a64e-45bc-aee8-c884c14b8fd2)
@@ -31,10 +31,11 @@ The launcher includes the following controls:
 | **Recent homepages** | Reuse any of the last eight selected homepage entries. |
 | **Homepage note** | Optionally enter a path relative to the vault, such as `Home.md`. |
 | **Start server** | Start the local read-only server and open the vault in your default browser. |
+| **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
 
-The server binds only to `127.0.0.1`. It is not accessible from other devices on your LAN, and vault contents are not uploaded.
+By default the server binds only to `127.0.0.1` and is not accessible from other devices on your LAN. If you enable **Allow LAN access (0.0.0.0)** or pass `--lan` on the CLI, VaultLite binds `0.0.0.0`, prints a warning, and shows the LAN link using this device's IP address (for example `http://192.168.1.25:8080/`). Anyone on that network can read the vault while LAN access is active, so only use it on trusted networks. Vault contents are never uploaded anywhere.
 
 ### Android APK
 
@@ -45,7 +46,7 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 3. Enter the vault folder path, for example `/storage/emulated/0/Documents/Obsidian`, and tap **Open vault**.
 4. The app starts the bundled server on a random localhost port and loads it in the WebView.
 
-The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher or native folder picker.
+The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher or native folder picker. Enable **Allow LAN access (0.0.0.0)** on the Android screen to start the server with `--lan` and show the LAN link using the device's IP address.
 
 ## Features
 
@@ -183,6 +184,7 @@ vaultlite --vault /path/to/vault
 | `--vault <path>` | Path to the Obsidian vault. |
 | `--index <path>` | Optional homepage note path relative to the vault, such as `Home.md`. |
 | `--port <port>` | Use a fixed port, for example `8080`. By default, VaultLite selects an available local port. |
+| `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
 | `--help` | Display command-line usage. |
 
 Running `vaultlite` without arguments opens the desktop launcher.

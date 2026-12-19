@@ -34,27 +34,35 @@ into clearly commented sections (index, rendering, routes, launcher, tests).
 - **No arguments** → `run_gui()` opens the native eframe launcher. It remembers
   the last vault in the platform config directory (`preferences_path`), validates
   the folder (`is_valid_vault`), and starts the HTTP server in a background
-  thread. The launcher displays the URL and can open the browser.
-- **Any CLI argument** → `run_cli()` parses `--vault`, `--port`, `--index`, and
-  related flags, then serves until interrupted. On Windows a console is
-  attached first (`attach_cli_console`). On Android the CLI is the only runtime
-  mode: the APK's `MainActivity` starts the bundled binary with `--vault` and
-  `--port 0`, reads the printed localhost URL, and loads it in a WebView. The
-  desktop GUI dependencies (`eframe`, `tinyfiledialogs`) are excluded from
-  Android builds, and Android is treated as a CLI-only target.
+  thread. The launcher displays the URL and can open the browser. The
+  **Allow LAN access (0.0.0.0)** checkbox opts into binding all interfaces and
+  shows a warning while enabled.
+- **Any CLI argument** → `run_cli()` parses `--vault`, `--port`, `--index`,
+  `--lan`, and related flags, then serves until interrupted. `--lan` binds
+  `0.0.0.0`, prints a warning on stderr, and prints the LAN link with the
+  detected device IP on stdout. On Windows a console is attached first
+  (`attach_cli_console`). On Android the CLI is the only runtime mode: the
+  APK's `MainActivity` starts the bundled binary with `--vault` and `--port 0`,
+  reads the printed localhost URL, and loads it in a WebView. The desktop GUI
+  dependencies (`eframe`, `tinyfiledialogs`) are excluded from Android builds,
+  and Android is treated as a CLI-only target.
 
-`start_server_for_vault` binds `tiny_http::Server` and returns a
-`RunningServer`; its `Drop` implementation stops the server thread when the
-launcher closes. This matters on Windows: the executable cannot be rebuilt while
-a server still holds `target/debug/vaultlite.exe`.
+`start_server_for_vault` accepts the launcher's LAN toggle and returns a
+`RunningServer` containing the loopback URL and optional LAN URL; its `Drop`
+implementation stops the server thread when the launcher closes. This matters
+on Windows: the executable cannot be rebuilt while a server still holds
+`target/debug/vaultlite.exe`.
 
 ## HTTP server
 
 The server is deliberately synchronous and stateless per request. A single
-`bind_local_server` helper binds `127.0.0.1`, enables `TCP_NODELAY` on the
+`bind_local_server(port, allow_lan)` helper binds `127.0.0.1` by default, or
+`0.0.0.0` when LAN access is explicitly enabled, enables `TCP_NODELAY` on the
 listening socket (accepted sockets inherit it, avoiding Nagle/delayed-ACK stalls
-on keep-alive responses) and hands the listener to `tiny_http`. `respond`
-dispatches on the URL prefix:
+on keep-alive responses) and hands the listener to `tiny_http`. In LAN mode
+`detect_lan_ip` probes the outbound route with a UDP socket to find the device's
+LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link.
+`respond` dispatches on the URL prefix:
 
 | Route | Behaviour |
 | --- | --- |
@@ -84,7 +92,9 @@ whole files into memory.
 `session_token()` generates a random token embedded in the page as
 `window.__VAULTLITE_CONFIG__.token`. `/api/*` requests are POST-only and checked
 by `api_authorized`; they are used by the “open config folder” and “exit”
-commands. Never move these actions to unauthenticated GET routes.
+commands. They also reject non-loopback clients, so LAN visitors cannot trigger
+host actions even though they receive the page token. Never move these actions
+to unauthenticated GET routes.
 
 ## Vault index and link resolution
 
@@ -272,17 +282,20 @@ When adding a command:
 
 ## Security model
 
-VaultLite is a local-only reader. It still treats vault content as untrusted:
+VaultLite is a local-first reader that still treats vault content as untrusted:
 
 - All user/vault text is HTML-escaped with `esc` before being inserted into
   server-rendered HTML.
 - `safe_join` prevents directory traversal; symlinks are skipped while indexing.
 - Canvas note text is rendered with DOM APIs, never `innerHTML`.
-- Mutating APIs are POST-only and require the session token.
+- Mutating APIs are POST-only, require the session token, and are rejected for
+  non-loopback clients.
 - Responses for arbitrary files include `X-Content-Type-Options: nosniff`.
 
-There is no authentication on read routes; bind to loopback only. Do not expose
-the server on a public interface.
+The default bind address is loopback (`127.0.0.1`). LAN access (`0.0.0.0`) is an
+explicit opt-in via `--lan` or the launcher checkbox, shows a warning, and still
+leaves read routes unauthenticated: anyone on the local network can read the
+vault while it is enabled. Never expose the port to a public network.
 
 ## Android packaging
 
