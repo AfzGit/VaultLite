@@ -165,6 +165,15 @@ public class MainActivity extends Activity {
                 return handleNavigation(Uri.parse(url));
             }
         });
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url != null && (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"))) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (ActivityNotFoundException ignored) {
+                    runOnUiThread(() -> statusView.setText("Unable to open download URL."));
+                }
+            }
+        });
 
         webView.addJavascriptInterface(new Object() {
             @JavascriptInterface

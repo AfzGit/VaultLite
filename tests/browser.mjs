@@ -41,6 +41,11 @@ await writeFile(path.join(vault, 'Other.md'), '# Other\n\nAnother note here.\n')
 await writeFile(path.join(vault, 'Folder', 'Deep.md'), '# Deep\n\nNested folder note.\n');
 await writeFile(path.join(vault, 'Media.md'), '# Media\n\n![[photo.png]]\n');
 await writeFile(path.join(vault, 'excluded.pdf'), 'PDFSENTINEL-EXCLUDED');
+const scriptContent = '# greeting module\ndef greet(name):\n    """Say hello."""\n    return "Hello, " + name\n';
+await writeFile(path.join(vault, 'script.py'), scriptContent);
+await writeFile(path.join(vault, 'watch.mp4'), Buffer.from('fake-mp4-bytes'));
+await writeFile(path.join(vault, 'unsupported.bin'), Buffer.from([0, 1, 2, 3]));
+await writeFile(path.join(vault, 'doc.pdf'), Buffer.from('%PDF-1.4 fake pdf'));
 await writeFile(
   path.join(vault, 'photo.png'),
   Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nG0AAAAASUVORK5CYII=', 'base64'),
@@ -178,6 +183,62 @@ try {
   // Image view hydrates backlinks.
   await page.goto(serverUrl + 'image/photo%2Epng');
   await page.waitForFunction(() => document.getElementById('backlinks')?.textContent.includes('Media'));
+
+  // Unsupported file fallback page with Download and View in browser.
+  await page.goto(serverUrl + 'file/unsupported%2Ebin');
+  await page.waitForSelector('.file-fallback');
+  assert((await page.locator('.file-fallback').innerText()).includes('This file cannot be displayed in VaultLite'));
+  const fallbackDownload = page.locator('.file-fallback a[href*="/download/"]');
+  assert((await fallbackDownload.getAttribute('href')).includes('/download/unsupported%2Ebin'));
+  const fallbackView = page.locator('.file-fallback a[href*="/media/"]');
+  assert((await fallbackView.getAttribute('href')).includes('/media/unsupported%2Ebin'));
+  assert.equal(await fallbackView.getAttribute('target'), '_blank');
+  const fallbackDownloadPromise = page.waitForEvent('download');
+  await fallbackDownload.click();
+  const fallbackDownloaded = await fallbackDownloadPromise;
+  assert.deepEqual(await readFile(await fallbackDownloaded.path()), Buffer.from([0, 1, 2, 3]));
+
+  // Code files render with syntax highlighting and download-current works.
+  await page.goto(serverUrl + 'note/Other%2Emd');
+  await page.waitForSelector('.note-title');
+  await page.locator('#vault-tree a.file[href*="script"]').click();
+  await page.waitForSelector('code[data-code-view] .tok-keyword');
+  assert((await page.locator('code[data-code-view]').innerText()).includes('def greet(name):'));
+  assert((await page.locator('.tok-comment').count()) > 0);
+  assert((await page.locator('.tok-string').count()) > 0);
+  assert((await page.evaluate(() => location.pathname)).includes('/file/script%2Epy'));
+  const scriptDownloadPromise = page.waitForEvent('download');
+  await page.click('#download-current');
+  const scriptDownloaded = await scriptDownloadPromise;
+  assert.equal(scriptDownloaded.suggestedFilename(), 'script.py');
+  assert.equal(await readFile(await scriptDownloaded.path(), 'utf8'), scriptContent);
+
+  // Video and PDF viewers use the media route.
+  await page.goto(serverUrl + 'file/watch%2Emp4');
+  await page.waitForSelector('video.media-player');
+  assert.equal(await page.locator('video.media-player').getAttribute('src'), '/media/watch%2Emp4');
+  await page.goto(serverUrl + 'file/doc%2Epdf');
+  await page.waitForSelector('iframe.pdf-embed');
+  assert.equal(await page.locator('iframe.pdf-embed').getAttribute('src'), '/media/doc%2Epdf');
+
+  // Edit keyboard shortcuts overlay records keys, persists, and applies live.
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'edit keyboard shortcuts');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Edit keyboard shortcuts' }).click();
+  await page.waitForSelector('#shortcuts-dialog:not([hidden])');
+  assert((await page.locator('#shortcuts-list .shortcut-row').count()) > 10);
+  const searchShortcutInput = page.locator('.shortcut-input[data-command-id="open-search"]');
+  await searchShortcutInput.click();
+  await page.keyboard.press('Control+Shift+F');
+  assert.equal(await searchShortcutInput.inputValue(), 'Ctrl+Shift+F');
+  await page.click('#shortcuts-save');
+  await page.waitForFunction(() => document.getElementById('shortcuts-dialog').hidden);
+  assert((await readFile(path.join(configDir, 'commands.conf'), 'utf8')).includes('open-search = Ctrl+Shift+F'));
+  assert.equal(await page.locator('#search-hint').innerText(), 'Ctrl+Shift+F');
+  await page.keyboard.press('Control+Shift+F');
+  await page.waitForFunction(() => document.activeElement?.id === 'vault-search');
 
   // Archive vault command: custom extensions, progress, and download.
   await page.click('#open-command-palette');

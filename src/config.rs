@@ -31,6 +31,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("copy-note", ""),
     ("open-in-obsidian", ""),
     ("archive-vault", ""),
+    ("download-current", ""),
+    ("edit-shortcuts", ""),
     ("toggle-android-launcher", ""),
     ("exit-app", ""),
     ("open-config-folder", ""),
@@ -153,6 +155,36 @@ impl UiConfig {
         config
     }
 
+    /// Validate a complete map of command bindings from the shortcut editor.
+    /// Missing commands keep their defaults; unknown IDs or invalid chords are
+    /// rejected before the config file is written.
+    pub fn validate_bindings(
+        raw: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut bindings: BTreeMap<String, String> = DEFAULT_BINDINGS
+            .iter()
+            .map(|(id, keys)| ((*id).to_string(), (*keys).to_string()))
+            .collect();
+        for id in raw.keys() {
+            if !DEFAULT_BINDINGS.iter().any(|(known, _)| *known == id) {
+                return Err(format!("Unknown command: {id}"));
+            }
+        }
+        for (id, value) in raw {
+            match normalized_shortcut(value) {
+                Some(shortcut) => {
+                    bindings.insert(id.clone(), shortcut);
+                }
+                None => return Err(format!("Invalid shortcut for {id}: {value}")),
+            }
+        }
+        Ok(bindings)
+    }
+
+    pub fn from_bindings(bindings: BTreeMap<String, String>) -> Self {
+        Self { bindings }
+    }
+
     /// JSON consumed by the browser module. Values are re-escaped even though
     /// this module validates the structure, so manually edited files stay safe.
     #[cfg(test)]
@@ -238,14 +270,12 @@ pub(crate) fn json_escape(value: &str) -> String {
     output
 }
 
-fn write_template(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+fn render_template(bindings: &BTreeMap<String, String>) -> String {
     let mut output = String::from(
         "# VaultLite keyboard shortcuts\n\
          #\n\
-         # Edit this file and restart VaultLite to apply changes.\n\
+         # Edit this file and restart VaultLite, or use the Edit keyboard shortcuts\n\
+         # command in the app to apply changes immediately.\n\
          # Format: command-id = modifiers+key\n\
          # Modifiers: Ctrl, Alt, Shift, Meta. Use `=` for the plus key.\n\
          # Set a command to `off` to disable its shortcut.\n\
@@ -256,19 +286,36 @@ fn write_template(path: &Path) -> std::io::Result<()> {
          #   expand-folders, font-increase, font-decrease, reset-font-size,\n\
          #   toggle-left-wrap, toggle-right-wrap, choose-palette, go-home,\n\
          #   open-graph, toggle-local-graph, toggle-edit-mode, toggle-toc-level-one,\n\
-         #   toggle-justify, copy-note, open-in-obsidian, archive-vault,\n\
-         #   toggle-android-launcher (Android app only), exit-app, open-config-folder\n\
+         #   toggle-justify, copy-note, open-in-obsidian, archive-vault, download-current,\n\
+         #   edit-shortcuts, toggle-android-launcher (Android app only), exit-app,\n\
+         #   open-config-folder\n\
          \n\
          [commands]\n",
     );
     for (id, keys) in DEFAULT_BINDINGS {
+        let value = bindings.get(*id).map(String::as_str).unwrap_or(keys);
         output.push_str(id);
         output.push_str(" = ");
         // Empty defaults mean palette-only commands.
-        output.push_str(if keys.is_empty() { "off" } else { keys });
+        output.push_str(if value.is_empty() { "off" } else { value });
         output.push('\n');
     }
-    fs::write(path, output)
+    output
+}
+
+pub fn save_bindings_to(path: &Path, bindings: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, render_template(bindings))
+}
+
+pub fn save_bindings(bindings: &BTreeMap<String, String>) -> std::io::Result<()> {
+    save_bindings_to(&commands_path(), bindings)
+}
+
+fn write_template(path: &Path) -> std::io::Result<()> {
+    save_bindings_to(path, &UiConfig::default().bindings)
 }
 
 #[cfg(test)]
@@ -363,7 +410,52 @@ mod tests {
         assert!(json.contains("\"exit-app\":\"\""));
         assert!(json.contains("\"open-config-folder\":\"\""));
         assert!(json.contains("\"archive-vault\":\"\""));
+        assert!(json.contains("\"download-current\":\"\""));
+        assert!(json.contains("\"edit-shortcuts\":\"\""));
         assert!(json.contains("\"toggle-android-launcher\":\"\""));
+    }
+
+    #[test]
+    fn shortcut_validation_and_persistence_work() {
+        let mut raw = BTreeMap::new();
+        raw.insert("open-search".into(), "Ctrl+Shift+F".into());
+        raw.insert("copy-note".into(), "off".into());
+        let validated = UiConfig::validate_bindings(&raw).unwrap();
+        assert_eq!(
+            validated.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(validated.get("copy-note").map(String::as_str), Some(""));
+        assert_eq!(
+            validated.get("toggle-theme").map(String::as_str),
+            Some("Alt+T")
+        );
+        let mut invalid = BTreeMap::new();
+        invalid.insert("toggle-theme".into(), "T".into());
+        assert!(UiConfig::validate_bindings(&invalid).is_err());
+        let mut unknown = BTreeMap::new();
+        unknown.insert("no-such-command".into(), "Ctrl+X".into());
+        assert!(UiConfig::validate_bindings(&unknown).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("vaultlite-commands-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("commands.conf");
+        save_bindings_to(&path, &validated).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("open-search = Ctrl+Shift+F"));
+        assert!(text.contains("copy-note = off"));
+        let loaded = UiConfig::from_text(&text);
+        assert_eq!(
+            loaded.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            loaded.bindings.get("copy-note").map(String::as_str),
+            Some("")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -66,7 +66,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Supports block references: `[[Note#^block-id]]` links to `^block-id` markers and `![[Note#^block-id]]` embeds only that block.
 - Renders `==highlighted text==` as `<mark>` and hides `%%comments%%`, including multi-line comments, without touching fenced or inline code.
 - Resolves wiki links relative to the current note first, then relative to the vault. A case-insensitive filename fallback is also supported.
-- Opens `[[document.pdf]]` in a new browser tab. PDF responses are served inline so the browser's PDF viewer can display them; `#page=` fragments are preserved.
+- Opens `[[document.pdf]]` in a new browser tab using the built-in PDF viewer page; `#page=` fragments are preserved.
 - Embeds PDFs with `![[document.pdf]]` or `![[document.pdf#page=3]]` using the browser's PDF viewer inline.
 - Resolves other local file links within the vault. Image links open in the VaultLite reading pane.
 - Supports Markdown image and file links relative to the current note, including destinations with spaces, angle-bracket destinations, and optional Markdown link titles.
@@ -75,6 +75,15 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Supports note embeds with `![[Note]]` and `![[Note.md]]`, heading-section embeds such as `![[Note#Heading]]` (only that section, including nested subheadings, is rendered), nested heading embeds, and block embeds. Embedded notes render inline as Markdown and include a control for opening the source note.
 - Detects direct and indirect recursive note embeds and displays a **Recursive embed stopped** notice instead of entering an infinite loop. Depth and total-size limits protect against very large embed graphs.
 - Re-renders embedded notes on each request so edits to their source files appear immediately.
+
+### File viewers and downloads
+
+- **PDF** files open in a VaultLite viewer page with an embedded PDF viewer, Download, and View in browser actions.
+- **Video and audio** files (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mp3`, `.wav`, `.ogg`, `.m4a`, `.flac`, and similar) play inside VaultLite with inline media controls. Media serving supports HTTP Range requests for seeking.
+- **Code and text** files (`.js`, `.ts`, `.json`, `.html`, `.css`, `.py`, `.rs`, `.go`, `.c`, `.cpp`, `.java`, `.sh`, `.sql`, `.yaml`, `.toml`, `.ini`, `.txt`, `.csv`, and many more) open in a code viewer with lightweight dependency-free syntax highlighting, line count, file size, Download, and View in browser actions.
+- **Unsupported/binary files** open in a VaultLite page saying the file cannot be displayed, with **Download** and **View in browser** options instead of replacing the app or forcing a raw download.
+- **Download current note or file** is available from the toolbar download button and command palette (raw Markdown for notes, original file bytes for other files). Viewer pages also include direct Download/View in browser actions. In the Android app, direct download links hand off to the system browser via a WebView `DownloadListener`.
+- Raw inline files are served from `/media/<path>`; forced downloads use `/download/<path>` with an attachment filename.
 
 ### Bases and Canvas
 
@@ -204,8 +213,10 @@ The following commands are available from the palette and have no default shortc
 - Collapse all headings to level 1
 - Toggle justified text
 - Copy the current note
+- Download current note or file
 - Open the current note in Obsidian
 - Archive and download vault
+- Edit keyboard shortcuts
 - Show or hide vault selector (Android app only)
 - Open the VaultLite configuration folder
 - Exit VaultLite and stop the server
@@ -222,7 +233,7 @@ You can assign shortcuts to these commands in `commands.conf`. This also lets yo
 | macOS | `~/Library/Application Support/vaultlite/commands.conf` |
 | Linux | `$XDG_CONFIG_HOME/vaultlite/commands.conf`, or `~/.config/vaultlite/commands.conf` |
 
-The file is created with documented defaults on first run. Edit the `[commands]` section and restart VaultLite to apply changes.
+The file is created with documented defaults on first run. Edit the `[commands]` section and restart VaultLite to apply changes, or run the **Edit keyboard shortcuts** command in the app to open the interactive shortcut editor. The editor lets you click a shortcut field, press the new key combination, clear bindings with Backspace/Delete, detects duplicate assignments, saves `commands.conf`, and applies changes immediately without a restart.
 
 Example:
 

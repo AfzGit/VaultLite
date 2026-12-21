@@ -84,6 +84,9 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/note/<path>` | Full page shell with the rendered note. |
 | `/file/<path>` | Raw file; Markdown renders as a note, images inline, PDFs inline. |
 | `/image/<path>` | Standalone image preview fragment/page. |
+| `/file/<path>` | Type-aware file viewer: Markdown/Base/Canvas as before; PDF/video/audio/code viewer pages; unsupported-file fallback with Download and View in browser. |
+| `/media/<path>` | Raw inline file stream with Range support (used by PDF/video/audio embeds and viewer iframes). |
+| `/download/<path>` | Forced download with `Content-Disposition: attachment` and a safe UTF-8 filename. |
 | `/base/<path>` | Obsidian Bases table view. |
 | `/canvas/<path>` | Canvas board page. |
 | `/graph` | Full page shell for the interactive vault link graph. |
@@ -101,7 +104,8 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/api/archive` | Start a background ZIP archive job from a JSON mode/include/exclude request. |
 | `/api/archive/status` | Poll archive job stage (`scanning`, `archiving`, `finalizing`, `ready`, `error`) and byte/file progress. |
 | `/api/archive/download` | Stream the completed archive with attachment headers and remove the job/temp file afterward. |
-| `/api/*` | Token-protected POST endpoints for editing, archiving, launcher/commands/exit. |
+| `/api/commands` | Validate and persist updated keyboard shortcut bindings to `commands.conf`, returning fresh runtime config JSON. |
+| `/api/*` | Token-protected POST endpoints for editing, archiving, shortcuts, launcher/commands/exit. |
 
 All filesystem paths pass through `safe_join`, which percent-decodes, rejects
 absolute paths and `..` components, and canonicalizes the result under the vault
@@ -305,7 +309,18 @@ Both caches skip caching when configured to `0`.
   without limit across large vaults.
 - `render_canvas` emits a host element plus a data URL; `renderCanvasBoard` in
   `app.js` draws the board client-side. Canvas rendering is read-only.
-- `render_image` produces a standalone preview.
+- `render_image` produces a standalone preview with Download/View actions.
+- `render_file_view` dispatches `/file/<path>` to `render_pdf`, `render_video`,
+  `render_audio`, `render_image`, `render_code`, or `render_unsupported`.
+  `render_code` reads UTF-8 files up to 2 MiB and emits escaped source in a
+  `code[data-code-view]` element; the client performs dependency-free lexical
+  syntax highlighting for Rust, JS/TS, Python, JSON, markup, CSS, YAML/TOML/INI,
+  C-family, Go, Java, Ruby, PHP, SQL, shell, and other languages. Unsupported or
+  binary files render a fallback card with **Download** (`/download/...`) and
+  **View in browser** (`/media/...`) links.
+- `send_file_with_disposition` serves `/media/`, `/download/`, and `/asset/`
+  with `Content-Disposition` control and single-range HTTP `206` responses for
+  media seeking.
 - `nav` builds the folder tree, with persisted open/closed state handled on the
   client.
 
@@ -358,12 +373,25 @@ sections:
    options, toggles the custom inputs, polls `/api/archive/status`, and streams
    `/api/archive/download` while rendering scanning/archiving/finalizing/
    downloading progress before saving the blob. Escape or Cancel closes it.
-9. **Commands and shortcuts** — commands are declared in one array; their
-   bindings come from `window.__VAULTLITE_CONFIG__.bindings` (generated from
-   `commands.conf`). `bindingMatches` handles platform modifiers. The Android
-   launcher command is appended only when `window.vaultliteAndroid` exists.
-10. **Initial view** — syncs the active file, initializes the canvas and graph,
-    and hydrates backlinks.
+9. **Code highlighting and downloads** — `setupCodeView` runs after each view
+   load and rewrites `code[data-code-view]` textContent into safe `tok-*`
+   spans (no innerHTML). `downloadCurrentFile`/the toolbar button and viewer
+   action links use `/download/<path>`; `currentFilePath` covers note, file,
+   image, base, and canvas routes.
+10. **Shortcut editor** — `openShortcutsDialog` builds rows for the active
+    commands, records key chords on the readonly shortcut inputs, rejects
+    duplicates/invalid chords, saves via `POST /api/commands`, then
+    `applyBindings` updates `BINDINGS`, parsed command bindings, tooltips, and
+    the search hint live. `config::validate_bindings` validates server-side and
+    `config::save_bindings` rewrites `commands.conf`.
+11. **Commands and shortcuts** — commands are declared in one array; their
+    bindings come from `window.__VAULTLITE_CONFIG__.bindings` (generated from
+    `commands.conf`). `bindingMatches` handles platform modifiers. The Android
+    launcher command is appended only when `window.vaultliteAndroid` exists.
+    `openGraphNode` routes all graph node clicks through in-page navigation,
+    including `/file/` viewers.
+12. **Initial view** — syncs the active file, initializes the canvas and graph,
+    hydrates backlinks, and highlights code views.
 
 ### Table of contents behaviour
 
@@ -465,7 +493,9 @@ DOM storage enabled (needed for preferences and in-page navigation). WebView
 links to non-localhost hosts open in the system browser. The selector UI lives in a panel that is hidden once the WebView loads the
 served vault. A `vaultliteAndroid` JavaScript bridge exposes `toggleLauncher()`
 for the web UI's Android-only button and command; the panel is shown again on
-errors/stop or on demand. Relaunching shows the selector and never auto-opens
+errors/stop or on demand. A WebView `DownloadListener` hands direct
+`http://127.0.0.1` download links to the system browser so file and note
+downloads work from the APK. Relaunching shows the selector and never auto-opens
 the last vault. The app ships a vector
 launcher icon, and Gradle reads optional release signing settings from
 `VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`,

@@ -2,6 +2,9 @@
 
 - **Android vault selector:** hide the native vault/port launcher controls once the bundled server opens in the WebView, and expose them again from an Android-only left-side folder button or the **Show or hide vault selector** command palette command via a `vaultliteAndroid` JavaScript bridge. Relaunching the app shows the selector again and never auto-opens the last vault.
 - **Archive and download vault:** add an `Archive and download vault` command with **Notes only**, **All media & attachments**, **Whole vault (including .obsidian)**, and **Custom extensions** options. Custom mode shows include/exclude extension fields (space/comma separated; empty include/exclude means whole vault; excludes override includes). Archives are built in the background as standard stored ZIPs with scanning/archiving/finalizing/downloading progress, token-protected POST endpoints, and automatic cleanup.
+- **Built-in file viewers:** add a file fallback page for unsupported files with **Download** and **View in browser** actions; render PDF viewer pages, inline video/audio players with Range-request media streaming, and a code/text viewer with lightweight dependency-free syntax highlighting for common languages. Add `/media/<path>` inline streaming and `/download/<path>` attachment downloads.
+- **Download current file/note:** add a toolbar download button and `Download current note or file` command palette command; viewer pages also include direct Download and View in browser buttons.
+- **Interactive shortcut editor:** add an `Edit keyboard shortcuts` command that opens an overlay to record or clear key bindings, validates chords and duplicates, saves `commands.conf` via `POST /api/commands`, and applies changes live without restarting.
 
 ## [1.1.0-preview.1] - 2026-12-21
 

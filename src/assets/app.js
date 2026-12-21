@@ -61,6 +61,42 @@
     return null;
   };
 
+  const currentFilePath = () => {
+    const path = location.pathname;
+    for (const prefix of ['/note/', '/file/', '/image/', '/base/', '/canvas/']) {
+      if (path.startsWith(prefix)) return path.slice(prefix.length);
+    }
+    return null;
+  };
+
+  const syncDownloadButton = () => {
+    const button = document.getElementById('download-current');
+    if (!button) return;
+    const available = !!currentFilePath();
+    button.hidden = !available;
+    button.disabled = !available;
+    if (available) {
+      button.title = 'Download current note or file';
+      button.setAttribute('aria-label', button.title);
+    }
+  };
+
+  const downloadCurrentFile = () => {
+    const encoded = currentFilePath();
+    if (!encoded) {
+      showToast('Open a note or file before downloading it.', true);
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = '/download/' + encoded;
+    link.download = '';
+    link.style.display = 'none';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    showToast('Download started.');
+  };
+
   const apiPost = (path, body) => fetch(path, {
     method: 'POST',
     headers: {
@@ -393,6 +429,7 @@
       activeFileLink.classList.add('active');
       activeFileLink.scrollIntoView({ block: 'nearest' });
     }
+    syncDownloadButton();
   };
   const sortChildren = (container, byScore) => {
     const children = Array.from(container.children);
@@ -1330,9 +1367,7 @@
   };
   const graphHref = path => '/' + graphRoute(path) + '/' + String(path).split('/').map(encodeURIComponent).join('/');
   const openGraphNode = path => {
-    const href = graphHref(path);
-    if (graphRoute(path) === 'file') window.open(href, '_blank', 'noopener');
-    else navigateNote(href, true);
+    navigateNote(graphHref(path), true);
   };
 
   const renderGraphView = (host, data) => {
@@ -2706,14 +2741,15 @@
     const isImage = path.startsWith('/image/');
     const isBase = path.startsWith('/base/');
     const isCanvas = path.startsWith('/canvas/');
-    const kind = isGraph ? 'graph' : isNote ? 'note' : isImage ? 'image' : isBase ? 'base' : isCanvas ? 'canvas' : null;
+    const isFile = path.startsWith('/file/');
+    const kind = isGraph ? 'graph' : isNote ? 'note' : isImage ? 'image' : isBase ? 'base' : isCanvas ? 'canvas' : isFile ? 'file' : null;
     if (!kind) return false;
     if (navigationController) navigationController.abort();
     navigationController = new AbortController();
     content.classList.add('is-loading');
     const savedScroll = window.scrollY;
     try {
-      const encodedPath = isGraph ? '' : path.replace(/^\/(note|image|base|canvas)\//, '');
+      const encodedPath = isGraph ? '' : path.replace(/^\/(note|image|base|canvas|file)\//, '');
       const fragmentUrl = isGraph ? '/fragment/graph' : '/fragment/' + kind + '/' + encodedPath;
       const response = await fetch(fragmentUrl, { signal: navigationController.signal, cache: 'default' });
       if (!response.ok) throw new Error('Unable to load view');
@@ -2740,8 +2776,9 @@
       setupCanvas();
       setupGraph();
       setupLocalGraph();
+      setupCodeView();
       syncEditModeButtons();
-      if (kind === 'note' || kind === 'image') hydrateBacklinks(encodedPath);
+      if (kind === 'note' || kind === 'image' || kind === 'file') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
         const id = decodeURIComponent(target.hash.slice(1));
@@ -2771,7 +2808,7 @@
     try {
       const target = new URL(anchor.href, location.href);
       const localHost = target.hostname === '127.0.0.1' || target.hostname === 'localhost' || target.hostname === '::1';
-      if (localHost && (target.pathname === '/graph' || target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || (target.pathname.startsWith('/file/') && target.pathname.toLowerCase().endsWith('.md')))) {
+      if (localHost && (target.pathname === '/graph' || target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || target.pathname.startsWith('/file/'))) {
         event.preventDefault();
         navigateNote(target.href, true);
       }
@@ -2785,7 +2822,7 @@
       history.pushState({}, '', currentLocation);
       return;
     }
-    if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/')) {
+    if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/') || location.pathname.startsWith('/file/')) {
       navigateNote(location.href, false);
     } else {
       location.reload();
@@ -3120,6 +3157,373 @@
     });
   }
 
+  /* Syntax highlighting for code files ------------------------------------ */
+
+  const CODE_KEYWORDS = [
+    'abstract', 'as', 'async', 'auto', 'await', 'bool', 'boolean', 'break', 'byte', 'case', 'catch', 'chan',
+    'char', 'class', 'const', 'continue', 'crate', 'def', 'default', 'defer', 'del', 'delete', 'do', 'double',
+    'dyn', 'elif', 'else', 'enum', 'except', 'export', 'extends', 'extern', 'false', 'final', 'finally',
+    'float', 'fn', 'for', 'from', 'func', 'function', 'global', 'go', 'goto', 'if', 'impl', 'import', 'in',
+    'instanceof', 'int', 'interface', 'internal', 'is', 'lambda', 'let', 'long', 'loop', 'map', 'match', 'mod',
+    'move', 'mut', 'namespace', 'new', 'nil', 'none', 'nonlocal', 'not', 'null', 'of', 'or', 'package', 'pass',
+    'private', 'protected', 'pub', 'public', 'raise', 'range', 'readonly', 'record', 'ref', 'return', 'select',
+    'self', 'Self', 'short', 'signed', 'static', 'struct', 'super', 'switch', 'template', 'this', 'throw',
+    'trait', 'true', 'try', 'type', 'typedef', 'typename', 'typeof', 'undefined', 'union', 'unsafe',
+    'unsigned', 'use', 'using', 'var', 'virtual', 'void', 'volatile', 'where', 'while', 'with', 'yield',
+    'None', 'True', 'False', 'NULL', 'TRUE', 'FALSE'
+  ];
+  const escapeCodeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const codeKeywordPattern = '\\b(?:' + CODE_KEYWORDS.map(escapeCodeRegExp).join('|') + ')\\b';
+  const codeRegexCache = new Map();
+
+  const codeLanguageSpec = language => {
+    if (codeRegexCache.has(language)) return codeRegexCache.get(language);
+    const lower = language.toLowerCase();
+    let spec;
+    if (lower === 'json' || lower === 'jsonc' || lower === 'json5') {
+      const regex = /("(?:\\.|[^"\\])*")(?=\s*:)|"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|\b(?:true|false|null)\b|[{}[\],:]/g;
+      spec = {
+        regex,
+        classify: match => {
+          const token = match[0];
+          if (token.startsWith('"')) {
+            const rest = match.input.slice(regex.lastIndex);
+            return /^\s*:/.test(rest) ? 'property' : 'string';
+          }
+          if (/^[{}[\],:]$/.test(token)) return 'punctuation';
+          if (/^-?\d/.test(token)) return 'number';
+          return 'keyword';
+        }
+      };
+    } else if (['markup', 'html', 'htm', 'xml', 'svg', 'vue', 'svelte', 'astro'].includes(lower)) {
+      const regex = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE[^>]*>|<\/?[A-Za-z][\w:-]*|[A-Za-z_:][\w:.-]*(?=\s*=)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/?>/g;
+      spec = {
+        regex,
+        classify: match => {
+          const token = match[0];
+          if (token.startsWith('<!--') || token.startsWith('<![') || token.startsWith('<!DOCTYPE')) return 'comment';
+          if (token.startsWith('</') || token.startsWith('<')) return 'tag';
+          if (token.startsWith('"') || token.startsWith("'")) return 'string';
+          if (token === '/>' || token === '>') return 'punctuation';
+          return 'attr';
+        }
+      };
+    } else if (['css', 'scss', 'sass', 'less'].includes(lower)) {
+      const regex = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[0-9a-fA-F]{3,8}\b|@[A-Za-z-]+|--?[A-Za-z][\w-]*|[A-Za-z-]+(?=\s*:)|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg)?\b|[{}();:,]/g;
+      spec = {
+        regex,
+        classify: match => {
+          const token = match[0];
+          if (token.startsWith('/*') || token.startsWith('//')) return 'comment';
+          if (token.startsWith('"') || token.startsWith("'")) return 'string';
+          if (token.startsWith('@')) return 'keyword';
+          if (token.startsWith('#')) return 'number';
+          if (/^-?\d/.test(token)) return 'number';
+          if (/^[{}();:,]$/.test(token)) return 'punctuation';
+          return 'property';
+        }
+      };
+    } else {
+      const hashComments = ['python', 'py', 'bash', 'sh', 'yaml', 'yml', 'toml', 'ini', 'ruby', 'rb', 'perl', 'pl', 'r', 'powershell', 'dockerfile', 'makefile', 'cmake', 'elixir', 'graphql', 'gql'].includes(lower);
+      const slashComments = ['javascript', 'js', 'typescript', 'ts', 'java', 'c', 'cpp', 'csharp', 'cs', 'go', 'rust', 'rs', 'swift', 'kotlin', 'kt', 'dart', 'scala', 'php', 'proto'].includes(lower);
+      const dashComments = lower === 'sql' || lower === 'lua';
+      const blockComments = slashComments || lower === 'sql' || lower === 'proto';
+      const dataKeys = ['yaml', 'yml', 'toml', 'ini', 'dockerfile', 'makefile'].includes(lower);
+      const backtick = ['javascript', 'js', 'typescript', 'ts', 'go'].includes(lower);
+      const parts = [];
+      const kinds = [];
+      const add = (kind, pattern) => {
+        parts.push('(' + pattern + ')');
+        kinds.push(kind);
+      };
+      if (dataKeys) add('property', '[A-Za-z_][\\w.-]*(?=\\s*[:=])');
+      if (hashComments) add('comment', '#[^\\n]*');
+      if (slashComments) add('comment', '//[^\\n]*');
+      if (dashComments) add('comment', '--[^\\n]*');
+      if (lower === 'ini') add('comment', ';[^\\n]*');
+      if (blockComments) add('comment', '/\\*[\\s\\S]*?\\*/');
+      const strings = [];
+      if (lower === 'python') strings.push('"""[\\s\\S]*?"""', "'''[\\s\\S]*?'''");
+      strings.push('"(?:\\\\.|[^"\\\\\\n])*"');
+      strings.push(lower === 'rust' ? "'(?:\\\\.|[^'\\\\\\n])'" : "'(?:\\\\.|[^'\\\\\\n])*'");
+      if (backtick) strings.push('`(?:\\\\.|[^`\\\\])*`');
+      add('string', strings.join('|'));
+      add('number', '\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b');
+      add('keyword', codeKeywordPattern);
+      add('type', '\\b[A-Z][A-Za-z0-9_]*\\b');
+      add('function', '\\b[A-Za-z_$][\\w$]*(?=\\s*\\()');
+      const regex = new RegExp(parts.join('|'), 'g');
+      spec = {
+        regex,
+        classify: match => {
+          for (let index = 0; index < kinds.length; index++) {
+            if (match[index + 1] !== undefined) return kinds[index];
+          }
+          return null;
+        }
+      };
+    }
+    codeRegexCache.set(language, spec);
+    return spec;
+  };
+
+  const highlightCodeSource = (source, language) => {
+    const fragment = document.createDocumentFragment();
+    const spec = codeLanguageSpec(language || 'text');
+    const regex = spec.regex;
+    regex.lastIndex = 0;
+    let position = 0;
+    let match;
+    while ((match = regex.exec(source))) {
+      if (match.index > position) fragment.append(document.createTextNode(source.slice(position, match.index)));
+      const kind = spec.classify(match);
+      if (kind) {
+        const span = document.createElement('span');
+        span.className = 'tok-' + kind;
+        span.textContent = match[0];
+        fragment.append(span);
+      } else {
+        fragment.append(document.createTextNode(match[0]));
+      }
+      position = regex.lastIndex;
+      if (!match[0].length) regex.lastIndex++;
+    }
+    if (position < source.length) fragment.append(document.createTextNode(source.slice(position)));
+    return fragment;
+  };
+
+  const setupCodeView = () => {
+    document.querySelectorAll('code[data-code-view]').forEach(code => {
+      if (code.dataset.highlighted === 'true') return;
+      code.dataset.highlighted = 'true';
+      const source = code.textContent || '';
+      if (source.length > 1024 * 1024) return;
+      try {
+        const fragment = highlightCodeSource(source, code.dataset.language || 'text');
+        code.replaceChildren(fragment);
+      } catch (_) {
+        code.textContent = source;
+      }
+    });
+  };
+
+  /* Keyboard shortcut editor ----------------------------------------------- */
+
+  const shortcutsElements = {
+    dialog: document.getElementById('shortcuts-dialog'),
+    list: document.getElementById('shortcuts-list'),
+    error: document.getElementById('shortcuts-error'),
+    save: document.getElementById('shortcuts-save'),
+    cancel: document.getElementById('shortcuts-cancel'),
+    close: document.getElementById('shortcuts-close')
+  };
+  let pendingShortcuts = {};
+  let recordingShortcutId = null;
+  let shortcutsSaving = false;
+
+  const showShortcutsError = message => {
+    if (!shortcutsElements.error) return;
+    if (!message) {
+      shortcutsElements.error.hidden = true;
+      shortcutsElements.error.textContent = '';
+      return;
+    }
+    shortcutsElements.error.textContent = message;
+    shortcutsElements.error.hidden = false;
+  };
+  const commandTitleById = id => {
+    const command = commands.find(candidate => candidate.id === id);
+    return command ? command.title : id;
+  };
+  const updateShortcutInput = input => {
+    const id = input.dataset.commandId;
+    const raw = pendingShortcuts[id] || '';
+    input.value = formatShortcut(raw);
+    input.title = raw || 'Not set';
+    input.classList.remove('is-recording');
+  };
+  const stopShortcutRecording = input => {
+    if (recordingShortcutId === input.dataset.commandId) recordingShortcutId = null;
+    input.classList.remove('is-recording');
+    updateShortcutInput(input);
+  };
+  const beginShortcutRecording = input => {
+    if (shortcutsSaving) return;
+    recordingShortcutId = input.dataset.commandId;
+    input.classList.add('is-recording');
+    input.value = 'Press keys…';
+    input.placeholder = 'Press keys…';
+    showShortcutsError('');
+  };
+  const handleShortcutKey = (event, input) => {
+    const id = input.dataset.commandId;
+    if (recordingShortcutId !== id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (event.key === 'Escape') {
+      input.blur();
+      return;
+    }
+    if (event.key === 'Backspace' || event.key === 'Delete') {
+      pendingShortcuts[id] = '';
+      input.blur();
+      return;
+    }
+    if (['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(event.key)) return;
+    const modifiers = [];
+    if (event.ctrlKey) modifiers.push('Ctrl');
+    if (event.altKey) modifiers.push('Alt');
+    if (event.shiftKey) modifiers.push('Shift');
+    if (event.metaKey) modifiers.push('Meta');
+    if (!modifiers.length) {
+      showShortcutsError('Shortcuts need at least one modifier: Ctrl, Alt, Shift, or Meta.');
+      return;
+    }
+    let key = event.key;
+    if (key === ' ') key = 'Space';
+    else if (key === 'Esc') key = 'Escape';
+    if (key === '+') {
+      showShortcutsError('The + key cannot be used in a shortcut because it separates modifiers.');
+      return;
+    }
+    if (key.length === 1) key = key.toUpperCase();
+    const candidate = modifiers.join('+') + '+' + key;
+    const duplicate = Object.entries(pendingShortcuts).find(([otherId, value]) =>
+      otherId !== id && value && value.toLowerCase() === candidate.toLowerCase());
+    if (duplicate) {
+      showShortcutsError('That shortcut is already assigned to “' + commandTitleById(duplicate[0]) + '”.');
+      return;
+    }
+    pendingShortcuts[id] = candidate;
+    showShortcutsError('');
+    input.blur();
+  };
+  const closeShortcutsDialog = () => {
+    recordingShortcutId = null;
+    if (shortcutsElements.dialog) shortcutsElements.dialog.hidden = true;
+    body.classList.remove('shortcuts-open');
+    showShortcutsError('');
+  };
+  const openShortcutsDialog = () => {
+    if (!shortcutsElements.dialog) return;
+    if (palette.isOpen()) palette.close();
+    if (archiveElements.dialog && !archiveElements.dialog.hidden) closeArchiveDialog();
+    pendingShortcuts = {};
+    commands.forEach(command => {
+      pendingShortcuts[command.id] = BINDINGS[command.id] || '';
+    });
+    shortcutsElements.list.replaceChildren();
+    commands.forEach(command => {
+      const row = document.createElement('div');
+      row.className = 'shortcut-row';
+      const info = document.createElement('div');
+      info.className = 'shortcut-info';
+      const title = document.createElement('b');
+      title.textContent = command.title;
+      const idLabel = document.createElement('small');
+      idLabel.textContent = command.id;
+      info.append(title, idLabel);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.readOnly = true;
+      input.className = 'shortcut-input';
+      input.dataset.commandId = command.id;
+      input.placeholder = 'Not set';
+      input.setAttribute('aria-label', 'Shortcut for ' + command.title);
+      updateShortcutInput(input);
+      input.addEventListener('focus', () => beginShortcutRecording(input));
+      input.addEventListener('click', () => {
+        if (recordingShortcutId !== command.id) beginShortcutRecording(input);
+      });
+      input.addEventListener('blur', () => stopShortcutRecording(input));
+      input.addEventListener('keydown', event => handleShortcutKey(event, input));
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.className = 'note-editor-button shortcut-clear';
+      clear.textContent = 'Clear';
+      clear.setAttribute('aria-label', 'Clear shortcut for ' + command.title);
+      clear.addEventListener('click', () => {
+        pendingShortcuts[command.id] = '';
+        updateShortcutInput(input);
+        showShortcutsError('');
+      });
+      row.append(info, input, clear);
+      shortcutsElements.list.append(row);
+    });
+    shortcutsElements.dialog.hidden = false;
+    body.classList.add('shortcuts-open');
+    showShortcutsError('');
+    if (shortcutsElements.save) shortcutsElements.save.disabled = false;
+  };
+  const applyBindings = bindings => {
+    if (!bindings || typeof bindings !== 'object') return;
+    for (const id of Object.keys(BINDINGS)) delete BINDINGS[id];
+    Object.assign(BINDINGS, bindings);
+    commands.forEach(command => {
+      command.binding = BINDINGS[command.id] || '';
+      command.parsed = parseBinding(command.binding);
+    });
+    const shortcutFor = id => formatShortcut(BINDINGS[id] || '');
+    document.querySelectorAll('[data-command="open-command-palette"]').forEach(button => {
+      const shortcut = shortcutFor('open-command-palette');
+      button.title = shortcut ? 'Open command palette (' + shortcut + ')' : 'Open command palette';
+      button.setAttribute('aria-label', button.title);
+    });
+    document.querySelectorAll('[data-command="open-graph"]').forEach(button => {
+      const shortcut = shortcutFor('open-graph');
+      button.title = shortcut ? 'Open graph view (' + shortcut + ')' : 'Open graph view';
+      button.setAttribute('aria-label', button.title);
+    });
+    if (searchHint) {
+      const shortcut = shortcutFor('open-search');
+      searchHint.textContent = shortcut;
+      searchHint.hidden = !shortcut;
+    }
+    syncDownloadButton();
+    const downloadButton = document.getElementById('download-current');
+    if (downloadButton && !downloadButton.hidden) {
+      const shortcut = shortcutFor('download-current');
+      downloadButton.title = shortcut ? 'Download current note or file (' + shortcut + ')' : 'Download current note or file';
+      downloadButton.setAttribute('aria-label', downloadButton.title);
+    }
+    syncEditModeButtons();
+    syncLocalGraphButtons();
+    if (palette.isOpen()) renderPalette(paletteInput.value);
+  };
+  const saveShortcuts = async () => {
+    if (shortcutsSaving) return;
+    shortcutsSaving = true;
+    shortcutsElements.save.disabled = true;
+    shortcutsElements.cancel.disabled = true;
+    showShortcutsError('');
+    const bindings = { ...BINDINGS };
+    commands.forEach(command => { bindings[command.id] = pendingShortcuts[command.id] || ''; });
+    try {
+      const response = await apiPost('/api/commands', { bindings });
+      let data = {};
+      try { data = await response.json(); } catch (_) { /* error text */ }
+      if (!response.ok) throw new Error(data.error || 'Unable to save shortcuts.');
+      applyBindings(data.bindings || bindings);
+      closeShortcutsDialog();
+      showToast('Keyboard shortcuts saved.');
+    } catch (error) {
+      showShortcutsError(error.message || 'Unable to save shortcuts.');
+    } finally {
+      shortcutsSaving = false;
+      if (shortcutsElements.save) shortcutsElements.save.disabled = false;
+      if (shortcutsElements.cancel) shortcutsElements.cancel.disabled = false;
+    }
+  };
+  if (shortcutsElements.dialog) {
+    shortcutsElements.dialog.addEventListener('mousedown', event => {
+      if (event.target === shortcutsElements.dialog) closeShortcutsDialog();
+    });
+    shortcutsElements.cancel.addEventListener('click', closeShortcutsDialog);
+    shortcutsElements.close.addEventListener('click', closeShortcutsDialog);
+    shortcutsElements.save.addEventListener('click', saveShortcuts);
+  }
+
   /* Commands and keyboard shortcuts ---------------------------------------- */
 
   const commands = [
@@ -3144,6 +3548,8 @@
     { id: 'toggle-edit-mode', title: 'Toggle edit mode', keywords: 'edit write modify save markdown text note', run: toggleEditMode },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
     { id: 'archive-vault', title: 'Archive and download vault', keywords: 'backup export zip download archive notes media vault', run: openArchiveDialog },
+    { id: 'download-current', title: 'Download current note or file', keywords: 'save download export file note current', run: downloadCurrentFile },
+    { id: 'edit-shortcuts', title: 'Edit keyboard shortcuts', keywords: 'shortcuts keybindings keys bindings commands edit settings', run: openShortcutsDialog },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
     { id: 'exit-app', title: 'Exit VaultLite and stop server', keywords: 'quit close shutdown terminate', run: exitApp }
@@ -3349,6 +3755,13 @@
   }
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing) return;
+    if (shortcutsElements.dialog && !shortcutsElements.dialog.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeShortcutsDialog();
+      }
+      return;
+    }
     if (archiveElements.dialog && !archiveElements.dialog.hidden) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -3415,6 +3828,7 @@
   setupCanvas();
   setupGraph();
   setupLocalGraph();
+  setupCodeView();
   syncEditModeButtons();
   scrollToInitialHash();
   const initialBacklinks = document.getElementById('backlinks');

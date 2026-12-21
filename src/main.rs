@@ -10,8 +10,8 @@ use regex::Regex;
 use std::fmt::Write as _;
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
-    io::{self, BufWriter, Read, Write},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
 };
 use std::{
     env, fs,
@@ -343,7 +343,7 @@ struct AppState {
     archive_jobs: Mutex<HashMap<String, Arc<Mutex<ArchiveJob>>>>,
     refresh_lock: Mutex<()>,
     revision: AtomicU64,
-    config_json: String,
+    config_json: RwLock<String>,
     token: String,
 }
 
@@ -1152,7 +1152,7 @@ fn empty_app_state(
         archive_jobs: Mutex::new(HashMap::new()),
         refresh_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
-        config_json,
+        config_json: RwLock::new(config_json),
         token,
     })
 }
@@ -1420,6 +1420,99 @@ fn is_pdf(path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .map(|value| value.eq_ignore_ascii_case("pdf"))
         .unwrap_or(false)
+}
+
+fn extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_video(path: &Path) -> bool {
+    matches!(
+        extension_lower(path).as_str(),
+        "mp4" | "webm" | "mov" | "m4v" | "ogv" | "mkv"
+    )
+}
+
+fn is_audio(path: &Path) -> bool {
+    matches!(
+        extension_lower(path).as_str(),
+        "mp3" | "wav" | "ogg" | "oga" | "m4a" | "aac" | "flac" | "opus"
+    )
+}
+
+fn is_code_file(path: &Path) -> bool {
+    code_language(path) != "text"
+        || matches!(
+            extension_lower(path).as_str(),
+            "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "tex" | "adoc"
+        )
+}
+
+fn code_language(path: &Path) -> &'static str {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "dockerfile" => return "dockerfile",
+        "makefile" | "gnumakefile" => return "makefile",
+        "cmakelists.txt" => return "cmake",
+        "cargo.lock" => return "toml",
+        "gemfile" | "rakefile" => return "ruby",
+        "justfile" => return "makefile",
+        ".gitignore" | ".dockerignore" | ".npmignore" | ".editorconfig" => return "ini",
+        ".env" => return "ini",
+        _ => {}
+    }
+    match extension_lower(path).as_str() {
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "py" | "pyw" => "python",
+        "json" | "jsonc" | "json5" => "json",
+        "html" | "htm" | "xhtml" | "xml" | "vue" | "svelte" | "astro" => "markup",
+        "css" | "scss" | "sass" | "less" => "css",
+        "sh" | "bash" | "zsh" | "fish" | "ksh" => "bash",
+        "bat" | "cmd" | "ps1" | "psm1" => "powershell",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "ini" | "cfg" | "conf" | "properties" | "gradle" | "groovy" | "env" => "ini",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "cs" => "csharp",
+        "java" | "kt" | "kts" | "scala" => "java",
+        "go" => "go",
+        "rb" => "ruby",
+        "php" => "php",
+        "sql" => "sql",
+        "lua" => "lua",
+        "r" => "r",
+        "graphql" | "gql" => "graphql",
+        "proto" => "proto",
+        "dart" => "dart",
+        "swift" => "swift",
+        "pl" | "pm" => "perl",
+        "ex" | "exs" => "elixir",
+        "mdx" => "markup",
+        "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "tex" | "adoc" => "text",
+        _ => "text",
+    }
+}
+
+fn human_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
 }
 
 /// Guards against pathological notes that embed themselves, each other, or
@@ -1995,7 +2088,7 @@ fn rewrite_wikilinks<'a>(
                                     .unwrap_or_else(|| default_label.clone())
                             };
                             format!(
-                                "<iframe class=\"pdf-embed\" src=\"/file/{}{}\" title=\"{}\" loading=\"lazy\"></iframe>",
+                                "<iframe class=\"pdf-embed\" src=\"/media/{}{}\" title=\"{}\" loading=\"lazy\"></iframe>",
                                 encoded,
                                 esc(&fragment),
                                 esc(&pdf_label)
@@ -2974,23 +3067,164 @@ fn single_page(title: &str, body: &str) -> String {
     )
 }
 
-fn render_image(root: &Path, path: &Path) -> String {
-    let title = file_title(path);
+fn file_encoded(root: &Path, path: &Path) -> String {
     let relative = path
         .strip_prefix(root)
         .map(normalized_rel)
         .unwrap_or_default();
-    let encoded = url_path(&relative);
+    url_path(&relative)
+}
+
+fn file_actions_html(encoded: &str, meta: &str) -> String {
+    format!(
+        "<div class=\"file-actions\"><span class=\"file-meta\">{}</span><a class=\"note-editor-button\" href=\"/download/{}\" download>Download</a><a class=\"note-editor-button\" href=\"/media/{}\" target=\"_blank\" rel=\"noopener\">View in browser</a></div>",
+        esc(meta),
+        encoded,
+        encoded
+    )
+}
+
+fn render_image(root: &Path, path: &Path) -> String {
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
     let backlinks = backlinks_placeholder(&encoded);
+    let size = fs::metadata(path)
+        .map(|metadata| human_file_size(metadata.len()))
+        .unwrap_or_default();
+    let actions = file_actions_html(&encoded, &size);
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview\"><img src=\"/asset/{}\" alt=\"{}\" decoding=\"async\"></article>{}",
-            encoded,
-            esc(&title),
-            backlinks
+            "<article class=\"file-preview\">{actions}<img src=\"/asset/{encoded}\" alt=\"{}\" decoding=\"async\"></article>{backlinks}",
+            esc(&title)
         ),
     )
+}
+
+fn render_pdf(root: &Path, path: &Path) -> String {
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
+    let backlinks = backlinks_placeholder(&encoded);
+    let size = fs::metadata(path)
+        .map(|metadata| human_file_size(metadata.len()))
+        .unwrap_or_default();
+    let actions = file_actions_html(&encoded, &size);
+    single_page(
+        &title,
+        &format!(
+            "<article class=\"file-preview pdf-viewer\">{actions}<iframe class=\"pdf-embed\" src=\"/media/{encoded}\" title=\"{}\" loading=\"eager\"></iframe></article>{backlinks}",
+            esc(&title)
+        ),
+    )
+}
+
+fn render_video(root: &Path, path: &Path) -> String {
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
+    let backlinks = backlinks_placeholder(&encoded);
+    let size = fs::metadata(path)
+        .map(|metadata| human_file_size(metadata.len()))
+        .unwrap_or_default();
+    let actions = file_actions_html(&encoded, &size);
+    single_page(
+        &title,
+        &format!(
+            "<article class=\"file-preview media-viewer\">{actions}<video class=\"media-player\" controls preload=\"metadata\" playsinline src=\"/media/{encoded}\">Your browser cannot play this video. <a href=\"/download/{encoded}\">Download it instead.</a></video></article>{backlinks}"
+        ),
+    )
+}
+
+fn render_audio(root: &Path, path: &Path) -> String {
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
+    let backlinks = backlinks_placeholder(&encoded);
+    let size = fs::metadata(path)
+        .map(|metadata| human_file_size(metadata.len()))
+        .unwrap_or_default();
+    let actions = file_actions_html(&encoded, &size);
+    single_page(
+        &title,
+        &format!(
+            "<article class=\"file-preview media-viewer\">{actions}<audio class=\"media-player audio-player\" controls preload=\"metadata\" src=\"/media/{encoded}\">Your browser cannot play this audio. <a href=\"/download/{encoded}\">Download it instead.</a></audio></article>{backlinks}"
+        ),
+    )
+}
+
+const MAX_CODE_VIEW_BYTES: usize = 2 * 1024 * 1024;
+
+fn render_code(root: &Path, path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_CODE_VIEW_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let source = String::from_utf8(bytes).ok()?;
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
+    let backlinks = backlinks_placeholder(&encoded);
+    let language = code_language(path);
+    let lines = source.lines().count().max(1);
+    let meta = format!(
+        "{language} · {lines} {} · {}",
+        if lines == 1 { "line" } else { "lines" },
+        human_file_size(source.len() as u64)
+    );
+    let actions = file_actions_html(&encoded, &meta);
+    Some(single_page(
+        &title,
+        &format!(
+            "<article class=\"file-preview code-preview\">{actions}<pre class=\"code-view\" tabindex=\"0\"><code data-code-view=\"true\" data-language=\"{}\" data-raw-url=\"/media/{encoded}\">{}</code></pre></article>{backlinks}",
+            esc(language),
+            esc(&source)
+        ),
+    ))
+}
+
+fn render_unsupported(root: &Path, path: &Path, reason: &str) -> String {
+    let title = file_title(path);
+    let encoded = file_encoded(root, path);
+    let backlinks = backlinks_placeholder(&encoded);
+    let size = fs::metadata(path)
+        .map(|metadata| human_file_size(metadata.len()))
+        .unwrap_or_default();
+    let actions = file_actions_html(&encoded, &size);
+    single_page(
+        &title,
+        &format!(
+            "<article class=\"file-fallback\"><div class=\"file-fallback-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-file\"/></svg></div><h2>This file cannot be displayed in VaultLite</h2><p class=\"file-fallback-name\">{}</p><p class=\"file-fallback-message\">{}</p>{actions}</article>{backlinks}",
+            esc(&title),
+            esc(reason)
+        ),
+    )
+}
+
+fn render_file_view(root: &Path, path: &Path) -> String {
+    if is_pdf(path) {
+        render_pdf(root, path)
+    } else if is_video(path) {
+        render_video(root, path)
+    } else if is_audio(path) {
+        render_audio(root, path)
+    } else if is_image(path) {
+        render_image(root, path)
+    } else if is_code_file(path) {
+        render_code(root, path).unwrap_or_else(|| {
+            render_unsupported(
+                root,
+                path,
+                "This file is too large or not valid UTF-8 to display as text.",
+            )
+        })
+    } else {
+        render_unsupported(
+            root,
+            path,
+            "This file type is not supported by VaultLite's built-in viewers. You can download it or open the raw file in your browser.",
+        )
+    }
 }
 
 /// Canvas files are rendered client-side from their JSON source so the board
@@ -3029,6 +3263,14 @@ fn file_icon(path: &Path) -> &'static str {
         "i-table"
     } else if is_canvas(path) {
         "i-canvas"
+    } else if is_pdf(path) {
+        "i-file-text"
+    } else if is_video(path) {
+        "i-video"
+    } else if is_audio(path) {
+        "i-audio"
+    } else if is_code_file(path) {
+        "i-code"
     } else {
         "i-file"
     }
@@ -3191,10 +3433,18 @@ fn content_type(path: &Path) -> &'static str {
         .to_ascii_lowercase()
         .as_str()
     {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "txt" => "text/plain; charset=utf-8",
+        "html" | "htm" | "xhtml" => "text/html; charset=utf-8",
+        "css" | "scss" | "sass" | "less" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" | "jsx" => "text/javascript; charset=utf-8",
+        "ts" | "tsx" | "txt" | "text" | "log" | "rst" | "tex" | "adoc" | "py" | "pyw" | "rs"
+        | "go" | "java" | "kt" | "kts" | "scala" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp"
+        | "hh" | "cs" | "rb" | "php" | "pl" | "pm" | "lua" | "r" | "swift" | "dart" | "sh"
+        | "bash" | "zsh" | "fish" | "ksh" | "bat" | "cmd" | "ps1" | "psm1" | "sql" | "toml"
+        | "yaml" | "yml" | "ini" | "cfg" | "conf" | "properties" | "gradle" | "groovy" | "env"
+        | "graphql" | "gql" | "proto" | "vue" | "svelte" | "astro" | "mdx" | "jsonc" | "json5"
+        | "dockerfile" | "makefile" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
         "md" => "text/markdown; charset=utf-8",
         "pdf" => "application/pdf",
         "png" => "image/png",
@@ -3208,11 +3458,16 @@ fn content_type(path: &Path) -> &'static str {
         "tif" | "tiff" => "image/tiff",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "mp4" => "video/mp4",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
-        "json" => "application/json",
+        "ogv" => "video/ogg",
+        "mkv" => "video/x-matroska",
+        "json" => "application/json; charset=utf-8",
         "canvas" => "application/json; charset=utf-8",
         "xml" => "application/xml",
         _ => "application/octet-stream",
@@ -3275,26 +3530,77 @@ fn send_shared_text(request: tiny_http::Request, status: u16, body: Arc<str>, mi
 }
 
 fn send_file(request: tiny_http::Request, path: &Path, inline: bool) {
-    match fs::File::open(path) {
-        Ok(file) => {
-            let mut response = Response::from_file(file);
-            for (name, value) in [
-                ("Content-Type", content_type(path)),
-                ("X-Content-Type-Options", "nosniff"),
-                ("Cache-Control", "public, max-age=3600"),
-            ] {
-                if let Ok(header) = Header::from_bytes(name, value) {
-                    response = response.with_header(header);
-                }
-            }
-            if inline {
-                if let Ok(header) = Header::from_bytes("Content-Disposition", "inline") {
-                    response = response.with_header(header);
-                }
-            }
-            let _ = request.respond(response);
+    let disposition = if inline {
+        Some("inline".to_string())
+    } else {
+        None
+    };
+    send_file_with_disposition(request, path, disposition);
+}
+
+fn parse_range_header(value: &str, total: u64) -> Option<(u64, u64)> {
+    let range = value.trim().strip_prefix("bytes=")?;
+    let (start_text, end_text) = range.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if start_text.trim().is_empty() {
+        let suffix: u64 = end_text.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
         }
-        Err(_) => send_text(
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = start_text.trim().parse().ok()?;
+        let end = if end_text.trim().is_empty() {
+            total - 1
+        } else {
+            end_text.trim().parse::<u64>().ok()?.min(total - 1)
+        };
+        if start <= end && start < total {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+}
+
+fn attachment_disposition(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let fallback: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if fallback.trim_matches('_').is_empty() {
+        "download".to_string()
+    } else {
+        fallback
+    };
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback,
+        utf8_percent_encode(&name, NON_ALPHANUMERIC)
+    )
+}
+
+fn send_file_with_disposition(
+    request: tiny_http::Request,
+    path: &Path,
+    disposition: Option<String>,
+) {
+    let Ok(mut file) = fs::File::open(path) else {
+        send_text(
             request,
             500,
             if is_image(path) {
@@ -3303,8 +3609,56 @@ fn send_file(request: tiny_http::Request, path: &Path, inline: bool) {
                 "Unable to read file".into()
             },
             "text/plain; charset=utf-8",
-        ),
+        );
+        return;
+    };
+    let total = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let mime = content_type(path);
+    let range_header = request_header(&request, "range").map(str::to_string);
+    let partial = range_header
+        .as_deref()
+        .and_then(|value| parse_range_header(value, total));
+    let make_headers = |partial_length: Option<(u64, u64)>| {
+        let mut headers = Vec::new();
+        let mut push = |name: &str, value: &str| {
+            if let Ok(header) = Header::from_bytes(name, value) {
+                headers.push(header);
+            }
+        };
+        push("Content-Type", mime);
+        push("X-Content-Type-Options", "nosniff");
+        push("Cache-Control", "public, max-age=3600");
+        push("Accept-Ranges", "bytes");
+        if let Some(disposition) = &disposition {
+            push("Content-Disposition", disposition);
+        }
+        if let Some((start, end)) = partial_length {
+            push("Content-Range", &format!("bytes {start}-{end}/{total}"));
+        }
+        headers
+    };
+    if let Some((start, end)) = partial {
+        let length = end - start + 1;
+        if length <= usize::MAX as u64 && file.seek(SeekFrom::Start(start)).is_ok() {
+            let headers = make_headers(Some((start, end)));
+            let reader = file.take(length);
+            let response = Response::new(
+                StatusCode(206),
+                headers,
+                reader,
+                Some(length as usize),
+                None,
+            );
+            let _ = request.respond(response);
+            return;
+        }
     }
+    let headers = make_headers(None);
+    let mut response = Response::from_file(file);
+    for header in headers {
+        response = response.with_header(header);
+    }
+    let _ = request.respond(response);
 }
 
 fn api_authorized(request: &tiny_http::Request, state: &AppState) -> bool {
@@ -4358,6 +4712,97 @@ fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, enc
     }
 }
 
+fn update_commands_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let body = match read_limited_body(&mut request, 128 * 1024) {
+        Ok(body) => body,
+        Err(_) => {
+            send_text(
+                request,
+                400,
+                "{\"ok\":false,\"error\":\"Invalid shortcut request\"}".into(),
+                "application/json; charset=utf-8",
+            );
+            return;
+        }
+    };
+    let value: serde_yaml::Value = match serde_yaml::from_str(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            send_text(
+                request,
+                400,
+                "{\"ok\":false,\"error\":\"Invalid shortcut JSON\"}".into(),
+                "application/json; charset=utf-8",
+            );
+            return;
+        }
+    };
+    let Some(mapping) = value
+        .get("bindings")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        send_text(
+            request,
+            400,
+            "{\"ok\":false,\"error\":\"Missing bindings\"}".into(),
+            "application/json; charset=utf-8",
+        );
+        return;
+    };
+    let mut raw = BTreeMap::new();
+    for (key, binding) in mapping {
+        let Some(id) = key.as_str() else {
+            send_text(
+                request,
+                400,
+                "{\"ok\":false,\"error\":\"Invalid command id\"}".into(),
+                "application/json; charset=utf-8",
+            );
+            return;
+        };
+        let Some(text) = binding.as_str() else {
+            send_text(
+                request,
+                400,
+                "{\"ok\":false,\"error\":\"Shortcut values must be strings\"}".into(),
+                "application/json; charset=utf-8",
+            );
+            return;
+        };
+        raw.insert(id.to_string(), text.to_string());
+    }
+    let bindings = match UiConfig::validate_bindings(&raw) {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            send_text(
+                request,
+                400,
+                format!("{{\"ok\":false,\"error\":{}}}", json_string(&error)),
+                "application/json; charset=utf-8",
+            );
+            return;
+        }
+    };
+    if let Err(error) = config::save_bindings(&bindings) {
+        send_text(
+            request,
+            500,
+            format!(
+                "{{\"ok\":false,\"error\":{}}}",
+                json_string(&format!("Unable to save shortcuts: {error}"))
+            ),
+            "application/json; charset=utf-8",
+        );
+        return;
+    }
+    let ui = UiConfig::from_bindings(bindings);
+    let config_json = ui.to_json_with(&vault_name(&state.root), &state.token);
+    if let Ok(mut guard) = state.config_json.write() {
+        *guard = config_json.clone();
+    }
+    send_text(request, 200, config_json, "application/json; charset=utf-8");
+}
+
 /// Local endpoints for actions that require filesystem or process access.
 /// They are POST-only and require the per-session token embedded in the page,
 /// which keeps other websites from triggering them through the localhost port.
@@ -4399,6 +4844,7 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
     }
     match route {
         "/api/archive" => start_archive_job(request, state),
+        "/api/commands" => update_commands_request(request, state),
         "/api/archive/status" => archive_status_request(request, state),
         "/api/archive/download" => archive_download_request(request, state),
         "/api/open-config-folder" => {
@@ -4474,9 +4920,13 @@ fn file_title(path: &Path) -> String {
 
 fn send_page(request: tiny_http::Request, state: &AppState, title: &str, content: &str) {
     let snapshot = state.snapshot();
+    let config_json = state
+        .config_json
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
     send_html(
         request,
-        page(title, content, &snapshot.nav_html, &state.config_json),
+        page(title, content, &snapshot.nav_html, &config_json),
     );
 }
 
@@ -4713,8 +5163,28 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             "image" if is_image(&path) => send_html(request, render_image(&state.root, &path)),
             "base" if is_base(&path) => send_html(request, render_base(state, &path)),
             "canvas" if is_canvas(&path) => send_html(request, render_canvas(&state.root, &path)),
+            "file" => send_html(request, render_file_view(&state.root, &path)),
             _ => send_not_found(request),
         }
+        return;
+    }
+
+    if let Some(encoded_path) = url.strip_prefix("/media/") {
+        let Some(path) = safe_join(&state.root, encoded_path).filter(|path| path.is_file()) else {
+            send_not_found(request);
+            return;
+        };
+        send_file_with_disposition(request, &path, Some("inline".into()));
+        return;
+    }
+
+    if let Some(encoded_path) = url.strip_prefix("/download/") {
+        let Some(path) = safe_join(&state.root, encoded_path).filter(|path| path.is_file()) else {
+            send_not_found(request);
+            return;
+        };
+        let disposition = attachment_disposition(&path);
+        send_file_with_disposition(request, &path, Some(disposition));
         return;
     }
 
@@ -4739,7 +5209,8 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
         } else if is_canvas(&path) {
             send_canvas_page(request, state, &path);
         } else {
-            send_file(request, &path, is_image(&path) || is_pdf(&path));
+            let content = render_file_view(&state.root, &path);
+            send_page(request, state, &file_title(&path), &content);
         }
         return;
     }
@@ -6051,7 +6522,7 @@ mod page_tests {
         assert!(html.contains("%%keep%% ==keep=="));
         assert!(html.contains("id=\"^my-block\""));
         assert!(html.contains(
-            "<iframe class=\"pdf-embed\" src=\"/file/doc%2Epdf#page=3\" title=\"doc.pdf\""
+            "<iframe class=\"pdf-embed\" src=\"/media/doc%2Epdf#page=3\" title=\"doc.pdf\""
         ));
         assert!(html.contains("href=\"/file/doc%2Epdf#page=2\""));
         assert!(html.contains(">Page 2</a>"));
@@ -6309,6 +6780,43 @@ mod page_tests {
     }
 
     #[test]
+    fn file_viewers_render_media_code_pdf_and_fallback_pages() {
+        let root = temp_vault("viewers");
+        fs::write(root.join("clip.mp4"), b"not-a-real-video").unwrap();
+        fs::write(root.join("song.mp3"), b"audio-bytes").unwrap();
+        fs::write(root.join("doc.pdf"), b"%PDF-1.4").unwrap();
+        fs::write(
+            root.join("script.rs"),
+            "fn main() {\n    println!(\"<hi>\");\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let video = render_file_view(&root, &root.join("clip.mp4"));
+        assert!(video.contains("<video class=\"media-player\""));
+        assert!(video.contains("src=\"/media/clip%2Emp4\""));
+        assert!(video.contains("href=\"/download/clip%2Emp4\""));
+        let audio = render_file_view(&root, &root.join("song.mp3"));
+        assert!(audio.contains("<audio class=\"media-player audio-player\""));
+        assert!(audio.contains("src=\"/media/song%2Emp3\""));
+        let pdf = render_file_view(&root, &root.join("doc.pdf"));
+        assert!(pdf.contains("<iframe class=\"pdf-embed\" src=\"/media/doc%2Epdf\""));
+        assert!(pdf.contains("href=\"/download/doc%2Epdf\""));
+        let code = render_file_view(&root, &root.join("script.rs"));
+        assert!(code.contains("data-code-view=\"true\" data-language=\"rust\""));
+        assert!(code.contains("fn main()"));
+        assert!(code.contains("&lt;hi&gt;"));
+        assert!(code.contains("href=\"/download/script%2Ers\""));
+        assert!(code.contains("href=\"/media/script%2Ers\""));
+        let fallback = render_file_view(&root, &root.join("blob.bin"));
+        assert!(fallback.contains("This file cannot be displayed in VaultLite"));
+        assert!(fallback.contains("href=\"/download/blob%2Ebin\""));
+        assert!(fallback.contains("href=\"/media/blob%2Ebin\""));
+        assert!(fallback.contains("target=\"_blank\" rel=\"noopener\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn archive_filters_cover_presets_custom_and_whole_vault() {
         let root = temp_vault("archive");
         fs::write(root.join("Note.md"), "# Note\n").unwrap();
@@ -6388,6 +6896,9 @@ mod page_tests {
     fn http_routes_serve_search_refresh_and_protect_editing_api() {
         let root = temp_vault("http");
         fs::write(root.join("Note.md"), "# Title\n\nneedle content\n").unwrap();
+        fs::write(root.join("watch.mp4"), b"abcdef").unwrap();
+        fs::write(root.join("script.py"), "print('hello')\n").unwrap();
+        fs::write(root.join("blob.bin"), [0u8, 1, 2]).unwrap();
         let server = start_server_for_vault(&root, None, false, 0).unwrap();
         assert!(server.lan_url.is_none());
         let port: u16 = server
@@ -6548,6 +7059,70 @@ mod page_tests {
         );
         assert_eq!(status, 404);
 
+        let (status, _, body) = http_request(port, "GET", "/file/blob%2Ebin", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("This file cannot be displayed in VaultLite"));
+        assert!(body.contains("href=\"/download/blob%2Ebin\""));
+        assert!(body.contains("href=\"/media/blob%2Ebin\""));
+        let (status, _, body) = http_request(port, "GET", "/file/script%2Epy", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("data-code-view=\"true\" data-language=\"python\""));
+        assert!(body.contains("print('hello')"));
+        let (status, _, body) = http_request(port, "GET", "/file/watch%2Emp4", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("<video class=\"media-player\""));
+        assert!(body.contains("src=\"/media/watch%2Emp4\""));
+        let (status, headers, body) = http_request(port, "GET", "/media/watch%2Emp4", &[], "");
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            headers.get("accept-ranges").map(String::as_str),
+            Some("bytes")
+        );
+        assert_eq!(body, "abcdef");
+        let (status, headers, body) = http_request(
+            port,
+            "GET",
+            "/media/watch%2Emp4",
+            &[("Range", "bytes=1-3")],
+            "",
+        );
+        assert_eq!(status, 206);
+        assert_eq!(body, "bcd");
+        assert_eq!(
+            headers.get("content-range").map(String::as_str),
+            Some("bytes 1-3/6")
+        );
+        let (status, headers, body) = http_request(port, "GET", "/download/script%2Epy", &[], "");
+        assert_eq!(status, 200);
+        assert!(headers
+            .get("content-disposition")
+            .unwrap()
+            .starts_with("attachment;"));
+        assert_eq!(body, "print('hello')\n");
+        let (status, _, _) = http_request(
+            port,
+            "POST",
+            "/api/commands",
+            &[("Content-Type", "application/json")],
+            "{\"bindings\":{\"open-search\":\"Ctrl+F\"}}",
+        );
+        assert_eq!(status, 403);
+        let (status, _, body) = http_request(
+            port,
+            "POST",
+            "/api/commands",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            "{\"bindings\":{\"open-search\":\"F\"}}",
+        );
+        assert_eq!(status, 400);
+        assert!(body.contains("Invalid shortcut"));
         let (status, _, _) = http_request(port, "GET", "/note/..%2F..%2Fetc%2Fpasswd", &[], "");
         assert_eq!(status, 404);
         let (status, _, _) = http_request(port, "GET", "/note/Missing%2Emd", &[], "");
