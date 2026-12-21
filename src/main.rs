@@ -295,6 +295,8 @@ struct ParsedNote {
     stamp: FileStamp,
     links: Vec<RawLink>,
     body: Arc<str>,
+    title_lower: Arc<str>,
+    path_lower: Arc<str>,
 }
 
 struct SearchEntry {
@@ -343,7 +345,7 @@ struct AppState {
     archive_jobs: Mutex<HashMap<String, Arc<Mutex<ArchiveJob>>>>,
     refresh_lock: Mutex<()>,
     revision: AtomicU64,
-    config_json: RwLock<String>,
+    config_json: RwLock<Arc<str>>,
     token: String,
 }
 
@@ -685,13 +687,20 @@ fn parse_raw_links(source: &str) -> Vec<RawLink> {
     links
 }
 
-fn parse_note(stamp: FileStamp, source: &str) -> ParsedNote {
+fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> ParsedNote {
     let (_properties, body) = split_frontmatter(source);
     let cleaned = preprocess_obsidian(source);
+    let title = stem_title(path);
+    let relative = path
+        .strip_prefix(root)
+        .map(normalized_rel)
+        .unwrap_or_default();
     ParsedNote {
         stamp,
         links: parse_raw_links(&cleaned),
         body: Arc::from(body),
+        title_lower: Arc::from(title.to_lowercase()),
+        path_lower: Arc::from(relative.to_lowercase()),
     }
 }
 
@@ -703,8 +712,8 @@ fn build_snapshot_links(
     index: &VaultIndex,
     parsed: &HashMap<PathBuf, ParsedNote>,
 ) -> SnapshotLinkData {
-    let mut by_target: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut by_source: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_target: HashMap<usize, Vec<usize>> = HashMap::with_capacity(parsed.len());
+    let mut by_source: HashMap<usize, Vec<usize>> = HashMap::with_capacity(parsed.len());
     let mut search = Vec::with_capacity(parsed.len());
     for (source_index, source_path) in index.files.iter().enumerate() {
         if !is_markdown(source_path) {
@@ -714,16 +723,14 @@ fn build_snapshot_links(
             continue;
         };
         let relative_source = source_path.strip_prefix(root).unwrap_or(source_path);
-        let relative_text = normalized_rel(relative_source);
-        let title = stem_title(source_path);
         search.push(SearchEntry {
             file_index: source_index,
-            title_lower: Arc::from(title.to_lowercase()),
-            path_lower: Arc::from(relative_text.to_lowercase()),
+            title_lower: note.title_lower.clone(),
+            path_lower: note.path_lower.clone(),
             body: note.body.clone(),
         });
 
-        let mut targets_from_note = HashSet::new();
+        let mut targets: Vec<usize> = Vec::with_capacity(note.links.len());
         for raw in &note.links {
             let target_path = match raw {
                 RawLink::Wiki(target) => resolve_wiki_target(root, relative_source, target, index),
@@ -732,14 +739,13 @@ fn build_snapshot_links(
             if let Some(target_path) = target_path {
                 if let Some(target_index) = index_of_path(root, index, &target_path) {
                     if target_index != source_index {
-                        targets_from_note.insert(target_index);
+                        targets.push(target_index);
                     }
                 }
             }
         }
-
-        let mut targets: Vec<usize> = targets_from_note.into_iter().collect();
         targets.sort_unstable();
+        targets.dedup();
         for &target_index in &targets {
             by_target
                 .entry(target_index)
@@ -775,7 +781,7 @@ fn build_backlink_index(
         };
         parsed.insert(
             path.clone(),
-            parse_note(FileStamp::from_metadata(&metadata), &source),
+            parse_note(root, path, FileStamp::from_metadata(&metadata), &source),
         );
     }
     let (by_target, by_source, _) = build_snapshot_links(root, index, &parsed);
@@ -1005,7 +1011,7 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
             let Ok(source) = fs::read_to_string(path) else {
                 continue;
             };
-            next.insert(path.clone(), parse_note(stamp, &source));
+            next.insert(path.clone(), parse_note(&state.root, path, stamp, &source));
         }
         *cache = next;
         build_snapshot_links(&state.root, &index, &cache)
@@ -1069,7 +1075,10 @@ fn refresh_after_save(state: &AppState, path: &Path) {
             .parsed_notes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        cache.insert(path.to_path_buf(), parse_note(stamp, &source));
+        cache.insert(
+            path.to_path_buf(),
+            parse_note(&state.root, path, stamp, &source),
+        );
     }
     let mut stamps = previous.stamps.clone();
     if let Some(slot) = stamps.get_mut(file_index) {
@@ -1152,7 +1161,7 @@ fn empty_app_state(
         archive_jobs: Mutex::new(HashMap::new()),
         refresh_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
-        config_json: RwLock::new(config_json),
+        config_json: RwLock::new(Arc::from(config_json)),
         token,
     })
 }
@@ -3392,39 +3401,103 @@ fn page_template() -> &'static PageTemplate {
     })
 }
 
-fn page(title: &str, content: &str, nav_html: &str, config_json: &str) -> String {
+enum PageChunk {
+    Static(&'static str),
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl PageChunk {
+    fn len(&self) -> usize {
+        match self {
+            PageChunk::Static(value) => value.len(),
+            PageChunk::Shared(value) => value.len(),
+            PageChunk::Owned(value) => value.len(),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            PageChunk::Static(value) => value.as_bytes(),
+            PageChunk::Shared(value) => value.as_bytes(),
+            PageChunk::Owned(value) => value.as_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    fn push_to(&self, output: &mut String) {
+        match self {
+            PageChunk::Static(value) => output.push_str(value),
+            PageChunk::Shared(value) => output.push_str(value),
+            PageChunk::Owned(value) => output.push_str(value),
+        }
+    }
+}
+
+struct PageReader {
+    chunks: Vec<PageChunk>,
+    chunk_index: usize,
+    offset: usize,
+}
+
+impl Read for PageReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.chunk_index < self.chunks.len() {
+            let chunk = self.chunks[self.chunk_index].as_bytes();
+            if self.offset >= chunk.len() {
+                self.chunk_index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let count = buffer.len().min(chunk.len() - self.offset);
+            buffer[..count].copy_from_slice(&chunk[self.offset..self.offset + count]);
+            self.offset += count;
+            return Ok(count);
+        }
+        Ok(0)
+    }
+}
+
+fn page_chunks(
+    title: &str,
+    content: PageChunk,
+    nav_html: Arc<str>,
+    config_json: Arc<str>,
+) -> Vec<PageChunk> {
     let template = page_template();
-    let escaped_title = esc(title);
-    let mut output = String::with_capacity(
-        template.before_title.len()
-            + escaped_title.len()
-            + template.after_title.len()
-            + APP_CSS.len()
-            + template.after_css.len()
-            + nav_html.len()
-            + template.after_nav.len()
-            + content.len()
-            + template.after_content.len()
-            + config_json.len()
-            + template.after_config.len()
-            + APP_JS.len()
-            + template.after_js.len(),
+    vec![
+        PageChunk::Static(template.before_title),
+        PageChunk::Owned(esc(title)),
+        PageChunk::Static(template.after_title),
+        PageChunk::Static(APP_CSS),
+        PageChunk::Static(template.after_css),
+        PageChunk::Shared(nav_html),
+        PageChunk::Static(template.after_nav),
+        content,
+        PageChunk::Static(template.after_content),
+        PageChunk::Shared(config_json),
+        PageChunk::Static(template.after_config),
+        PageChunk::Static(APP_JS),
+        PageChunk::Static(template.after_js),
+    ]
+}
+
+#[cfg(test)]
+fn page(title: &str, content: &str, nav_html: &str, config_json: &str) -> String {
+    let chunks = page_chunks(
+        title,
+        PageChunk::Owned(content.to_string()),
+        Arc::from(nav_html),
+        Arc::from(config_json),
     );
-    output.push_str(template.before_title);
-    output.push_str(&escaped_title);
-    output.push_str(template.after_title);
-    output.push_str(APP_CSS);
-    output.push_str(template.after_css);
-    output.push_str(nav_html);
-    output.push_str(template.after_nav);
-    output.push_str(content);
-    output.push_str(template.after_content);
-    output.push_str(config_json);
-    output.push_str(template.after_config);
-    output.push_str(APP_JS);
-    output.push_str(template.after_js);
+    let capacity = chunks.iter().map(PageChunk::len).sum();
+    let mut output = String::with_capacity(capacity);
+    for chunk in &chunks {
+        chunk.push_to(&mut output);
+    }
     output
 }
+
 fn content_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -4798,7 +4871,7 @@ fn update_commands_request(mut request: tiny_http::Request, state: &Arc<AppState
     let ui = UiConfig::from_bindings(bindings);
     let config_json = ui.to_json_with(&vault_name(&state.root), &state.token);
     if let Ok(mut guard) = state.config_json.write() {
-        *guard = config_json.clone();
+        *guard = Arc::from(config_json.clone());
     }
     send_text(request, 200, config_json, "application/json; charset=utf-8");
 }
@@ -4918,21 +4991,42 @@ fn file_title(path: &Path) -> String {
         .into_owned()
 }
 
-fn send_page(request: tiny_http::Request, state: &AppState, title: &str, content: &str) {
+fn send_page_chunks(
+    request: tiny_http::Request,
+    state: &AppState,
+    title: &str,
+    content: PageChunk,
+) {
     let snapshot = state.snapshot();
     let config_json = state
         .config_json
         .read()
-        .unwrap_or_else(|error| error.into_inner());
-    send_html(
-        request,
-        page(title, content, &snapshot.nav_html, &config_json),
-    );
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let chunks = page_chunks(title, content, Arc::clone(&snapshot.nav_html), config_json);
+    let total: usize = chunks.iter().map(PageChunk::len).sum();
+    let mut headers = Vec::with_capacity(1);
+    if let Ok(header) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
+        headers.push(header);
+    }
+    let reader = PageReader {
+        chunks,
+        chunk_index: 0,
+        offset: 0,
+    };
+    let response = Response::new(StatusCode(200), headers, reader, Some(total), None);
+    let _ = request.respond(response);
+}
+
+fn send_page(request: tiny_http::Request, state: &AppState, title: &str, content: &str) {
+    send_page_chunks(request, state, title, PageChunk::Owned(content.to_string()));
 }
 
 fn send_note_page(request: tiny_http::Request, state: &AppState, path: &Path) {
     match cached_note(state, path) {
-        Ok((title, content)) => send_page(request, state, &title, &content),
+        Ok((title, content)) => {
+            send_page_chunks(request, state, &title, PageChunk::Shared(content))
+        }
         Err(_) => send_error(request, 500, "Unable to render note"),
     }
 }

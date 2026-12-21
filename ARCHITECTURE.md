@@ -286,6 +286,8 @@ navigation, while modifier/middle clicks retain browser behaviour.
 
 ### Cache
 
+Full-page responses use `page_chunks`/`PageReader`: the static CSS/JS/template slices, shared navigator/config `Arc<str>` values, and page content are streamed as chunks with a precomputed length instead of copying the entire page shell into one allocation. `ParsedNote` caches lowercase title/path strings so snapshot rebuilds do not reallocate them for every note, and link deduplication uses a sorted `Vec` rather than a per-note `HashSet`.
+
 `cached_note` reads a note, renders it, and stores the HTML in `NoteCache`
 bounded to `VAULTLITE_NOTE_CACHE_MB` (default 8 MiB); oversized notes are
 rendered without being cached. Entries are validated by size and mtime and
