@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.1.0-preview.1] - 2026-12-21
+
 - **Live vault watching and incremental indexing:** poll vault metadata (`VAULTLITE_WATCH_MS`, default 1000 ms), reuse parsed links/search text for unchanged Markdown files (and reuse the vault index/navigator cache when only file contents changed), use a single-file fast path for saves, atomically swap coherent vault snapshots, and expose `/revision` plus `/fragment/nav`. The browser refreshes the tree and current view automatically when files are edited, added, or removed, and reloads/marks the editor appropriately.
 - **Full-text note search:** add `/search?q=...` over the incrementally maintained in-memory text index with title/path/body ranking, Unicode case-insensitive matching, and snippets. The navigator search box now shows highlighted content matches alongside fuzzy filename filtering (`Enter` opens the first match).
 - **Hardened edit mode:** dirty-edit confirmation for in-page navigation, popstate, tab close, and exit; `Ctrl/Cmd+S` works from anywhere while editing; atomic writes (temp + rename, preserving permissions; optional fsync via `VAULTLITE_FSYNC_SAVES`); ETag conflict detection with overwrite confirmation; pre-save backups in `<config>/backups/` (newest 50); and a Markdown formatting toolbar (heading/bold/italic/code/link/list/quote, plus `Ctrl+B`/`Ctrl+I`).
