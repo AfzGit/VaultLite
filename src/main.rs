@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
-    io::{self, Read},
+    io::{self, Read, Write},
 };
 use std::{
     env, fs,
@@ -19,7 +19,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     thread::{self, JoinHandle},
@@ -138,20 +138,35 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             if file_type.is_symlink() {
                 continue;
             }
-            let path = entry.path();
-            let hidden = path
+            let hidden = entry
                 .file_name()
-                .and_then(|name| name.to_str())
+                .to_str()
                 .map(|name| name.starts_with('.'))
                 .unwrap_or(false);
             if hidden {
                 continue;
             }
-            if path.is_dir() {
+            let path = entry.path();
+            if file_type.is_dir() {
                 collect_files(root, &path, out);
-            } else if path.is_file() && path.strip_prefix(root).is_ok() {
+            } else if file_type.is_file() && path.strip_prefix(root).is_ok() {
                 out.push(path);
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
         }
     }
 }
@@ -166,39 +181,64 @@ struct VaultIndex {
 }
 
 impl VaultIndex {
+    #[cfg(test)]
     fn build(root: &Path) -> Self {
-        let mut discovered = Vec::new();
-        collect_files(root, root, &mut discovered);
-        discovered.sort();
+        Self::build_with_stamps(root).0
+    }
 
-        let mut index = Self::default();
-        for candidate in discovered {
-            let Ok(canonical) = candidate.canonicalize() else {
-                continue;
-            };
-            if !canonical.starts_with(root) || !canonical.is_file() {
-                continue;
-            }
-            let Some(relative) = canonical.strip_prefix(root).ok() else {
+    fn from_files(root: &Path, files: &[PathBuf]) -> Self {
+        let mut index = Self {
+            files: files.to_vec(),
+            ..Self::default()
+        };
+        index.by_relative_path.reserve(files.len());
+        for (file_index, candidate) in files.iter().enumerate() {
+            let Some(relative) = candidate.strip_prefix(root).ok() else {
                 continue;
             };
             let relative_key = normalized_rel(relative).to_lowercase();
-            let name_key = canonical
+            let name_key = candidate
                 .file_name()
                 .map(|v| v.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            let stem_key = canonical
+            let stem_key = candidate
                 .file_stem()
                 .map(|v| v.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            let file_index = index.files.len();
-            index.files.push(canonical);
             index.by_relative_path.insert(relative_key, file_index);
             index.by_name.entry(name_key).or_default().push(file_index);
             index.by_stem.entry(stem_key).or_default().push(file_index);
         }
         index
     }
+
+    fn build_with_stamps(root: &Path) -> (Self, Vec<FileStamp>) {
+        let (files, stamps) = scan_vault_files(root);
+        let index = Self::from_files(root, &files);
+        (index, stamps)
+    }
+}
+
+/// Walk the vault once and collect sorted file paths plus parallel metadata
+/// stamps. `collect_files` skips symlinks/hidden entries and callers canonicalize
+/// `root`, so no per-file canonicalize syscall is needed on the hot path.
+fn scan_vault_files(root: &Path) -> (Vec<PathBuf>, Vec<FileStamp>) {
+    let mut discovered = Vec::new();
+    collect_files(root, root, &mut discovered);
+    discovered.sort();
+    let mut files = Vec::with_capacity(discovered.len());
+    let mut stamps = Vec::with_capacity(discovered.len());
+    for candidate in discovered {
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_file() || !candidate.starts_with(root) {
+            continue;
+        }
+        stamps.push(FileStamp::from_metadata(&metadata));
+        files.push(candidate);
+    }
+    (files, stamps)
 }
 
 struct CachedNote {
@@ -227,31 +267,100 @@ struct CachedFrontmatter {
 
 const FRONTMATTER_CACHE_LIMIT: usize = 1024 * 1024;
 
-#[derive(Default)]
 struct FrontmatterCache {
     entries: HashMap<PathBuf, CachedFrontmatter>,
     oldest: VecDeque<PathBuf>,
     bytes: usize,
+    limit: usize,
 }
 
-#[derive(Default)]
-struct BacklinkIndexState {
-    ready: bool,
+impl Default for FrontmatterCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            oldest: VecDeque::new(),
+            bytes: 0,
+            limit: FRONTMATTER_CACHE_LIMIT,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RawLink {
+    Wiki(String),
+    Markdown(String),
+}
+
+struct ParsedNote {
+    stamp: FileStamp,
+    links: Vec<RawLink>,
+    body: Arc<str>,
+}
+
+struct SearchEntry {
+    file_index: usize,
+    title_lower: Arc<str>,
+    path_lower: Arc<str>,
+    body: Arc<str>,
+}
+
+struct VaultSnapshot {
+    index: Arc<VaultIndex>,
+    nav_html: Arc<str>,
+    stamps: Vec<FileStamp>,
     by_target: HashMap<usize, Vec<usize>>,
     by_source: HashMap<usize, Vec<usize>>,
+    search: Vec<SearchEntry>,
     graph_json: OnceLock<Arc<str>>,
+    ready: bool,
+    revision: u64,
+}
+
+impl VaultSnapshot {
+    fn empty(index: VaultIndex, nav_html: String, stamps: Vec<FileStamp>) -> Self {
+        Self {
+            index: Arc::new(index),
+            nav_html: Arc::from(nav_html),
+            stamps,
+            by_target: HashMap::new(),
+            by_source: HashMap::new(),
+            search: Vec::new(),
+            graph_json: OnceLock::new(),
+            ready: false,
+            revision: 0,
+        }
+    }
 }
 
 struct AppState {
     root: PathBuf,
-    index: VaultIndex,
-    nav_html: String,
+    vault: RwLock<Arc<VaultSnapshot>>,
     index_page: Option<PathBuf>,
     note_cache: Mutex<NoteCache>,
+    note_cache_limit: usize,
     frontmatter_cache: Mutex<FrontmatterCache>,
-    backlinks: RwLock<BacklinkIndexState>,
+    parsed_notes: Mutex<HashMap<PathBuf, ParsedNote>>,
+    refresh_lock: Mutex<()>,
+    revision: AtomicU64,
     config_json: String,
     token: String,
+}
+
+impl AppState {
+    fn snapshot(&self) -> Arc<VaultSnapshot> {
+        self.vault
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+fn env_cache_limit(variable: &str, default: usize) -> usize {
+    env::var(variable)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|megabytes| megabytes.saturating_mul(1024 * 1024))
+        .unwrap_or(default)
 }
 
 /// Name Obsidian uses for a vault, which is normally the folder name.
@@ -273,7 +382,6 @@ fn session_token() -> String {
 }
 
 fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)> {
-    const CACHE_LIMIT: usize = 8 * 1024 * 1024;
     let metadata = fs::metadata(path)?;
     let modified = metadata.modified().ok();
     let len = metadata.len();
@@ -286,24 +394,27 @@ fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)
         }
     }
 
+    let snapshot = state.snapshot();
     let title: Arc<str> = stem_title(path).into();
     let source = fs::read_to_string(path)?;
     let relative = path.strip_prefix(&state.root).unwrap_or(path);
-    let html: Arc<str> = render_note(&state.root, &state.index, relative, &title, &source).into();
+    let html: Arc<str> =
+        render_note(&state.root, &snapshot.index, relative, &title, &source).into();
 
     // Notes that embed other Markdown are rendered on every request so changes
     // in the embedded note show up without restarting. Other notes are safe to
     // cache because their output only depends on their own file.
-    let has_embeds = has_markdown_embed(&state.root, &state.index, relative, &source);
-    // Keep the most recently inserted rendered notes up to a fixed memory cap.
+    let has_embeds = has_markdown_embed(&state.root, &snapshot.index, relative, &source);
+    let cache_limit = state.note_cache_limit;
+    // Keep the most recently inserted rendered notes up to a configurable cap.
     // Oversized notes still render normally but do not displace useful cache entries.
-    if !has_embeds && html.len() <= CACHE_LIMIT {
+    if !has_embeds && cache_limit > 0 && html.len() <= cache_limit {
         if let Ok(mut cache) = state.note_cache.lock() {
             if let Some(previous) = cache.entries.remove(path) {
                 cache.bytes = cache.bytes.saturating_sub(previous.html.len());
                 cache.oldest.retain(|candidate| candidate != path);
             }
-            while cache.bytes.saturating_add(html.len()) > CACHE_LIMIT {
+            while cache.bytes.saturating_add(html.len()) > cache_limit {
                 let Some(oldest_path) = cache.oldest.pop_front() else {
                     break;
                 };
@@ -542,55 +653,82 @@ fn index_of_path(root: &Path, index: &VaultIndex, path: &Path) -> Option<usize> 
         .copied()
 }
 
-fn build_backlink_index(
+fn parse_raw_links(source: &str) -> Vec<RawLink> {
+    let mut links = Vec::new();
+    for captures in wikilink_regex().captures_iter(source) {
+        let raw = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let target = raw.split('|').next().unwrap_or("").trim();
+        if !target.is_empty() && !target.starts_with('#') {
+            links.push(RawLink::Wiki(target.to_string()));
+        }
+    }
+    for captures in markdown_link_regex().captures_iter(source) {
+        let raw = captures.get(2).map(|m| m.as_str()).unwrap_or("");
+        let target = markdown_destination(raw);
+        if target.is_empty()
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("mailto:")
+            || target.starts_with("data:")
+            || target.starts_with('/')
+            || target.starts_with('#')
+        {
+            continue;
+        }
+        links.push(RawLink::Markdown(target));
+    }
+    links
+}
+
+fn parse_note(stamp: FileStamp, source: &str) -> ParsedNote {
+    let (_properties, body) = split_frontmatter(source);
+    let cleaned = preprocess_obsidian(source);
+    ParsedNote {
+        stamp,
+        links: parse_raw_links(&cleaned),
+        body: Arc::from(body),
+    }
+}
+
+type LinkMap = HashMap<usize, Vec<usize>>;
+type SnapshotLinkData = (LinkMap, LinkMap, Vec<SearchEntry>);
+
+fn build_snapshot_links(
     root: &Path,
     index: &VaultIndex,
-) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
+    parsed: &HashMap<PathBuf, ParsedNote>,
+) -> SnapshotLinkData {
     let mut by_target: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut by_source: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut search = Vec::with_capacity(parsed.len());
     for (source_index, source_path) in index.files.iter().enumerate() {
         if !is_markdown(source_path) {
             continue;
         }
-        let Ok(source) = fs::read_to_string(source_path) else {
+        let Some(note) = parsed.get(source_path) else {
             continue;
         };
         let relative_source = source_path.strip_prefix(root).unwrap_or(source_path);
+        let relative_text = normalized_rel(relative_source);
+        let title = stem_title(source_path);
+        search.push(SearchEntry {
+            file_index: source_index,
+            title_lower: Arc::from(title.to_lowercase()),
+            path_lower: Arc::from(relative_text.to_lowercase()),
+            body: note.body.clone(),
+        });
+
         let mut targets_from_note = HashSet::new();
-
-        for captures in wikilink_regex().captures_iter(&source) {
-            let raw = captures
-                .get(1)
-                .or_else(|| captures.get(2))
-                .map(|m| m.as_str())
-                .unwrap_or("");
-            let target = raw.split('|').next().unwrap_or("").trim();
-            if target.is_empty() {
-                continue;
-            }
-            if let Some(target_path) = resolve_wiki_target(root, relative_source, target, index) {
-                if let Some(target_index) = index_of_path(root, index, &target_path) {
-                    if target_index != source_index {
-                        targets_from_note.insert(target_index);
-                    }
-                }
-            }
-        }
-
-        for captures in markdown_link_regex().captures_iter(&source) {
-            let raw = captures.get(2).map(|m| m.as_str()).unwrap_or("");
-            let target = markdown_destination(raw);
-            if target.is_empty()
-                || target.starts_with("http://")
-                || target.starts_with("https://")
-                || target.starts_with("mailto:")
-                || target.starts_with("data:")
-                || target.starts_with('/')
-                || target.starts_with('#')
-            {
-                continue;
-            }
-            if let Some(target_path) = resolve_file(root, relative_source, &target, index) {
+        for raw in &note.links {
+            let target_path = match raw {
+                RawLink::Wiki(target) => resolve_wiki_target(root, relative_source, target, index),
+                RawLink::Markdown(target) => resolve_file(root, relative_source, target, index),
+            };
+            if let Some(target_path) = target_path {
                 if let Some(target_index) = index_of_path(root, index, &target_path) {
                     if target_index != source_index {
                         targets_from_note.insert(target_index);
@@ -615,6 +753,31 @@ fn build_backlink_index(
         sources.sort_unstable();
         sources.dedup();
     }
+    (by_target, by_source, search)
+}
+
+#[cfg(test)]
+fn build_backlink_index(
+    root: &Path,
+    index: &VaultIndex,
+) -> (HashMap<usize, Vec<usize>>, HashMap<usize, Vec<usize>>) {
+    let mut parsed = HashMap::new();
+    for path in &index.files {
+        if !is_markdown(path) {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        let Ok(source) = fs::read_to_string(path) else {
+            continue;
+        };
+        parsed.insert(
+            path.clone(),
+            parse_note(FileStamp::from_metadata(&metadata), &source),
+        );
+    }
+    let (by_target, by_source, _) = build_snapshot_links(root, index, &parsed);
     (by_target, by_source)
 }
 
@@ -658,6 +821,357 @@ fn build_graph_json(
     output.into()
 }
 
+fn json_string(value: &str) -> String {
+    format!("\"{}\"", config::json_escape(value))
+}
+
+fn snippet_around(body: &str, lower: &str, match_byte: Option<usize>) -> String {
+    const BEFORE: usize = 48;
+    const AFTER: usize = 160;
+    if body.is_empty() {
+        return String::new();
+    }
+    let match_char = match_byte.map(|byte| {
+        let byte = byte.min(lower.len());
+        let mut boundary = byte;
+        while boundary > 0 && !lower.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        lower[..boundary].chars().count()
+    });
+    let body_len = body.chars().count();
+    let start_char = match_char
+        .map(|index| index.saturating_sub(BEFORE))
+        .unwrap_or(0);
+    let end_char = match_char
+        .map(|index| (index + AFTER).min(body_len))
+        .unwrap_or_else(|| body_len.min(BEFORE + AFTER));
+    let raw: String = body
+        .chars()
+        .skip(start_char)
+        .take(end_char.saturating_sub(start_char))
+        .collect();
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for character in raw.chars() {
+        if character.is_whitespace() {
+            if !last_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            last_space = true;
+        } else {
+            cleaned.push(character);
+            last_space = false;
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let mut output = String::with_capacity(cleaned.len() + 2);
+    if start_char > 0 {
+        output.push('…');
+    }
+    output.push_str(cleaned);
+    if end_char < body_len {
+        output.push('…');
+    }
+    output
+}
+
+fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> String {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut results: Vec<(i64, usize, String)> = Vec::new();
+    if !tokens.is_empty() {
+        for entry in &snapshot.search {
+            let lower = entry.body.to_lowercase();
+            let mut score = 0i64;
+            let mut matched = true;
+            let mut earliest_body: Option<usize> = None;
+            for token in &tokens {
+                let title_pos = entry.title_lower.find(token.as_str());
+                let path_pos = entry.path_lower.find(token.as_str());
+                let body_pos = lower.find(token.as_str());
+                if title_pos.is_none() && path_pos.is_none() && body_pos.is_none() {
+                    matched = false;
+                    break;
+                }
+                if title_pos.is_some() {
+                    score += 140;
+                }
+                if path_pos.is_some() {
+                    score += 45;
+                }
+                if let Some(position) = body_pos {
+                    let count = lower.match_indices(token.as_str()).count().min(25) as i64;
+                    score += 12 + count * 4;
+                    earliest_body = Some(earliest_body.map_or(position, |old| old.min(position)));
+                }
+            }
+            if !matched {
+                continue;
+            }
+            let Some(path) = snapshot.index.files.get(entry.file_index) else {
+                continue;
+            };
+            let relative = path
+                .strip_prefix(root)
+                .map(normalized_rel)
+                .unwrap_or_default();
+            let title = stem_title(path);
+            let mut snippet = snippet_around(&entry.body, &lower, earliest_body);
+            if snippet.is_empty() {
+                snippet = relative.clone();
+            }
+            let item = format!(
+                "{{\"title\":{},\"path\":{},\"route\":{},\"snippet\":{}}}",
+                json_string(&title),
+                json_string(&relative),
+                json_string(&format!("/note/{}", url_path(&relative))),
+                json_string(&snippet)
+            );
+            results.push((score, entry.file_index, item));
+        }
+        results.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        results.truncate(60);
+    }
+    let mut output = String::from("{\"query\":");
+    output.push_str(&json_string(query));
+    output.push_str(",\"results\":[");
+    for (index, (_, _, item)) in results.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(item);
+    }
+    output.push_str("]}");
+    output
+}
+
+fn parse_query_parameter(query: &str, wanted: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == wanted {
+            let replaced = value.replace('+', " ");
+            let decoded = percent_decode_str(&replaced).decode_utf8().ok()?;
+            return Some(decoded.into_owned());
+        }
+    }
+    None
+}
+
+fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool {
+    let _guard = state
+        .refresh_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = state.snapshot();
+    let (files, stamps) = scan_vault_files(&state.root);
+    if !force && previous.ready && previous.stamps == stamps && previous.index.files == files {
+        return false;
+    }
+    let file_set_same = previous.index.files == files;
+    let index = if file_set_same {
+        Arc::clone(&previous.index)
+    } else {
+        Arc::new(VaultIndex::from_files(&state.root, &files))
+    };
+    let nav_html = if file_set_same {
+        Arc::clone(&previous.nav_html)
+    } else {
+        Arc::from(nav(&state.root, Path::new("")))
+    };
+    let (by_target, by_source, search) = {
+        let mut cache = state
+            .parsed_notes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut next = HashMap::with_capacity(files.len());
+        for (path, &stamp) in files.iter().zip(stamps.iter()) {
+            if !is_markdown(path) {
+                continue;
+            }
+            if let Some(existing) = cache.remove(path) {
+                if existing.stamp == stamp {
+                    next.insert(path.clone(), existing);
+                    continue;
+                }
+            }
+            let Ok(source) = fs::read_to_string(path) else {
+                continue;
+            };
+            next.insert(path.clone(), parse_note(stamp, &source));
+        }
+        *cache = next;
+        build_snapshot_links(&state.root, &index, &cache)
+    };
+    let revision = if bump_revision {
+        previous.revision.saturating_add(1)
+    } else {
+        previous.revision
+    };
+    let snapshot = Arc::new(VaultSnapshot {
+        index,
+        nav_html,
+        stamps,
+        by_target,
+        by_source,
+        search,
+        graph_json: OnceLock::new(),
+        ready: true,
+        revision,
+    });
+    *state
+        .vault
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = snapshot;
+    state.revision.store(revision, Ordering::Release);
+    true
+}
+
+/// Fast path for saving an existing note: update only that note's parsed links
+/// and search text, reusing the vault index, navigator HTML, and all other
+/// parsed note cache entries without rescanning the filesystem.
+fn refresh_after_save(state: &AppState, path: &Path) {
+    let guard = state
+        .refresh_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let previous = state.snapshot();
+    let Some(file_index) = index_of_path(&state.root, &previous.index, path) else {
+        drop(guard);
+        rebuild_snapshot(state, true, true);
+        return;
+    };
+    if !previous.ready {
+        drop(guard);
+        rebuild_snapshot(state, true, true);
+        return;
+    }
+    let Ok(metadata) = fs::metadata(path) else {
+        drop(guard);
+        rebuild_snapshot(state, true, true);
+        return;
+    };
+    let Ok(source) = fs::read_to_string(path) else {
+        drop(guard);
+        rebuild_snapshot(state, true, true);
+        return;
+    };
+    let stamp = FileStamp::from_metadata(&metadata);
+    {
+        let mut cache = state
+            .parsed_notes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.insert(path.to_path_buf(), parse_note(stamp, &source));
+    }
+    let mut stamps = previous.stamps.clone();
+    if let Some(slot) = stamps.get_mut(file_index) {
+        *slot = stamp;
+    }
+    let (by_target, by_source, search) = {
+        let cache = state
+            .parsed_notes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        build_snapshot_links(&state.root, &previous.index, &cache)
+    };
+    let revision = previous.revision.saturating_add(1);
+    let snapshot = Arc::new(VaultSnapshot {
+        index: Arc::clone(&previous.index),
+        nav_html: Arc::clone(&previous.nav_html),
+        stamps,
+        by_target,
+        by_source,
+        search,
+        graph_json: OnceLock::new(),
+        ready: true,
+        revision,
+    });
+    *state
+        .vault
+        .write()
+        .unwrap_or_else(|error| error.into_inner()) = snapshot;
+    state.revision.store(revision, Ordering::Release);
+}
+
+fn spawn_vault_watcher(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    let interval = env::var("VAULTLITE_WATCH_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|milliseconds| *milliseconds >= 100)
+        .unwrap_or(1000);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(interval));
+        let Some(state) = weak.upgrade() else {
+            break;
+        };
+        if !state.snapshot().ready {
+            continue;
+        }
+        if rebuild_snapshot(&state, true, false) {
+            eprintln!("Vault changes detected; index updated");
+        }
+    });
+}
+
+fn build_app_state(root: PathBuf, index_page: Option<PathBuf>) -> Arc<AppState> {
+    let token = session_token();
+    let config_json = UiConfig::load().to_json_with(&vault_name(&root), &token);
+    build_app_state_with_config(root, index_page, token, config_json)
+}
+
+fn empty_app_state(
+    root: PathBuf,
+    index_page: Option<PathBuf>,
+    token: String,
+    config_json: String,
+) -> Arc<AppState> {
+    let (index, stamps) = VaultIndex::build_with_stamps(&root);
+    let nav_html = nav(&root, Path::new(""));
+    let snapshot = Arc::new(VaultSnapshot::empty(index, nav_html, stamps));
+    let frontmatter_cache = FrontmatterCache {
+        limit: env_cache_limit("VAULTLITE_FRONTMATTER_CACHE_MB", FRONTMATTER_CACHE_LIMIT),
+        ..FrontmatterCache::default()
+    };
+    Arc::new(AppState {
+        root,
+        vault: RwLock::new(snapshot),
+        index_page,
+        note_cache: Mutex::new(NoteCache::default()),
+        note_cache_limit: env_cache_limit("VAULTLITE_NOTE_CACHE_MB", 8 * 1024 * 1024),
+        frontmatter_cache: Mutex::new(frontmatter_cache),
+        parsed_notes: Mutex::new(HashMap::new()),
+        refresh_lock: Mutex::new(()),
+        revision: AtomicU64::new(0),
+        config_json,
+        token,
+    })
+}
+
+fn build_app_state_with_config(
+    root: PathBuf,
+    index_page: Option<PathBuf>,
+    token: String,
+    config_json: String,
+) -> Arc<AppState> {
+    let state = empty_app_state(root, index_page, token, config_json);
+    let initial = Arc::clone(&state);
+    thread::spawn(move || {
+        if rebuild_snapshot(&initial, false, true) {
+            eprintln!("Backlink index ready");
+        }
+    });
+    spawn_vault_watcher(&state);
+    state
+}
+
 const LOCAL_GRAPH_MAX_NEIGHBORS: usize = 80;
 
 fn write_graph_node(output: &mut String, path: &Path, root: &Path) {
@@ -684,6 +1198,7 @@ fn write_graph_node(output: &mut String, path: &Path, root: &Path) {
     );
 }
 
+#[cfg(test)]
 fn build_local_graph_json(
     root: &Path,
     index: &VaultIndex,
@@ -691,31 +1206,44 @@ fn build_local_graph_json(
     by_source: &HashMap<usize, Vec<usize>>,
     path: &Path,
 ) -> String {
+    build_local_graph_json_depth(root, index, by_target, by_source, path, 1)
+}
+
+fn build_local_graph_json_depth(
+    root: &Path,
+    index: &VaultIndex,
+    by_target: &HashMap<usize, Vec<usize>>,
+    by_source: &HashMap<usize, Vec<usize>>,
+    path: &Path,
+    depth: usize,
+) -> String {
     let center_index = index_of_path(root, index, path);
+    let depth = depth.clamp(1, 3);
     let mut neighbor_indices = Vec::new();
     let mut seen = HashSet::new();
-    let mut outgoing = Vec::new();
-    let mut incoming = Vec::new();
     if let Some(center) = center_index {
-        if let Some(targets) = by_source.get(&center) {
-            for &target in targets {
-                if target == center {
-                    continue;
-                }
-                outgoing.push(target);
-                if neighbor_indices.len() < LOCAL_GRAPH_MAX_NEIGHBORS && seen.insert(target) {
-                    neighbor_indices.push(target);
-                }
+        seen.insert(center);
+        let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+        queue.push_back((center, 0));
+        while let Some((current, current_depth)) = queue.pop_front() {
+            if current_depth >= depth || neighbor_indices.len() >= LOCAL_GRAPH_MAX_NEIGHBORS {
+                continue;
             }
-        }
-        if let Some(sources) = by_target.get(&center) {
-            for &source in sources {
-                if source == center {
+            let mut connected: Vec<usize> = Vec::new();
+            if let Some(targets) = by_source.get(&current) {
+                connected.extend(targets.iter().copied());
+            }
+            if let Some(sources) = by_target.get(&current) {
+                connected.extend(sources.iter().copied());
+            }
+            for neighbor in connected {
+                if neighbor == center || !seen.insert(neighbor) {
                     continue;
                 }
-                incoming.push(source);
-                if neighbor_indices.len() < LOCAL_GRAPH_MAX_NEIGHBORS && seen.insert(source) {
-                    neighbor_indices.push(source);
+                neighbor_indices.push(neighbor);
+                queue.push_back((neighbor, current_depth + 1));
+                if neighbor_indices.len() >= LOCAL_GRAPH_MAX_NEIGHBORS {
+                    break;
                 }
             }
         }
@@ -724,6 +1252,9 @@ fn build_local_graph_json(
     let mut output = String::with_capacity(128 + neighbor_indices.len() * 96);
     output.push_str("{\"nodes\":[");
     write_graph_node(&mut output, path, root);
+    if let Some(center) = center_index {
+        node_ids.insert(center, 0usize);
+    }
     for (position, &file_index) in neighbor_indices.iter().enumerate() {
         let Some(file_path) = index.files.get(file_index) else {
             continue;
@@ -734,25 +1265,27 @@ fn build_local_graph_json(
     }
     output.push_str("],\"links\":[");
     let mut first_link = true;
-    for target in outgoing {
-        let Some(&node_id) = node_ids.get(&target) else {
+    let ordered: Vec<usize> = center_index
+        .into_iter()
+        .chain(neighbor_indices.iter().copied())
+        .collect();
+    for source in ordered {
+        let Some(&source_node) = node_ids.get(&source) else {
             continue;
         };
-        if !first_link {
-            output.push(',');
-        }
-        first_link = false;
-        let _ = write!(output, "[0,{}]", node_id);
-    }
-    for source in incoming {
-        let Some(&node_id) = node_ids.get(&source) else {
+        let Some(targets) = by_source.get(&source) else {
             continue;
         };
-        if !first_link {
-            output.push(',');
+        for &target in targets {
+            let Some(&target_node) = node_ids.get(&target) else {
+                continue;
+            };
+            if !first_link {
+                output.push(',');
+            }
+            first_link = false;
+            let _ = write!(output, "[{},{}]", source_node, target_node);
         }
-        first_link = false;
-        let _ = write!(output, "[{},0]", node_id);
     }
     output.push_str("]}");
     output
@@ -967,28 +1500,283 @@ fn heading_line(line: &str) -> Option<(usize, &str)> {
 }
 
 fn extract_heading_section<'a>(body: &'a str, heading: &str) -> Option<&'a str> {
+    struct RawHeading<'a> {
+        start: usize,
+        level: usize,
+        text: &'a str,
+    }
     let wanted = heading.trim().trim_start_matches('#').trim();
-    let wanted = wanted.rsplit('#').next().unwrap_or(wanted).trim();
-    if wanted.is_empty() {
+    let parts: Vec<&str> = wanted
+        .split('#')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
         return Some(body);
     }
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut headings = Vec::new();
     let mut offset = 0usize;
-    let mut section_start = None;
-    let mut section_level = 0usize;
-    for line in body.split_inclusive('\n') {
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
         if let Some((level, text)) = heading_line(line) {
-            if let Some(start) = section_start {
-                if level <= section_level {
-                    return Some(&body[start..offset]);
-                }
-            } else if text.eq_ignore_ascii_case(wanted) {
-                section_start = Some(offset);
-                section_level = level;
+            headings.push(RawHeading {
+                start: offset,
+                level,
+                text,
+            });
+        } else if index + 1 < lines.len() {
+            let text = line.trim();
+            let underline = lines[index + 1].trim();
+            let setext_level = if !text.is_empty()
+                && !underline.is_empty()
+                && underline.chars().all(|character| character == '=')
+            {
+                Some(1)
+            } else if !text.is_empty()
+                && underline.len() >= 3
+                && underline.chars().all(|character| character == '-')
+            {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(level) = setext_level {
+                headings.push(RawHeading {
+                    start: offset,
+                    level,
+                    text,
+                });
+                offset += lines[index + 1].len();
+                index += 1;
             }
         }
         offset += line.len();
+        index += 1;
     }
-    section_start.map(|start| &body[start..])
+    for (heading_index, candidate) in headings.iter().enumerate() {
+        if !candidate.text.eq_ignore_ascii_case(parts[0]) {
+            continue;
+        }
+        if parts.len() == 1 {
+            let end = headings[heading_index + 1..]
+                .iter()
+                .find(|next| next.level <= candidate.level)
+                .map(|next| next.start)
+                .unwrap_or(body.len());
+            return Some(&body[candidate.start..end]);
+        }
+        let mut previous_level = candidate.level;
+        let mut matched = 1usize;
+        for next in &headings[heading_index + 1..] {
+            if next.level <= candidate.level {
+                break;
+            }
+            if next.level > previous_level && next.text.eq_ignore_ascii_case(parts[matched]) {
+                matched += 1;
+                previous_level = next.level;
+                if matched == parts.len() {
+                    let end = headings[heading_index + 1..]
+                        .iter()
+                        .find(|later| later.start > next.start && later.level <= next.level)
+                        .map(|later| later.start)
+                        .unwrap_or(body.len());
+                    return Some(&body[next.start..end]);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Remove Obsidian comments, convert `==highlight==` to `<mark>` and attach
+/// `^block-id` markers as inline anchors. Fenced code and inline code spans are
+/// left untouched. Returns a borrowed slice when nothing changed.
+fn preprocess_obsidian(source: &str) -> Cow<'_, str> {
+    if !source.contains("==") && !source.contains("%%") && !source.contains('^') {
+        return Cow::Borrowed(source);
+    }
+    let mut output = String::with_capacity(source.len() + 64);
+    let mut changed = false;
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_comment = false;
+    for line in source.split_inclusive('\n') {
+        let content = line.trim_end_matches(&['\r', '\n'][..]);
+        let ending = &line[content.len()..];
+        let trimmed = content.trim_start();
+        let fence_run = |character: char| trimmed.chars().take_while(|c| *c == character).count();
+        let fence_info = if trimmed.starts_with("```") {
+            Some(('`', fence_run('`')))
+        } else if trimmed.starts_with("~~~") {
+            Some(('~', fence_run('~')))
+        } else {
+            None
+        };
+        if let Some((fence_char, fence_len)) = fence_info {
+            if let Some((open_char, open_len)) = in_fence {
+                if fence_char == open_char && fence_len >= open_len {
+                    in_fence = None;
+                }
+                output.push_str(line);
+                continue;
+            }
+            in_fence = Some((fence_char, fence_len));
+            output.push_str(line);
+            continue;
+        }
+        if in_fence.is_some() {
+            output.push_str(line);
+            continue;
+        }
+
+        let chars: Vec<char> = content.chars().collect();
+        let mut processed = String::with_capacity(content.len());
+        let mut index = 0usize;
+        let mut inline_code_ticks = 0usize;
+        while index < chars.len() {
+            if in_comment {
+                if chars[index] == '%' && index + 1 < chars.len() && chars[index + 1] == '%' {
+                    in_comment = false;
+                    changed = true;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                continue;
+            }
+            if chars[index] == '`' {
+                let mut run = 1usize;
+                while index + run < chars.len() && chars[index + run] == '`' {
+                    run += 1;
+                }
+                if inline_code_ticks == 0 {
+                    inline_code_ticks = run;
+                } else if run == inline_code_ticks {
+                    inline_code_ticks = 0;
+                }
+                for _ in 0..run {
+                    processed.push('`');
+                }
+                index += run;
+                continue;
+            }
+            if inline_code_ticks > 0 {
+                processed.push(chars[index]);
+                index += 1;
+                continue;
+            }
+            if chars[index] == '%' && index + 1 < chars.len() && chars[index + 1] == '%' {
+                in_comment = true;
+                changed = true;
+                index += 2;
+                continue;
+            }
+            if chars[index] == '=' && index + 1 < chars.len() && chars[index + 1] == '=' {
+                let mut close = None;
+                let mut cursor = index + 2;
+                while cursor + 1 < chars.len() {
+                    if chars[cursor] == '=' && chars[cursor + 1] == '=' {
+                        close = Some(cursor);
+                        break;
+                    }
+                    cursor += 1;
+                }
+                if let Some(close) = close {
+                    let inner: String = chars[index + 2..close].iter().collect();
+                    let starts_space = inner
+                        .chars()
+                        .next()
+                        .map(char::is_whitespace)
+                        .unwrap_or(true);
+                    let ends_space = inner
+                        .chars()
+                        .last()
+                        .map(char::is_whitespace)
+                        .unwrap_or(true);
+                    if !inner.is_empty() && !starts_space && !ends_space {
+                        processed.push_str("<mark>");
+                        processed.push_str(&inner);
+                        processed.push_str("</mark>");
+                        changed = true;
+                        index = close + 2;
+                        continue;
+                    }
+                }
+            }
+            processed.push(chars[index]);
+            index += 1;
+        }
+
+        if !in_comment {
+            if let Some((prefix, id)) = split_block_id(&processed) {
+                let mut with_marker = prefix.to_string();
+                let _ = write!(with_marker, "<span id=\"^{}\"></span>", id);
+                processed = with_marker;
+                changed = true;
+            }
+        }
+        if !processed.is_empty() {
+            output.push_str(&processed);
+        }
+        if !in_comment || !processed.is_empty() {
+            output.push_str(ending);
+        }
+    }
+    if changed {
+        Cow::Owned(output)
+    } else {
+        Cow::Borrowed(source)
+    }
+}
+
+fn split_block_id(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_end_matches([' ', '\t']);
+    let marker = trimmed.rfind('^')?;
+    let id = &trimmed[marker + 1..];
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return None;
+    }
+    let before = &trimmed[..marker];
+    if before.is_empty() || before.ends_with(' ') || before.ends_with('\t') {
+        Some((before.trim_end_matches([' ', '\t']), id))
+    } else {
+        None
+    }
+}
+
+fn extract_block_section<'a>(body: &'a str, block_id: &str) -> Option<&'a str> {
+    let id = block_id.trim().trim_start_matches('^').trim();
+    if id.is_empty() {
+        return Some(body);
+    }
+    let marker = format!("^{}", id);
+    let mut block_start = 0usize;
+    let mut line_start = 0usize;
+    for line in body.split_inclusive('\n') {
+        let raw = line.trim_end_matches(&['\r', '\n'][..]);
+        if raw.trim().is_empty() {
+            line_start += line.len();
+            block_start = line_start;
+            continue;
+        }
+        let trimmed = raw.trim_end();
+        if let Some(position) = trimmed.rfind(&marker) {
+            let after = &trimmed[position + marker.len()..];
+            let before = &trimmed[..position];
+            let boundary = before.is_empty() || before.ends_with(' ') || before.ends_with('\t');
+            if after.trim().is_empty() && boundary {
+                let cut = line_start + position;
+                return Some(body[block_start..cut].trim_end());
+            }
+        }
+        line_start += line.len();
+    }
+    None
 }
 
 fn heading_anchor(fragment: &str) -> String {
@@ -1004,6 +1792,13 @@ fn link_fragment(target: &str) -> String {
     target
         .find('#')
         .map(|index| heading_anchor(&target[index + 1..]))
+        .unwrap_or_default()
+}
+
+fn raw_target_fragment(target: &str) -> String {
+    target
+        .find('#')
+        .map(|index| format!("#{}", target[index + 1..].trim()))
         .unwrap_or_default()
 }
 
@@ -1048,6 +1843,10 @@ fn embed_note(
     let relative = path.strip_prefix(root).unwrap_or(path);
     let (_properties, body) = split_frontmatter(&source);
     let body = match heading {
+        Some(heading) if heading.starts_with('^') => match extract_block_section(body, heading) {
+            Some(section) => section,
+            None => return embed_notice(root, path, &display_title, "Block not found."),
+        },
         Some(heading) => match extract_heading_section(body, heading) {
             Some(section) => section,
             None => return embed_notice(root, path, &display_title, "Heading not found."),
@@ -1081,7 +1880,8 @@ fn has_markdown_embed(root: &Path, index: &VaultIndex, relative_note: &Path, sou
     if !source.contains("![[") {
         return false;
     }
-    wikilink_regex().captures_iter(source).any(|captures| {
+    let cleaned = preprocess_obsidian(source);
+    wikilink_regex().captures_iter(&cleaned).any(|captures| {
         let Some(embedded) = captures.get(1) else {
             return false;
         };
@@ -1153,13 +1953,7 @@ fn rewrite_wikilinks<'a>(
                 // out of the outer TOC.
                 if embedded {
                     let html = if is_markdown(&path) {
-                        embed_note(
-                            root,
-                            index,
-                            &path,
-                            scope,
-                            heading.filter(|value| !value.starts_with('^')),
-                        )
+                        embed_note(root, index, &path, scope, heading)
                     } else {
                         let Some(encoded) = relative_url(root, &path) else {
                             return format!("<span class=\"missing\">{}</span>", esc(target));
@@ -1189,12 +1983,25 @@ fn rewrite_wikilinks<'a>(
                             format!("<a href=\"/base/{}\">{}</a>", encoded, esc(&default_label))
                         } else if is_canvas(&path) {
                             format!("<a href=\"/canvas/{}\">{}</a>", encoded, esc(&default_label))
-                        } else {
-                            let target_attr = if is_pdf(&path) { " target=\"_blank\" rel=\"noopener\"" } else { "" };
+                        } else if is_pdf(&path) {
+                            let fragment = raw_target_fragment(target);
+                            let pdf_label = if !option.is_empty() {
+                                option.to_string()
+                            } else {
+                                path.file_name()
+                                    .map(|name| name.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| default_label.clone())
+                            };
                             format!(
-                                "<a href=\"/file/{}\"{}>{}</a>",
+                                "<iframe class=\"pdf-embed\" src=\"/file/{}{}\" title=\"{}\" loading=\"lazy\"></iframe>",
                                 encoded,
-                                target_attr,
+                                esc(&fragment),
+                                esc(&pdf_label)
+                            )
+                        } else {
+                            format!(
+                                "<a href=\"/file/{}\">{}</a>",
+                                encoded,
                                 esc(&default_label)
                             )
                         }
@@ -1219,11 +2026,18 @@ fn rewrite_wikilinks<'a>(
                         fragment
                     )
                 } else if is_pdf(&path) {
+                    let pdf_label = if !option.is_empty() {
+                        option.to_string()
+                    } else {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| default_label.clone())
+                    };
                     format!(
                         "<a href=\"/file/{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
                         encoded,
-                        fragment,
-                        esc(&default_label)
+                        esc(&raw_target_fragment(target)),
+                        esc(&pdf_label)
                     )
                 } else if is_base(&path) {
                     format!("[{}](/base/{})", esc(&default_label), encoded)
@@ -1336,7 +2150,11 @@ fn rewrite_markdown_paths<'a>(
         if let Some((_kind, local_path)) = local_vault_route(&target) {
             if let Some(path) = resolve_file(root, relative_note, &local_path, index) {
                 if let Some(encoded) = relative_url(root, &path) {
-                    let fragment = link_fragment(&local_path);
+                    let fragment = if is_pdf(&path) {
+                        raw_target_fragment(&local_path)
+                    } else {
+                        link_fragment(&local_path)
+                    };
                     let is_md = path
                         .extension()
                         .and_then(|v| v.to_str())
@@ -1401,7 +2219,9 @@ fn rewrite_markdown_paths<'a>(
                 if is_pdf(&path) {
                     return format!(
                         "<a href=\"/file/{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
-                        encoded, fragment, label
+                        encoded,
+                        esc(&raw_target_fragment(&target)),
+                        esc(label)
                     );
                 }
                 return format!("[{}](/file/{}{})", label, encoded, fragment);
@@ -1683,7 +2503,15 @@ fn render_body(
     scope: &mut EmbedScope,
 ) -> (String, Vec<(String, String)>) {
     let mut embeds = Vec::new();
-    let rewritten_wiki = rewrite_wikilinks(body, root, index, relative_note, scope, &mut embeds);
+    let preprocessed = preprocess_obsidian(body);
+    let rewritten_wiki = rewrite_wikilinks(
+        &preprocessed,
+        root,
+        index,
+        relative_note,
+        scope,
+        &mut embeds,
+    );
     let rewritten = rewrite_markdown_paths(&rewritten_wiki, root, index, relative_note);
     let rendered = render_markdown_fragment(&rewritten);
     (rendered, embeds)
@@ -1855,19 +2683,23 @@ fn cached_frontmatter(
         }
     }
     let properties = Arc::new(frontmatter_properties(path));
+    let limit = cache
+        .lock()
+        .map(|guard| guard.limit)
+        .unwrap_or(FRONTMATTER_CACHE_LIMIT);
     let size = path.as_os_str().len()
         + properties
             .iter()
             .map(|(key, value)| key.len() + value.len() + 32)
             .sum::<usize>()
         + 64;
-    if size <= FRONTMATTER_CACHE_LIMIT {
+    if limit > 0 && size <= limit {
         if let Ok(mut cache) = cache.lock() {
             if let Some(previous) = cache.entries.remove(path) {
                 cache.bytes = cache.bytes.saturating_sub(previous.bytes);
                 cache.oldest.retain(|candidate| candidate != path);
             }
-            while cache.bytes.saturating_add(size) > FRONTMATTER_CACHE_LIMIT {
+            while cache.bytes.saturating_add(size) > limit {
                 let Some(oldest) = cache.oldest.pop_front() else {
                     break;
                 };
@@ -2004,7 +2836,8 @@ impl<'a> BaseFile<'a> {
 
 fn render_base(state: &AppState, path: &Path) -> String {
     let root = &state.root;
-    let index = &state.index;
+    let snapshot = state.snapshot();
+    let index = &snapshot.index;
     let title = stem_title(path);
     let source = fs::read_to_string(path).unwrap_or_default();
     let base: serde_yaml::Value = serde_yaml::from_str(&source).unwrap_or(serde_yaml::Value::Null);
@@ -2202,27 +3035,28 @@ fn file_icon(path: &Path) -> &'static str {
 fn nav(root: &Path, current: &Path) -> String {
     fn walk(root: &Path, dir: &Path, current: &Path, output: &mut String) {
         if let Ok(entries) = fs::read_dir(dir) {
-            let mut entries: Vec<_> = entries.flatten().collect();
-            entries.sort_by_key(|entry| {
-                let path = entry.path();
-                let is_dir = path.is_dir();
-                (!is_dir, entry.file_name())
+            let mut entries: Vec<(std::fs::DirEntry, std::fs::FileType, String)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let file_type = entry.file_type().ok()?;
+                    if file_type.is_symlink() {
+                        return None;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    Some((entry, file_type, name))
+                })
+                .collect();
+            entries.sort_by(|left, right| {
+                (!left.1.is_dir(), &left.2).cmp(&(!right.1.is_dir(), &right.2))
             });
-            for entry in entries {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_symlink() {
-                    continue;
-                }
+            for (entry, file_type, name) in entries {
                 let path = entry.path();
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
                 let relative = path.strip_prefix(root).unwrap_or(&path);
                 let relative_text = normalized_rel(relative);
-                if path.is_dir() {
+                if file_type.is_dir() {
                     output.push_str(&format!(
                         "<details class=\"folder\" data-name=\"{}\" data-path=\"{}\"><summary><span class=\"entry-icon\"><svg class=\"icon folder-closed\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><svg class=\"icon folder-open\" aria-hidden=\"true\"><use href=\"#i-folder-open\"/></svg></span><span class=\"entry-label\">{}</span></summary><div class=\"folder-children\">",
                         esc(&name.to_lowercase()),
@@ -2231,7 +3065,7 @@ fn nav(root: &Path, current: &Path) -> String {
                     ));
                     walk(root, &path, current, output);
                     output.push_str("</div></details>");
-                } else if path.is_file() {
+                } else if file_type.is_file() {
                     let markdown_file = is_markdown(&path);
                     let canvas_file = is_canvas(&path);
                     let is_current = (markdown_file || canvas_file) && relative == current;
@@ -2383,12 +3217,27 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn send_text(request: tiny_http::Request, status: u16, body: String, mime: &str) {
+fn send_text_with_headers(
+    request: tiny_http::Request,
+    status: u16,
+    body: String,
+    mime: &str,
+    headers: &[(&str, &str)],
+) {
     let mut response = Response::from_string(body).with_status_code(StatusCode(status));
     if let Ok(header) = Header::from_bytes("Content-Type", mime) {
         response = response.with_header(header);
     }
+    for (name, value) in headers {
+        if let Ok(header) = Header::from_bytes(*name, *value) {
+            response = response.with_header(header);
+        }
+    }
     let _ = request.respond(response);
+}
+
+fn send_text(request: tiny_http::Request, status: u16, body: String, mime: &str) {
+    send_text_with_headers(request, status, body, mime, &[]);
 }
 
 struct SharedReader {
@@ -2512,6 +3361,183 @@ fn read_limited_body(request: &mut tiny_http::Request, limit: usize) -> Result<S
         .map_err(|_| ())
 }
 
+fn file_etag(metadata: &fs::Metadata) -> String {
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{:x}", metadata.len(), modified)
+}
+
+fn etag_for_path(path: &Path) -> Option<String> {
+    fs::metadata(path).ok().map(|metadata| file_etag(&metadata))
+}
+
+fn request_header<'a>(request: &'a tiny_http::Request, wanted: &str) -> Option<&'a str> {
+    request.headers().iter().find_map(|header| {
+        if header.field.as_str().as_str().eq_ignore_ascii_case(wanted) {
+            Some(header.value.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn backup_note(root: &Path, path: &Path, content: &[u8]) {
+    if cfg!(test) && env::var_os("VAULTLITE_BACKUP_DIR").is_none() {
+        return;
+    }
+    let directory = env::var_os("VAULTLITE_BACKUP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config::config_dir().join("backups"));
+    if fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(['/', '\\'], "__");
+    let safe_name: String = relative
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect();
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let target = directory.join(format!(
+        "{}-{}.md",
+        stamp,
+        if safe_name.is_empty() {
+            "note"
+        } else {
+            safe_name.as_str()
+        }
+    ));
+    if fs::write(&target, content).is_err() {
+        return;
+    }
+    // Keep the newest 50 backups; timestamps prefix each filename so lexical
+    // order is chronological enough for rotation.
+    if let Ok(entries) = fs::read_dir(&directory) {
+        let mut names: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) == Some("md") {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if names.len() > 50 {
+            names.sort();
+            let remove_count = names.len() - 50;
+            for path in names.into_iter().take(remove_count) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::write(path, content.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Note has no parent directory"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("note");
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temporary = parent.join(format!(
+            ".{}.vaultlite-tmp-{}-{}",
+            file_name,
+            process::id(),
+            stamp
+        ));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(content.as_bytes())?;
+            if env::var_os("VAULTLITE_FSYNC_SAVES").is_some() {
+                file.sync_all()?;
+            }
+            if let Ok(metadata) = fs::metadata(path) {
+                let _ = file.set_permissions(metadata.permissions());
+            }
+            drop(file);
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+/// Result of saving an edited note, separated from HTTP handling for tests.
+enum SaveOutcome {
+    Saved { etag: String },
+    Conflict { etag: String },
+    NotFound,
+    IoError,
+}
+
+fn save_note_file(
+    state: &AppState,
+    path: &Path,
+    content: &str,
+    base_etag: Option<&str>,
+    force: bool,
+) -> SaveOutcome {
+    if content.len() > MAX_EDIT_BYTES {
+        return SaveOutcome::IoError;
+    }
+    if !path.is_file() || !is_markdown(path) {
+        return SaveOutcome::NotFound;
+    }
+    let current_etag = etag_for_path(path);
+    if !force {
+        if let (Some(expected), Some(actual)) = (
+            base_etag.filter(|value| !value.is_empty()),
+            current_etag.as_deref(),
+        ) {
+            if expected != actual {
+                return SaveOutcome::Conflict {
+                    etag: actual.to_string(),
+                };
+            }
+        }
+    }
+    if let Ok(previous) = fs::read_to_string(path) {
+        if previous != content {
+            backup_note(&state.root, path, previous.as_bytes());
+        }
+    }
+    if write_note_atomic(path, content).is_err() {
+        return SaveOutcome::IoError;
+    }
+    invalidate_note_caches(state, path);
+    refresh_after_save(state, path);
+    SaveOutcome::Saved {
+        etag: etag_for_path(path).unwrap_or_default(),
+    }
+}
+
 fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, encoded_path: &str) {
     if request
         .body_length()
@@ -2552,41 +3578,35 @@ fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, enc
         );
         return;
     }
-    if fs::write(&path, content.as_bytes()).is_err() {
-        send_text(
+    let base_etag = request_header(&request, "x-vaultlite-if-match").map(str::to_string);
+    let force = request_header(&request, "x-vaultlite-force")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    match save_note_file(state, &path, &content, base_etag.as_deref(), force) {
+        SaveOutcome::Saved { etag } => send_text(
+            request,
+            200,
+            format!("{{\"ok\":true,\"etag\":{}}}", json_string(&etag)),
+            "application/json; charset=utf-8",
+        ),
+        SaveOutcome::Conflict { etag } => send_text_with_headers(
+            request,
+            409,
+            format!(
+                "{{\"ok\":false,\"error\":\"Note changed on disk since it was opened\",\"etag\":{}}}",
+                json_string(&etag)
+            ),
+            "application/json; charset=utf-8",
+            &[("X-VaultLite-Etag", etag.as_str())],
+        ),
+        SaveOutcome::NotFound => send_not_found(request),
+        SaveOutcome::IoError => send_text(
             request,
             500,
             "Unable to save note".into(),
             "text/plain; charset=utf-8",
-        );
-        return;
+        ),
     }
-    invalidate_note_caches(state, &path);
-    // Rebuild links/graph data in the background so backlinks and graphs
-    // reflect the edited note while readers keep being served.
-    if let Ok(mut guard) = state.backlinks.write() {
-        guard.ready = false;
-    }
-    let rebuild_state = Arc::clone(state);
-    thread::spawn(move || {
-        let (by_target, by_source) =
-            build_backlink_index(&rebuild_state.root, &rebuild_state.index);
-        if let Ok(mut guard) = rebuild_state.backlinks.write() {
-            *guard = BacklinkIndexState {
-                ready: true,
-                by_target,
-                by_source,
-                graph_json: OnceLock::new(),
-            };
-        }
-        eprintln!("Backlink index ready");
-    });
-    send_text(
-        request,
-        200,
-        "{\"ok\":true}".into(),
-        "application/json; charset=utf-8",
-    );
 }
 
 /// Local endpoints for actions that require filesystem or process access.
@@ -2701,9 +3721,10 @@ fn file_title(path: &Path) -> String {
 }
 
 fn send_page(request: tiny_http::Request, state: &AppState, title: &str, content: &str) {
+    let snapshot = state.snapshot();
     send_html(
         request,
-        page(title, content, &state.nav_html, &state.config_json),
+        page(title, content, &snapshot.nav_html, &state.config_json),
     );
 }
 
@@ -2738,14 +3759,54 @@ fn send_image_page(request: tiny_http::Request, state: &AppState, path: &Path) {
 }
 
 fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
-    let url = request.url().split('?').next().unwrap_or("/").to_string();
+    let raw_url = request.url().to_string();
+    let (url, query) = raw_url
+        .split_once('?')
+        .map(|(path, query)| (path.to_string(), query.to_string()))
+        .unwrap_or((raw_url, String::new()));
 
     if url.starts_with("/api/") {
         respond_api(request, state, &url);
         return;
     }
 
-    // Raw Markdown is used by the "Copy note" command.
+    if url == "/revision" {
+        let snapshot = state.snapshot();
+        send_text(
+            request,
+            200,
+            format!(
+                "{{\"revision\":{},\"ready\":{}}}",
+                snapshot.revision,
+                if snapshot.ready { "true" } else { "false" }
+            ),
+            "application/json; charset=utf-8",
+        );
+        return;
+    }
+
+    if url == "/search" {
+        let snapshot = state.snapshot();
+        if !snapshot.ready {
+            send_text(
+                request,
+                202,
+                "Preparing search index".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+        let query_text = parse_query_parameter(&query, "q").unwrap_or_default();
+        send_text(
+            request,
+            200,
+            search_snapshot_json(&state.root, &snapshot, &query_text),
+            "application/json; charset=utf-8",
+        );
+        return;
+    }
+
+    // Raw Markdown is used by the "Copy note" command and by edit mode.
     if let Some(encoded_path) = url.strip_prefix("/raw/") {
         let Some(path) =
             safe_join(&state.root, encoded_path).filter(|path| path.is_file() && is_markdown(path))
@@ -2754,7 +3815,16 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             return;
         };
         match fs::read_to_string(&path) {
-            Ok(source) => send_text(request, 200, source, "text/plain; charset=utf-8"),
+            Ok(source) => {
+                let etag = etag_for_path(&path).unwrap_or_default();
+                send_text_with_headers(
+                    request,
+                    200,
+                    source,
+                    "text/plain; charset=utf-8",
+                    &[("ETag", etag.as_str()), ("Cache-Control", "no-store")],
+                )
+            }
             Err(_) => send_error(request, 500, "Unable to read note"),
         }
         return;
@@ -2765,54 +3835,52 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             send_not_found(request);
             return;
         };
-        match state.backlinks.read() {
-            Ok(index) if !index.ready => send_text(
+        let snapshot = state.snapshot();
+        if !snapshot.ready {
+            send_text(
                 request,
                 202,
                 "<table class=\"link-relations\"><thead><tr><th>Backlinks</th><th>Outgoing links</th></tr></thead><tbody><tr><td class=\"muted\">Preparing index…</td><td class=\"muted\">Preparing index…</td></tr></tbody></table>".into(),
                 "text/html; charset=utf-8",
-            ),
-            Ok(index) => {
-                let file_index = index_of_path(&state.root, &state.index, &path);
-                let sources = file_index
-                    .and_then(|file_index| index.by_target.get(&file_index))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let outgoing = file_index
-                    .and_then(|file_index| index.by_source.get(&file_index))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                send_html(
-                    request,
-                    render_backlinks(&state.root, &state.index, sources, outgoing),
-                );
-            }
-            Err(_) => send_error(request, 500, "Unable to read backlink index"),
+            );
+            return;
         }
+        let file_index = index_of_path(&state.root, &snapshot.index, &path);
+        let sources = file_index
+            .and_then(|file_index| snapshot.by_target.get(&file_index))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let outgoing = file_index
+            .and_then(|file_index| snapshot.by_source.get(&file_index))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        send_html(
+            request,
+            render_backlinks(&state.root, &snapshot.index, sources, outgoing),
+        );
         return;
     }
 
     if url == "/graph-data" {
-        match state.backlinks.read() {
-            Ok(index) if !index.ready => send_text(
+        let snapshot = state.snapshot();
+        if !snapshot.ready {
+            send_text(
                 request,
                 202,
                 "Preparing graph".into(),
                 "text/plain; charset=utf-8",
-            ),
-            Ok(index) => {
-                let graph_json = index
-                    .graph_json
-                    .get_or_init(|| build_graph_json(&state.root, &state.index, &index.by_source));
-                send_shared_text(
-                    request,
-                    200,
-                    Arc::clone(graph_json),
-                    "application/json; charset=utf-8",
-                );
-            }
-            Err(_) => send_error(request, 500, "Unable to read graph index"),
+            );
+            return;
         }
+        let graph_json = snapshot
+            .graph_json
+            .get_or_init(|| build_graph_json(&state.root, &snapshot.index, &snapshot.by_source));
+        send_shared_text(
+            request,
+            200,
+            Arc::clone(graph_json),
+            "application/json; charset=utf-8",
+        );
         return;
     }
 
@@ -2823,25 +3891,28 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             send_not_found(request);
             return;
         };
-        match state.backlinks.read() {
-            Ok(index) if !index.ready => send_text(
+        let snapshot = state.snapshot();
+        if !snapshot.ready {
+            send_text(
                 request,
                 202,
                 "Preparing local graph".into(),
                 "text/plain; charset=utf-8",
-            ),
-            Ok(index) => {
-                let json = build_local_graph_json(
-                    &state.root,
-                    &state.index,
-                    &index.by_target,
-                    &index.by_source,
-                    &path,
-                );
-                send_text(request, 200, json, "application/json; charset=utf-8");
-            }
-            Err(_) => send_error(request, 500, "Unable to read graph index"),
+            );
+            return;
         }
+        let depth = parse_query_parameter(&query, "depth")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1);
+        let json = build_local_graph_json_depth(
+            &state.root,
+            &snapshot.index,
+            &snapshot.by_target,
+            &snapshot.by_source,
+            &path,
+            depth,
+        );
+        send_text(request, 200, json, "application/json; charset=utf-8");
         return;
     }
 
@@ -2865,6 +3936,11 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
     if let Some(fragment_route) = url.strip_prefix("/fragment/") {
         if fragment_route == "graph" {
             send_html(request, render_graph());
+            return;
+        }
+        if fragment_route == "nav" {
+            let snapshot = state.snapshot();
+            send_html(request, snapshot.nav_html.to_string());
             return;
         }
         let Some((kind, encoded_path)) = fragment_route.split_once('/') else {
@@ -3070,6 +4146,7 @@ fn run_cli() {
     let mut index: Option<PathBuf> = None;
     let mut port = 0u16;
     let mut allow_lan = false;
+    let mut open_browser = env::var_os("VAULTLITE_NO_OPEN").is_none();
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -3089,8 +4166,11 @@ fn run_cli() {
                 }
             }
             "--lan" => allow_lan = true,
+            "--no-open" => open_browser = false,
             "--help" | "-h" => {
-                println!("vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan]");
+                println!(
+                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--no-open]"
+                );
                 return;
             }
             _ => {
@@ -3118,36 +4198,8 @@ fn run_cli() {
         }
     }
 
-    let vault_index = VaultIndex::build(&root);
-    let nav_html = nav(&root, Path::new(""));
-    eprintln!("Indexed {} vault files", vault_index.files.len());
-    let token = session_token();
-    let config_json = UiConfig::load().to_json_with(&vault_name(&root), &token);
-    let state = Arc::new(AppState {
-        root: root.clone(),
-        index: vault_index,
-        nav_html,
-        index_page: index,
-        note_cache: Mutex::new(NoteCache::default()),
-        frontmatter_cache: Mutex::new(FrontmatterCache::default()),
-        backlinks: RwLock::new(BacklinkIndexState::default()),
-        config_json,
-        token,
-    });
-
-    // Build backlinks off the request path; note rendering stays responsive while
-    // this one-time index is prepared in the background.
-    let backlink_state = Arc::clone(&state);
-    thread::spawn(move || {
-        let (by_target, by_source) =
-            build_backlink_index(&backlink_state.root, &backlink_state.index);
-        if let Ok(mut guard) = backlink_state.backlinks.write() {
-            guard.by_target = by_target;
-            guard.by_source = by_source;
-            guard.ready = true;
-        }
-        eprintln!("Backlink index ready");
-    });
+    let state = build_app_state(root.clone(), index);
+    eprintln!("Indexed {} vault files", state.snapshot().index.files.len());
 
     let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan).unwrap_or_else(|error| {
         eprintln!("{error}");
@@ -3165,7 +4217,10 @@ fn run_cli() {
     if let Some(link) = &lan_link {
         println!("LAN link (device IP): {}", link);
     }
-    open_default_browser(&url);
+    let _ = io::stdout().flush();
+    if open_browser {
+        open_default_browser(&url);
+    }
 
     for request in server.incoming_requests() {
         let state = Arc::clone(&state);
@@ -3173,6 +4228,10 @@ fn run_cli() {
     }
 }
 
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(test)]
 struct RunningServer {
     url: String,
     lan_url: Option<String>,
@@ -3180,6 +4239,7 @@ struct RunningServer {
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(test)]
 impl RunningServer {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -3189,12 +4249,14 @@ impl RunningServer {
     }
 }
 
+#[cfg(test)]
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(test)]
 fn start_server_for_vault(
     vault: &Path,
     index_page: Option<&str>,
@@ -3227,31 +4289,9 @@ fn start_server_for_vault(
         None
     };
 
-    let vault_index = VaultIndex::build(&root);
-    let nav_html = nav(&root, Path::new(""));
-    let token = session_token();
-    let config_json = UiConfig::load().to_json_with(&vault_name(&root), &token);
-    let state = Arc::new(AppState {
-        root: root.clone(),
-        index: vault_index,
-        nav_html,
-        index_page: index,
-        note_cache: Mutex::new(NoteCache::default()),
-        frontmatter_cache: Mutex::new(FrontmatterCache::default()),
-        backlinks: RwLock::new(BacklinkIndexState::default()),
-        config_json,
-        token,
-    });
-    let backlink_state = Arc::clone(&state);
-    thread::spawn(move || {
-        let (by_target, by_source) =
-            build_backlink_index(&backlink_state.root, &backlink_state.index);
-        if let Ok(mut guard) = backlink_state.backlinks.write() {
-            guard.by_target = by_target;
-            guard.by_source = by_source;
-            guard.ready = true;
-        }
-    });
+    let token = "test-token".to_string();
+    let config_json = UiConfig::default().to_json_with(&vault_name(&root), &token);
+    let state = build_app_state_with_config(root.clone(), index, token, config_json);
 
     // Bind the requested port; zero lets the OS choose a free port.
     let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan)?;
@@ -3382,15 +4422,168 @@ impl LauncherPreferences {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+struct ChildServer {
+    child: process::Child,
+    url: String,
+    lan_url: Option<String>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.stdout_reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn extract_url_after(line: &str, marker: &str) -> Option<String> {
+    let marker_at = line.find(marker)?;
+    let rest = &line[marker_at + marker.len()..];
+    let url_at = rest.find("http://")?;
+    let url_rest = &rest[url_at..];
+    let end = url_rest
+        .find(|character: char| character.is_whitespace())
+        .unwrap_or(url_rest.len());
+    Some(url_rest[..end].to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+fn start_server_process(
+    vault: &Path,
+    index_page: Option<&str>,
+    allow_lan: bool,
+    port: u16,
+) -> Result<ChildServer, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Instant;
+
+    let executable =
+        env::current_exe().map_err(|error| format!("Cannot locate VaultLite: {error}"))?;
+    let mut command = process::Command::new(executable);
+    command.arg("--vault").arg(vault);
+    if let Some(page) = index_page.filter(|value| !value.trim().is_empty()) {
+        command.arg("--index").arg(page.trim());
+    }
+    command.arg("--port").arg(port.to_string());
+    if allow_lan {
+        command.arg("--lan");
+    }
+    command.arg("--no-open");
+    command.env("VAULTLITE_HEADLESS", "1");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Unable to start server process: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Server process stdout unavailable".to_string())?;
+    let stderr = child.stderr.take();
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_tail_clone = Arc::clone(&stderr_tail);
+    let stderr_reader = stderr.map(|stderr| {
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(mut tail) = stderr_tail_clone.lock() {
+                    if tail.len() < 4000 {
+                        tail.push_str(&line);
+                        tail.push('\n');
+                    }
+                }
+            }
+        })
+    });
+    let (sender, receiver) = mpsc::channel::<String>();
+    let stdout_reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if (line.contains("VaultLite serving") || line.contains("LAN link"))
+                && sender.send(line).is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut url: Option<String> = None;
+    let mut lan_url: Option<String> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(found) = extract_url_after(&line, "VaultLite serving") {
+                    url = Some(found);
+                } else if let Some(found) = extract_url_after(&line, "LAN link") {
+                    lan_url = Some(found);
+                }
+                if url.is_some() && (!allow_lan || lan_url.is_some()) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    if url.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_reader.join();
+        if let Some(reader) = stderr_reader {
+            let _ = reader.join();
+        }
+        let tail = stderr_tail
+            .lock()
+            .map(|guard| guard.trim().to_string())
+            .unwrap_or_default();
+        return Err(if tail.is_empty() {
+            "Server process did not report its local URL".into()
+        } else {
+            format!("Server failed to start: {tail}")
+        });
+    }
+    Ok(ChildServer {
+        child,
+        url: url.unwrap_or_default(),
+        lan_url,
+        stdout_reader: Some(stdout_reader),
+        stderr_reader,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 struct VaultLiteDesktop {
     vault: Option<PathBuf>,
     homepage: String,
     port: String,
     allow_lan: bool,
-    server: Option<RunningServer>,
+    server: Option<ChildServer>,
     status: String,
     preferences: LauncherPreferences,
 }
+#[cfg(not(target_os = "android"))]
 impl Default for VaultLiteDesktop {
     fn default() -> Self {
         let preferences = LauncherPreferences::load();
@@ -3555,7 +4748,7 @@ impl eframe::App for VaultLiteDesktop {
                             Ok(port) => {
                                 self.preferences.remember_vault(vault.clone());
                                 self.preferences.remember_homepage(self.homepage.clone());
-                                match start_server_for_vault(vault, Some(&self.homepage), self.allow_lan, port) {
+                                match start_server_process(vault, Some(&self.homepage), self.allow_lan, port) {
                                     Ok(server) => {
                                         open_default_browser(&server.url);
                                         self.status = match &server.lan_url {
@@ -3626,7 +4819,9 @@ fn main() {
     // original terminal workflow available for scripts and power users.
     if env::args_os().len() > 1 {
         #[cfg(target_os = "windows")]
-        attach_cli_console();
+        if env::var_os("VAULTLITE_HEADLESS").is_none() {
+            attach_cli_console();
+        }
         run_cli();
     } else {
         #[cfg(not(target_os = "android"))]
@@ -4016,5 +5211,400 @@ mod page_tests {
         assert!(!html.contains("href=\"#b\""));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_vault(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vaultlite-{}-{}-{}",
+            name,
+            process::id(),
+            session_token()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn ready_test_state(root: &Path) -> Arc<AppState> {
+        let token = "test-token".to_string();
+        let config_json = UiConfig::default().to_json_with("Test", &token);
+        let state = empty_app_state(root.to_path_buf(), None, token, config_json);
+        assert!(rebuild_snapshot(&state, false, true));
+        state
+    }
+
+    #[test]
+    fn block_refs_nested_headings_and_setext_embeds_render() {
+        let root = temp_vault("blockrefs");
+        fs::write(
+            root.join("Target.md"),
+            "# Top\n\n## Outer\n\n### Inner\n\nInner **body**.\n\n## Next\n\nNext text.\n\nParagraph block. ^block-1\n\nTail text.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Ref.md"),
+            "[[Target#Outer#Inner]]\n\n![[Target#Outer#Inner]]\n\n[[Target#^block-1]]\n\n![[Target#^block-1]]\n",
+        )
+        .unwrap();
+        let index = VaultIndex::build(&root);
+        let target_source = fs::read_to_string(root.join("Target.md")).unwrap();
+        let target_html = render_note(
+            &root,
+            &index,
+            Path::new("Target.md"),
+            "Target",
+            &target_source,
+        );
+        assert!(target_html.contains("id=\"^block-1\""));
+        assert!(target_html.contains("Paragraph block."));
+        let ref_source = fs::read_to_string(root.join("Ref.md")).unwrap();
+        let ref_html = render_note(&root, &index, Path::new("Ref.md"), "Ref", &ref_source);
+        assert!(ref_html.contains("href=\"/note/Target%2Emd#inner\""));
+        assert!(ref_html.contains("href=\"/note/Target%2Emd#^block-1\""));
+        assert!(ref_html.contains("Inner <strong>body</strong>."));
+        assert!(ref_html.contains("Paragraph block."));
+        assert!(ref_html.contains("class=\"note-embed\""));
+        assert!(!ref_html.contains("Next text."));
+        assert!(!ref_html.contains("Tail text."));
+
+        let setext = "Setext Title\n============\n\nSetext body.\n\nOther\n=====\n\nOther body.\n";
+        fs::write(root.join("Setext.md"), setext).unwrap();
+        let index = VaultIndex::build(&root);
+        let html = render_note(&root, &index, Path::new("Setext.md"), "Setext", setext);
+        assert!(html.contains(">Setext Title</h1>"));
+        let section = extract_heading_section(setext, "Setext Title").unwrap();
+        assert!(section.contains("Setext body."));
+        assert!(!section.contains("Other body."));
+        let nested = extract_heading_section(
+            "# Root\n\n## One\n\n### Two\n\nTwo body.\n\n## Again\n\nAgain body.\n",
+            "Root#One#Two",
+        )
+        .unwrap();
+        assert!(nested.contains("Two body."));
+        assert!(!nested.contains("Again body."));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn highlights_comments_block_ids_and_pdf_fragments_work() {
+        let root = temp_vault("syntax");
+        fs::write(root.join("doc.pdf"), b"%PDF-1.4").unwrap();
+        let source = "==highlighted **text**== and %%hidden comment%% end\n\n`==code==`\n\n```\n%%keep%% ==keep==\n```\n\nPDF ![[doc.pdf#page=3]] and [[doc.pdf#page=2|Page 2]]\n\nLine ^my-block\n";
+        let index = VaultIndex::build(&root);
+        let html = render_note(&root, &index, Path::new("Note.md"), "Note", source);
+        assert!(html.contains("<mark>"));
+        assert!(html.contains("highlighted"));
+        assert!(!html.contains("hidden comment"));
+        assert!(html.contains("<code>==code==</code>"));
+        assert!(html.contains("%%keep%% ==keep=="));
+        assert!(html.contains("id=\"^my-block\""));
+        assert!(html.contains(
+            "<iframe class=\"pdf-embed\" src=\"/file/doc%2Epdf#page=3\" title=\"doc.pdf\""
+        ));
+        assert!(html.contains("href=\"/file/doc%2Epdf#page=2\""));
+        assert!(html.contains(">Page 2</a>"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_search_matches_case_insensitive_unicode_and_snippets() {
+        let root = temp_vault("search");
+        fs::write(root.join("Alpha.md"), "# Alpha\n\nThe needle is here.\n").unwrap();
+        fs::write(
+            root.join("Beta.md"),
+            "Another note with needle and needle again.\n",
+        )
+        .unwrap();
+        fs::write(root.join("Cafe.md"), "A note about café culture.\n").unwrap();
+        let state = ready_test_state(&root);
+        let snapshot = state.snapshot();
+        let json = search_snapshot_json(&root, &snapshot, "needle");
+        assert!(json.contains("\"path\":\"Alpha.md\""));
+        assert!(json.contains("\"path\":\"Beta.md\""));
+        assert!(!json.contains("Cafe.md"));
+        assert!(json.contains("needle"));
+        let unicode = search_snapshot_json(&root, &snapshot, "CAFÉ");
+        assert!(unicode.contains("Cafe.md"));
+        assert!(!unicode.contains("Alpha.md"));
+        let title = search_snapshot_json(&root, &snapshot, "alpha");
+        assert!(title.contains("\"title\":\"Alpha\""));
+        assert_eq!(
+            parse_query_parameter("q=hello+world&x=1", "q").as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            parse_query_parameter("q=needle%20here", "q").as_deref(),
+            Some("needle here")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_refresh_updates_links_search_and_revision() {
+        let root = temp_vault("refresh");
+        fs::write(root.join("A.md"), "[[B]] oldword\n").unwrap();
+        fs::write(root.join("B.md"), "# B\n").unwrap();
+        fs::write(root.join("C.md"), "# C\n").unwrap();
+        let state = ready_test_state(&root);
+        let initial = state.snapshot();
+        assert_eq!(initial.revision, 0);
+        assert_eq!(initial.search.len(), 3);
+        let a_index = index_of_path(&root, &initial.index, &root.join("A.md")).unwrap();
+        let b_index = index_of_path(&root, &initial.index, &root.join("B.md")).unwrap();
+        let c_index = index_of_path(&root, &initial.index, &root.join("C.md")).unwrap();
+        assert_eq!(initial.by_source.get(&a_index), Some(&vec![b_index]));
+
+        fs::write(root.join("A.md"), "[[C]] brand new word\n").unwrap();
+        assert!(rebuild_snapshot(&state, true, false));
+        let updated = state.snapshot();
+        assert_eq!(updated.revision, 1);
+        assert_eq!(updated.by_source.get(&a_index), Some(&vec![c_index]));
+        assert!(search_snapshot_json(&root, &updated, "brand").contains("A.md"));
+        assert!(!search_snapshot_json(&root, &updated, "oldword").contains("A.md"));
+        assert!(!rebuild_snapshot(&state, true, false));
+
+        fs::write(root.join("D.md"), "# D\n").unwrap();
+        assert!(rebuild_snapshot(&state, true, false));
+        let added = state.snapshot();
+        assert_eq!(added.revision, 2);
+        assert!(search_snapshot_json(&root, &added, "D").contains("D.md"));
+        assert!(added.nav_html.contains("data-path=\"d.md\""));
+
+        fs::remove_file(root.join("D.md")).unwrap();
+        assert!(rebuild_snapshot(&state, true, false));
+        let removed = state.snapshot();
+        assert_eq!(removed.revision, 3);
+        assert!(removed
+            .index
+            .files
+            .iter()
+            .all(|path| path.file_name() != Some(std::ffi::OsStr::new("D.md"))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_detects_conflicts_and_returns_new_etag() {
+        let root = temp_vault("save");
+        fs::write(root.join("Note.md"), "Original\n").unwrap();
+        let state = ready_test_state(&root);
+        let path = root.join("Note.md");
+        let initial_etag = etag_for_path(&path).unwrap();
+        fs::write(&path, "Changed elsewhere\n").unwrap();
+        let outcome = save_note_file(&state, &path, "My edit\n", Some(&initial_etag), false);
+        assert!(matches!(outcome, SaveOutcome::Conflict { .. }));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Changed elsewhere\n");
+
+        let outcome = save_note_file(&state, &path, "My edit\n", Some(&initial_etag), true);
+        let new_etag = match outcome {
+            SaveOutcome::Saved { etag } => etag,
+            _ => panic!("forced save failed"),
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), "My edit\n");
+        assert_ne!(new_etag, initial_etag);
+        assert!(matches!(
+            save_note_file(&state, &path, "Second\n", Some(&new_etag), false),
+            SaveOutcome::Saved { .. }
+        ));
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .contains("vaultlite-tmp")
+        }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_join_rejects_traversal_invalid_paths_and_symlink_escapes() {
+        let root = temp_vault("safejoin");
+        fs::write(root.join("Inside.md"), "ok").unwrap();
+        assert!(safe_join(&root, "Inside.md").is_some());
+        for bad in [
+            "../secret.txt",
+            "%2e%2e%2fsecret.txt",
+            "..%2F..%2Fetc%2Fpasswd",
+            "%2e%2e/%2e%2e/x",
+            "%FF",
+            "a%00b",
+            "%2Fetc%2Fpasswd",
+        ] {
+            assert!(safe_join(&root, bad).is_none(), "accepted {bad}");
+        }
+        let outside = temp_vault("outside");
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+            assert!(safe_join(&root, "link.txt").is_none());
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn local_graph_depth_expands_neighbors() {
+        let root = temp_vault("depth");
+        fs::write(root.join("A.md"), "[[B]]\n").unwrap();
+        fs::write(root.join("B.md"), "[[C]]\n").unwrap();
+        fs::write(root.join("C.md"), "[[D]]\n").unwrap();
+        fs::write(root.join("D.md"), "# end\n").unwrap();
+        let index = VaultIndex::build(&root);
+        let (by_target, by_source) = build_backlink_index(&root, &index);
+        let one = build_local_graph_json_depth(
+            &root,
+            &index,
+            &by_target,
+            &by_source,
+            &root.join("A.md"),
+            1,
+        );
+        assert!(one.contains("B.md"));
+        assert!(!one.contains("C.md"));
+        let two = build_local_graph_json_depth(
+            &root,
+            &index,
+            &by_target,
+            &by_source,
+            &root.join("A.md"),
+            2,
+        );
+        assert!(two.contains("B.md"));
+        assert!(two.contains("C.md"));
+        assert!(!two.contains("D.md"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn http_request(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, HashMap<String, String>, String) {
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if !body.is_empty() || method == "POST" {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, response_body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut parsed_headers = HashMap::new();
+        for line in head.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                parsed_headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        (status, parsed_headers, response_body.to_string())
+    }
+
+    #[test]
+    fn http_routes_serve_search_refresh_and_protect_editing_api() {
+        let root = temp_vault("http");
+        fs::write(root.join("Note.md"), "# Title\n\nneedle content\n").unwrap();
+        let server = start_server_for_vault(&root, None, false, 0).unwrap();
+        assert!(server.lan_url.is_none());
+        let port: u16 = server
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        for _ in 0..200 {
+            let (status, _, body) = http_request(port, "GET", "/revision", &[], "");
+            if status == 200 && body.contains("\"ready\":true") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let (status, _, body) = http_request(port, "GET", "/", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("<!doctype html>"));
+        let (status, _, body) = http_request(port, "GET", "/note/Note%2Emd", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("needle content"));
+        let (status, _, body) = http_request(port, "GET", "/fragment/note/Note%2Emd", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("needle content"));
+        assert!(!body.contains("<!doctype html>"));
+        let (status, _, body) = http_request(port, "GET", "/fragment/nav", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("data-path=\"note.md\""));
+        let (status, _, body) = http_request(port, "GET", "/search?q=needle", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"path\":\"Note.md\""));
+        let (status, headers, raw_source) = http_request(port, "GET", "/raw/Note%2Emd", &[], "");
+        assert_eq!(status, 200);
+        assert!(raw_source.contains("needle content"));
+        let etag = headers.get("etag").cloned().expect("raw note ETag");
+
+        let (status, _, _) = http_request(
+            port,
+            "POST",
+            "/api/note/Note%2Emd",
+            &[("Content-Type", "text/plain")],
+            "no token",
+        );
+        assert_eq!(status, 403);
+        let (status, _, _) = http_request(port, "GET", "/api/quit", &[], "");
+        assert_eq!(status, 405);
+        let (status, _, _) = http_request(port, "POST", "/api/quit", &[], "");
+        assert_eq!(status, 403);
+        let (status, _, body) = http_request(
+            port,
+            "POST",
+            "/api/note/Note%2Emd",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("X-VaultLite-If-Match", etag.as_str()),
+                ("Content-Type", "text/plain"),
+            ],
+            "# Title\n\nupdated content\n",
+        );
+        assert_eq!(status, 200, "save failed: {body}");
+        assert!(fs::read_to_string(root.join("Note.md"))
+            .unwrap()
+            .contains("updated content"));
+        let (status, _, body) = http_request(port, "GET", "/fragment/note/Note%2Emd", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("updated content"));
+        let (status, _, _) = http_request(
+            port,
+            "POST",
+            "/api/note/Note%2Emd",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("X-VaultLite-If-Match", etag.as_str()),
+            ],
+            "stale edit",
+        );
+        assert_eq!(status, 409);
+        assert!(fs::read_to_string(root.join("Note.md"))
+            .unwrap()
+            .contains("updated content"));
+        let (status, _, _) = http_request(port, "GET", "/note/..%2F..%2Fetc%2Fpasswd", &[], "");
+        assert_eq!(status, 404);
+        let (status, _, _) = http_request(port, "GET", "/note/Missing%2Emd", &[], "");
+        assert_eq!(status, 404);
+        drop(server);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -4,10 +4,10 @@
 
 The desktop launcher lets you choose a vault, optionally select a homepage note, and start or stop the local server. For scripts and headless workflows, VaultLite also provides a command-line mode.
 
-- **CLI memory usage:** less than `8 MB`
-- **Desktop launcher memory usage:** approximately `70 MB`
+- **CLI memory usage:** around `8 MB` for typical vaults; see [Benchmarks](#benchmarks) for large-vault tradeoffs
+- **Desktop launcher memory usage:** approximately `70 MB` for the eframe GUI process; the vault server runs as a separate lightweight child process
 - **Access:** local machine only by default (`127.0.0.1`); opt-in LAN mode (`--lan` or **Allow LAN access**) binds `0.0.0.0` and prints the LAN link
-- **Mode:** read-only by default, with optional raw Markdown edit mode
+- **Mode:** read-only by default, with optional raw Markdown edit mode, live refresh, and full-text note search
 
 ![VaultLite screenshot](https://github.com/user-attachments/assets/450f3c16-a64e-45bc-aee8-c884c14b8fd2)
 
@@ -38,6 +38,8 @@ The launcher includes the following controls:
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
 
+The desktop launcher starts the vault server as a separate child process (the same executable with CLI flags) and stops it when you press **Stop server** or close the launcher. This keeps vault parsing, caches, and file watching isolated from the GUI process.
+
 By default the server binds only to `127.0.0.1` and is not accessible from other devices on your LAN. If you enable **Allow LAN access (0.0.0.0)** or pass `--lan` on the CLI, VaultLite binds `0.0.0.0`, prints a warning, and shows the LAN link using this device's IP address (for example `http://192.168.1.25:8080/`). Anyone on that network can read the vault while LAN access is active, so only use it on trusted networks. Vault contents are never uploaded anywhere.
 
 ### Android APK
@@ -46,24 +48,28 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
-3. Enter the vault folder path, for example `/storage/emulated/0/Documents/Obsidian`, and tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
-4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server and loads it in the WebView.
+3. Tap **Pick…** to choose a folder from Android’s document picker (local-storage folders are resolved to their filesystem path), or enter the path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
+4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server and loads it in the WebView. **Open in browser** launches the same local URL in an external browser.
+5. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link and a **Share LAN link** button.
 
-The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher or native folder picker. Enable **Allow LAN access (0.0.0.0)** on the Android screen to start the server with `--lan` and show the LAN link using the device's IP address.
+The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher. Release builds can be signed by setting `VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`, `VAULTLITE_KEY_ALIAS`, and `VAULTLITE_KEY_PASSWORD` (the Release workflow accepts a base64-encoded keystore in the `VAULTLITE_KEYSTORE_BASE64` secret plus the other values as secrets). Without a keystore the workflow builds the debug APK.
 
 ## Features
 
 ### Notes and links
 
 - Renders CommonMark Markdown, including tables, strikethrough, task lists, and footnotes.
-- Supports Obsidian wiki links: `[[Note]]`, `[[folder/Note]]`, `[[Note|Alias]]`, heading links such as `[[Note#Heading]]` and `[[#Heading]]`, and normalized heading anchors (spaces/Unicode become matching slug ids).
+- Supports Obsidian wiki links: `[[Note]]`, `[[folder/Note]]`, `[[Note|Alias]]`, heading links such as `[[Note#Heading]]`, nested heading paths such as `[[Note#Parent#Child]]`, `[[#Heading]]`, and normalized heading anchors (spaces/Unicode become matching slug ids). Setext headings are supported too.
+- Supports block references: `[[Note#^block-id]]` links to `^block-id` markers and `![[Note#^block-id]]` embeds only that block.
+- Renders `==highlighted text==` as `<mark>` and hides `%%comments%%`, including multi-line comments, without touching fenced or inline code.
 - Resolves wiki links relative to the current note first, then relative to the vault. A case-insensitive filename fallback is also supported.
-- Opens `[[document.pdf]]` in a new browser tab. PDF responses are served inline so the browser's PDF viewer can display them.
+- Opens `[[document.pdf]]` in a new browser tab. PDF responses are served inline so the browser's PDF viewer can display them; `#page=` fragments are preserved.
+- Embeds PDFs with `![[document.pdf]]` or `![[document.pdf#page=3]]` using the browser's PDF viewer inline.
 - Resolves other local file links within the vault. Image links open in the VaultLite reading pane.
 - Supports Markdown image and file links relative to the current note, including destinations with spaces, angle-bracket destinations, and optional Markdown link titles.
 - Supports image embeds such as `![[image.png]]`, `![[image.png|Alt text]]`, and width hints such as `![[image.png|320]]`.
 - Resolves extensionless image embeds by attachment filename stem, including dotted titles such as `1.04) Wudu (Ablution)`.
-- Supports note embeds with `![[Note]]` and `![[Note.md]]`, plus heading-section embeds such as `![[Note#Heading]]` (only that section, including nested subheadings, is rendered). Embedded notes render inline as Markdown and include a control for opening the source note.
+- Supports note embeds with `![[Note]]` and `![[Note.md]]`, heading-section embeds such as `![[Note#Heading]]` (only that section, including nested subheadings, is rendered), nested heading embeds, and block embeds. Embedded notes render inline as Markdown and include a control for opening the source note.
 - Detects direct and indirect recursive note embeds and displays a **Recursive embed stopped** notice instead of entering an infinite loop. Depth and total-size limits protect against very large embed graphs.
 - Re-renders embedded notes on each request so edits to their source files appear immediately.
 
@@ -78,8 +84,9 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### Navigation and search
 
 - Provides a compact, nested file navigator with icons for folders, Markdown notes, Bases, canvases, images, and other files.
-- Uses fuzzy filename search by default, with typo tolerance, subsequence matching, and multi-word queries. Closer filename matches rank higher than folder-name matches.
-- Shows matching files in their folder hierarchy. Folder names are searchable, but filename matches receive higher priority.
+- Uses fuzzy filename search with typo tolerance, subsequence matching, and multi-word queries. Closer filename matches rank higher than folder-name matches, and matching files remain visible in their folder hierarchy.
+- Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel; press `Enter` to open the first match.
+- Watches the vault for external changes and refreshes the file tree, current view, backlinks, local graph, and search index automatically. Edits made outside VaultLite appear without restarting the server.
 - Includes a separate search field for headings in the current note.
 - Press `/` or `Ctrl+O` to focus file search. Press `Escape` to clear the active search.
 - Includes a right-hand table of contents (TOC) with expandable and collapsible sections. The current heading is highlighted while scrolling.
@@ -92,16 +99,19 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 - Opens an interactive vault link graph from the toolbar, the **Open graph view** command, or `Alt+G`.
 - Shows every indexed vault file as a node (notes, images, PDFs, canvases, Bases, and other attachments, including isolated files) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
-- Drawn on a single canvas with a spatial-grid force layout that stops once stable, pan/zoom around the cursor, draggable nodes, search highlighting, **Fit**, **Reheat**, and click-to-open-note navigation.
+- Drawn on a single canvas with a spatial-grid force layout that stops once stable; large graphs run layout in a Web Worker so the UI stays responsive. Supports pan/zoom around the cursor, draggable nodes, search highlighting, type/folder filters, an **Orphans** toggle, **Fit**, **Reheat**, and click-to-open-note navigation.
 - Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
-- Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its direct incoming/outgoing links (up to 80 neighbors) as a lightweight radial canvas with wheel zoom (up to 16×), drag-to-pan, **Fit**, hover labels, and click-to-open; the selection persists across views.
+- Includes a compact **Local graph** panel above the table of contents: toggle it from the sidebar button, the **Toggle local graph** command, or `Alt+Shift+G`. It shows the open note and its incoming/outgoing links (up to 80 neighbors) as a lightweight radial canvas with wheel zoom (up to 16×), drag-to-pan, **Fit**, hover labels, click-to-open, and a 1–3 hop depth selector; the selection and depth persist across views.
 
 ### Editing
 
 - Toggle edit mode from the pencil button in the right sidebar, the **Toggle edit mode** command, or `Alt+E`.
-- Opens the current Markdown note as raw text in the reading pane; **Save** writes it back to the vault, while **Cancel** restores the rendered view (and asks before discarding unsaved changes).
-- `Ctrl+S` / `Cmd+S` saves while editing; `Escape` cancels.
-- Saving refreshes the rendered note, frontmatter cache, backlinks, local graph, and full graph data automatically.
+- Opens the current Markdown note as raw text in the reading pane, with a formatting toolbar for headings, bold, italic, inline code, links, lists, and quotes (`Ctrl+B` / `Ctrl+I` also work).
+- **Save** writes atomically (temporary file + rename on Unix, preserving permissions; set `VAULTLITE_FSYNC_SAVES=1` to force an fsync before rename); **Cancel** restores the rendered view.
+- `Ctrl+S` / `Cmd+S` saves from anywhere while edit mode is active; `Escape` cancels. Navigating away, closing the tab, or exiting with unsaved edits asks for confirmation first.
+- Detects external modifications with an ETag from `/raw/`: if the file changed on disk, saving asks before overwriting the newer version.
+- Saves a backup of the previous content to the VaultLite config directory under `backups/` (overridable with `VAULTLITE_BACKUP_DIR`) before overwriting, keeping the newest 50 backups.
+- Saving refreshes the rendered note, frontmatter cache, backlinks, local graph, full graph data, navigator, and search index automatically.
 - Only existing Markdown files inside the vault can be edited; creating, renaming, or deleting files is not supported.
 
 ### Reading and layout
@@ -117,41 +127,40 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Performance and file handling
 
-- Indexes the vault once at startup for constant-time path, filename, and stem lookups.
-- Caches rendered notes in memory, bounded to approximately 8 MiB. Cached notes are refreshed when their file size or modification time changes.
+- Indexes the vault once at startup for constant-time path, filename, and stem lookups; files are scanned without per-file canonicalization syscalls.
+- Parses link targets and search text once per file into an incremental cache. Live refreshes only re-read changed or new Markdown files, then rebuild compact index maps.
+- Runs the backlink, graph, and search index build off the request path at startup and swaps a coherent snapshot atomically when ready.
+- Caches rendered notes in memory, bounded to approximately 8 MiB by default (`VAULTLITE_NOTE_CACHE_MB`), and parsed frontmatter to 1 MiB (`VAULTLITE_FRONTMATTER_CACHE_MB`). Cached entries refresh when their file size or modification time changes.
+- Polls file metadata for external changes (default 1000 ms, `VAULTLITE_WATCH_MS`) and exposes a lightweight `/revision` endpoint polled by the browser.
 - Serves images as raw bytes through a dedicated `/asset/` endpoint for embeds and standalone image previews. Legacy `/file/` image URLs remain compatible.
 - Adds browser cache headers to images and other static files.
 - Redirects previously generated `127.0.0.1:<port>/file/...` links into the current viewer. `.md` files are always rendered as notes.
 
 ## Benchmarks
 
-Measured on 2026-12-19 with a release build (`cargo build --release --locked`, Rust 1.87.0) on Linux 5.15 x86_64, Intel Core i5-4210U, using a synthetic vault of 762 files: 600 Markdown notes, 100 project notes, 10 embed-heavy notes, 50 synthetic PNG attachments, one 200-row `.base` table, and one canvas. Requests used one persistent HTTP/1.1 connection to `127.0.0.1` from a Python standard-library client.
+Measured on 2026-12-21 with release builds (`cargo build --release --locked`, Rust 1.87.0) on Linux x86_64, comparing the previous `v1.0.2` binary with this branch. The main synthetic vault has 762 files: 600 Markdown notes, 100 project notes, 10 embed-heavy notes, 50 small PNGs, one 200-row `.base` table, and one canvas. Requests used one persistent HTTP/1.1 connection to `127.0.0.1` from a Python standard-library client; timings vary with machine load.
 
-| Request | Median | p95 |
+| Operation | v1.0.2 | This branch |
 | --- | ---: | ---: |
-| Warm note fragment (`/fragment/note/...`) | 0.38 ms | 0.48 ms |
-| Cold note fragment | 0.64 ms | 0.75 ms |
-| Warm full note page (`/note/...`) | 0.99 ms | 1.23 ms |
-| Cold full note page | 1.58 ms | 2.05 ms |
-| Embedded note fragment | 0.97 ms | 1.06 ms |
-| Embedded note full page | 1.57 ms | 1.88 ms |
-| Bases fragment | 1.59 ms | 1.70 ms |
-| Bases full page | 2.37 ms | 2.60 ms |
-| Image asset (`/asset/...`) | 0.40 ms | 0.58 ms |
-| Backlinks (`/backlinks/...`) | 0.33 ms | 0.35 ms |
+| Startup to serving | 68–71 ms | 13 ms (≈5× faster) |
+| Backlink index ready | 93–96 ms | 47–50 ms (≈2× faster) |
+| Warm note fragment (`/fragment/note/...`) | 0.46–0.56 ms | 0.46–0.54 ms |
+| Warm full note page (`/note/...`) | 1.9–2.2 ms | 2.1–2.6 ms |
+| Embedded note fragment | 1.4–1.5 ms | 1.4–1.7 ms |
+| Bases fragment | 1.8–2.0 ms | 1.8–2.1 ms |
+| Image asset (`/asset/...`) | 0.53 ms | 0.54–0.65 ms |
+| Backlinks (`/backlinks/...`) | 0.46–0.52 ms | 0.44–0.55 ms |
+| Graph data (`/graph-data`) | 0.54–0.80 ms | 0.56–0.69 ms |
+| Full-text search (`/search?q=...`) | — (not available) | 0.8–1.3 ms |
+| Edit save until note and backlinks visible | 21–28 ms | 11–20 ms |
+| CLI RSS, 762-file vault | 7.2–7.5 MB | 8.1–8.2 MB |
+| CLI RSS, 10,000-file vault | 16.1–16.2 MB | 23.7 MB |
+| 10,000-file vault: startup to serving | 0.85–2.0 s | 0.13–0.25 s (≈6–8× faster) |
+| 10,000-file vault: index ready | 4.5–5.9 s | 0.6–0.75 s (≈6× faster) |
 
-Startup and memory for the same release build:
+Startup and memory were measured from the printed URL and Linux `/proc/<pid>/status` `VmRSS` after the index was ready. The extra memory on large vaults is the in-memory search/parsed-note cache required for incremental refresh and full-text search (only Markdown note bodies are indexed; non-Markdown attachments are not). Rendered-note and frontmatter caches remain separately configurable with `VAULTLITE_NOTE_CACHE_MB` and `VAULTLITE_FRONTMATTER_CACHE_MB`.
 
-| Metric | Result |
-| --- | ---: |
-| Startup to serving | 39.7 ms |
-| First page response after launch | 42.6 ms |
-| Backlink index ready | 43.4 ms |
-| CLI RSS, 1-file vault | 6.0 MiB |
-| CLI RSS, 762-file vault | 6.8 MiB |
-| CLI RSS, 10,000-file vault | 15.8 MiB |
-
-Latency covers localhost request/response with no artificial network delay; actual browser rendering and network transfer are separate. Memory is Linux `/proc/<pid>/status` `VmRSS` after the vault and backlink index were ready.
+A literal “100× faster everywhere” is not physically achievable for the interactive paths: localhost responses are already 0.4–2 ms, and a 100× reduction would be a few microseconds, below HTTP and filesystem syscall overhead. The work focused on the operations that actually scaled badly: startup/indexing (5–8× faster via one-pass scanning and cached parsing), save-to-index round trips (incremental single-file refresh), full-text search (new, about 1 ms via an in-memory index), and large-vault graph layout (moved off the main thread into a Web Worker). Hot note rendering, embeds, Bases, and assets remain in the same sub-millisecond-to-few-millisecond range.
 
 ## Command palette and keyboard shortcuts
 
@@ -237,7 +246,22 @@ vaultlite --vault /path/to/vault
 | `--index <path>` | Optional homepage note path relative to the vault, such as `Home.md`. |
 | `--port <port>` | Use a fixed port, for example `8080`. The default `0` selects an available local port. |
 | `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
+| `--no-open` | Do not launch the default browser automatically (also controlled by `VAULTLITE_NO_OPEN=1`). Used by the desktop launcher's child server process. |
 | `--help` | Display command-line usage. |
+
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `VAULTLITE_CONFIG_DIR` | Override the VaultLite configuration directory (also where default backups are stored). |
+| `VAULTLITE_COMMANDS_FILE` | Load command shortcuts from a specific file instead of `commands.conf`. |
+| `VAULTLITE_NOTE_CACHE_MB` | Rendered-note cache limit in MiB (default `8`; `0` disables the cache). |
+| `VAULTLITE_FRONTMATTER_CACHE_MB` | Frontmatter cache limit in MiB (default `1`; `0` disables the cache). |
+| `VAULTLITE_WATCH_MS` | File-watch polling interval in milliseconds (minimum `100`, default `1000`). |
+| `VAULTLITE_BACKUP_DIR` | Directory for pre-save note backups (default: `<config dir>/backups`). |
+| `VAULTLITE_FSYNC_SAVES` | Set to any value to fsync the temporary file before the atomic rename on save (durable against power loss, slower on some filesystems). |
+| `VAULTLITE_NO_OPEN` | Set to skip automatic browser launch. |
+| `VAULTLITE_HEADLESS` | Internal flag used by the desktop launcher so its child server does not attach a console on Windows. |
 
 Running `vaultlite` without arguments opens the desktop launcher.
 
@@ -262,6 +286,19 @@ On Debian or Ubuntu, install the required packages:
 sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
 ```
+
+### Browser tests
+
+The repository includes a Playwright regression suite (`tests/browser.mjs`) covering full-text search, editing (toolbar, save, conflict confirmation, `Ctrl+S`, dirty-navigation guard), live refresh, graph filters, local graph depth, media backlinks, mobile drawers, and accessibility names. It is run by CI against the debug binary:
+
+```sh
+cargo build --locked
+npm install
+npx playwright install chromium
+VAULTLITE_BIN=target/debug/vaultlite npm test
+```
+
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an existing Chromium binary.
 
 ### Android build
 
@@ -342,10 +379,12 @@ VaultLite is designed to be a lightweight local viewer, not a complete Obsidian 
 - Obsidian plugins
 - Dataview
 - Full Obsidian Bases expression evaluation, including filters, formulas, grouping, and sorting
-- Advanced graph controls such as filters, groups, and force-tuning sliders
-- Live reload
+- Graph groups/color rules and force-tuning sliders (type/folder/orphan filters and local-graph depth are supported)
+- Tag pages/tag panes and clickable `#tag` links
+- LaTeX math typesetting and Mermaid diagram rendering (code blocks are shown as code)
+- OS-event filesystem watching (changes are detected by polling metadata; default interval 1 second)
 
-The vault directory index is built at startup. Restart VaultLite after adding or renaming files so the navigator and link index can be refreshed.
+Live refresh updates the navigator, search index, backlinks, and current view after external file edits or new files. Renames and deletions are picked up by the same refresh cycle; the editor warns if its note changed on disk.
 
 ## Architecture
 
@@ -360,6 +399,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details about the server, rendering p
 - Optional `eframe` integrations, including the Wayland renderer, web screen reader, and persistence, are disabled.
 - Release builds strip symbols and use thin LTO with a single codegen unit to reduce executable size.
 - The unused direct URL, IDNA, and image dependencies have been removed.
+- Playwright is a development-only dependency for `tests/browser.mjs`; the application itself has no JavaScript runtime dependencies.
 - `.cargo/config.toml` asks Cargo to prefer dependency versions compatible with the package MSRV when resolving a fresh lockfile. CI builds with the pinned Rust 1.87.0 toolchain.
 - On Windows, the launcher uses the GUI subsystem for normal startup while preserving console diagnostics for CLI use.
 

@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
@@ -36,6 +37,7 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final int STORAGE_REQUEST = 1001;
+    private static final int FOLDER_PICK_REQUEST = 1002;
     private static final Pattern LOCAL_URL =
             Pattern.compile("http://127\\.0\\.0\\.1:\\d+/");
     private static final Pattern LAN_URL =
@@ -44,12 +46,19 @@ public class MainActivity extends Activity {
     private EditText vaultPathInput;
     private EditText portInput;
     private Button openButton;
+    private Button pickFolderButton;
+    private Button browserButton;
+    private Button shareButton;
     private CheckBox lanCheckBox;
     private TextView lanWarningView;
     private TextView statusView;
     private WebView webView;
     private SharedPreferences preferences;
     private volatile Process serverProcess;
+    private String lastLocalUrl;
+    private String lastLanUrl;
+    private String activeVaultPath;
+    private int activePort;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,8 +84,15 @@ public class MainActivity extends Activity {
         openButton.setText("Open vault");
         openButton.setOnClickListener(view -> openVault());
 
+        pickFolderButton = new Button(this);
+        pickFolderButton.setText("Pick…");
+        pickFolderButton.setContentDescription("Pick vault folder");
+        pickFolderButton.setOnClickListener(view -> pickFolder());
+
         toolbar.addView(vaultPathInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        toolbar.addView(pickFolderButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         toolbar.addView(openButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -95,6 +111,20 @@ public class MainActivity extends Activity {
         portRow.addView(portLabel);
         portRow.addView(portInput, new LinearLayout.LayoutParams(
                 dp(96), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setPadding(padding, 0, padding, padding);
+        browserButton = new Button(this);
+        browserButton.setText("Open in browser");
+        browserButton.setEnabled(false);
+        browserButton.setOnClickListener(view -> openInBrowser());
+        shareButton = new Button(this);
+        shareButton.setText("Share LAN link");
+        shareButton.setVisibility(View.GONE);
+        shareButton.setOnClickListener(view -> shareLanLink());
+        actionsRow.addView(browserButton);
+        actionsRow.addView(shareButton);
 
         lanCheckBox = new CheckBox(this);
         lanCheckBox.setText("Allow LAN access (0.0.0.0)");
@@ -138,12 +168,32 @@ public class MainActivity extends Activity {
 
         root.addView(toolbar);
         root.addView(portRow);
+        root.addView(actionsRow);
         root.addView(lanCheckBox);
         root.addView(lanWarningView);
         root.addView(statusView);
         root.addView(webView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+        if (savedInstanceState != null && savedInstanceState.getBoolean("serving", false)) {
+            String savedPath = savedInstanceState.getString("vault", "");
+            int savedPort = savedInstanceState.getInt("port", 0);
+            if (!savedPath.isEmpty()) {
+                vaultPathInput.setText(savedPath);
+                portInput.setText(String.valueOf(savedPort));
+                startVault(savedPath, savedPort);
+            }
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("serving", serverProcess != null);
+        outState.putString("vault", activeVaultPath != null
+                ? activeVaultPath
+                : vaultPathInput.getText().toString().trim());
+        outState.putInt("port", activePort);
     }
 
     private int dp(int value) {
@@ -166,6 +216,67 @@ public class MainActivity extends Activity {
             // No browser installed for external links.
         }
         return true;
+    }
+
+    private void pickFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, FOLDER_PICK_REQUEST);
+        } catch (ActivityNotFoundException ignored) {
+            statusView.setText("Folder picker is unavailable on this device; enter the path manually.");
+        }
+    }
+
+    private String treeUriToPath(Uri uri) {
+        try {
+            if (!"com.android.externalstorage.documents".equals(uri.getAuthority())) return null;
+            String documentId = DocumentsContract.getTreeDocumentId(uri);
+            String[] parts = documentId.split(":", 2);
+            if (parts.length != 2) return null;
+            File base;
+            if ("primary".equalsIgnoreCase(parts[0])) {
+                base = Environment.getExternalStorageDirectory();
+            } else {
+                base = new File("/storage", parts[0]);
+            }
+            if (!base.isDirectory()) return null;
+            File folder = parts[1].isEmpty() ? base : new File(base, parts[1]);
+            return folder.isDirectory() ? folder.getAbsolutePath() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != FOLDER_PICK_REQUEST || resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        String path = uri == null ? null : treeUriToPath(uri);
+        if (path == null) {
+            statusView.setText("That folder is not on local storage; enter the path manually.");
+            return;
+        }
+        vaultPathInput.setText(path);
+        openVault();
+    }
+
+    private void openInBrowser() {
+        if (lastLocalUrl == null) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(lastLocalUrl)));
+        } catch (ActivityNotFoundException ignored) {
+            statusView.setText("No browser is installed.");
+        }
+    }
+
+    private void shareLanLink() {
+        if (lastLanUrl == null) return;
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_TEXT, "VaultLite: " + lastLanUrl);
+        startActivity(Intent.createChooser(share, "Share LAN link"));
     }
 
     private void openVault() {
@@ -209,11 +320,17 @@ public class MainActivity extends Activity {
     }
 
     private void startVault(String path, int port) {
+        activeVaultPath = path;
+        activePort = port;
         preferences.edit()
                 .putString("vault", path)
                 .putString("port", String.valueOf(port))
                 .apply();
         setControlsEnabled(false);
+        lastLocalUrl = null;
+        lastLanUrl = null;
+        browserButton.setEnabled(false);
+        shareButton.setVisibility(View.GONE);
         statusView.setText("Starting VaultLite server…");
         final boolean allowLan = lanCheckBox.isChecked();
         new Thread(() -> startServer(path, allowLan, port), "vaultlite-launcher").start();
@@ -221,8 +338,11 @@ public class MainActivity extends Activity {
 
     private void setControlsEnabled(boolean enabled) {
         openButton.setEnabled(enabled);
+        pickFolderButton.setEnabled(enabled);
+        vaultPathInput.setEnabled(enabled);
         portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);
+        if (!enabled) browserButton.setEnabled(false);
     }
 
     private boolean needsStoragePermission(String path) {
@@ -323,6 +443,8 @@ public class MainActivity extends Activity {
                         final String lanUrl = lanMatcher.group();
                         runOnUiThread(() -> {
                             if (serverProcess == process) {
+                                lastLanUrl = lanUrl;
+                                shareButton.setVisibility(View.VISIBLE);
                                 statusView.setText("Serving " + vaultPath + "\nLAN link: " + lanUrl);
                             }
                         });
@@ -333,6 +455,8 @@ public class MainActivity extends Activity {
                     final String url = matcher.group();
                     runOnUiThread(() -> {
                         if (serverProcess == process) {
+                            lastLocalUrl = url;
+                            browserButton.setEnabled(true);
                             statusView.setText("Serving " + vaultPath);
                             webView.loadUrl(url);
                             setControlsEnabled(true);
@@ -347,6 +471,10 @@ public class MainActivity extends Activity {
                         ? "exit " + exitCode
                         : "exit " + exitCode + ": " + tail.toString().trim();
                 runOnUiThread(() -> {
+                    lastLocalUrl = null;
+                    lastLanUrl = null;
+                    browserButton.setEnabled(false);
+                    shareButton.setVisibility(View.GONE);
                     statusView.setText("VaultLite server stopped (" + detail + ")");
                     setControlsEnabled(true);
                 });

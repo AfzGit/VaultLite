@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const require = createRequire(import.meta.url);
+let playwright;
+try {
+  playwright = require('playwright');
+} catch (_) {
+  playwright = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+}
+const { chromium } = playwright;
+
+function resolveBinary() {
+  if (process.env.VAULTLITE_BIN) return path.resolve(process.env.VAULTLITE_BIN);
+  for (const candidate of ['target/debug/vaultlite', 'target/release/vaultlite']) {
+    if (existsSync(candidate)) return path.resolve(candidate);
+  }
+  throw new Error('VaultLite binary not found; run cargo build first');
+}
+
+const base = await mkdtemp(path.join(tmpdir(), 'vaultlite-browser-'));
+const vault = path.join(base, 'vault');
+const configDir = path.join(base, 'config');
+const backupsDir = path.join(base, 'backups');
+await mkdir(vault, { recursive: true });
+await mkdir(path.join(vault, 'Folder'), { recursive: true });
+await mkdir(configDir, { recursive: true });
+const homePath = path.join(vault, 'Home.md');
+const targetPath = path.join(vault, 'Target.md');
+await writeFile(homePath, '# Home\n\nWelcome to the **vault** with token xylophone.\n\n[[Target]]\n');
+await writeFile(targetPath, '# Target\n\n## Part\n\nTarget body with [[Home]].\n\nBlock text. ^block-1\n');
+await writeFile(path.join(vault, 'Other.md'), '# Other\n\nAnother note here.\n');
+await writeFile(path.join(vault, 'Folder', 'Deep.md'), '# Deep\n\nNested folder note.\n');
+await writeFile(path.join(vault, 'Media.md'), '# Media\n\n![[photo.png]]\n');
+await writeFile(
+  path.join(vault, 'photo.png'),
+  Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nG0AAAAASUVORK5CYII=', 'base64'),
+);
+
+const server = spawn(resolveBinary(), ['--vault', vault, '--port', '0', '--no-open'], {
+  env: {
+    ...process.env,
+    VAULTLITE_COMMANDS_FILE: path.join(configDir, 'commands.conf'),
+    VAULTLITE_CONFIG_DIR: configDir,
+    VAULTLITE_BACKUP_DIR: backupsDir,
+    VAULTLITE_WATCH_MS: '150',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let serverUrl = null;
+let serverLog = '';
+server.stdout.on('data', chunk => {
+  const match = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+\//);
+  if (match) serverUrl = match[0];
+});
+server.stderr.on('data', chunk => { serverLog += chunk.toString(); });
+
+const browser = await chromium.launch({
+  headless: true,
+  executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+  args: ['--no-sandbox'],
+});
+
+try {
+  const deadline = Date.now() + 15000;
+  while (!serverUrl && Date.now() < deadline) {
+    if (server.status !== null) throw new Error('server exited early: ' + serverLog);
+    await sleep(40);
+  }
+  if (!serverUrl) throw new Error('server did not print its URL: ' + serverLog);
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(String(error)));
+
+  await page.goto(serverUrl + 'note/Other%2Emd');
+  await page.waitForSelector('.note-title');
+  assert.equal(await page.locator('.note-title').innerText(), 'Other');
+  assert(await page.locator('aside[aria-label="Table of contents"]').isVisible());
+  assert(await page.locator('#show-right-sidebar').isVisible());
+  const unnamedButtons = await page.evaluate(() => Array.from(document.querySelectorAll('button'))
+    .filter(button => button.offsetParent !== null && !(button.getAttribute('aria-label') || button.title || button.textContent.trim()))
+    .map(button => button.outerHTML.slice(0, 120)));
+  assert.deepEqual(unnamedButtons, [], 'all visible buttons need an accessible name');
+
+  // Full-text search returns snippets, highlights, and navigates.
+  await page.fill('#vault-search', 'xylophone');
+  await page.waitForSelector('#content-search-results .search-result');
+  const firstResult = page.locator('#content-search-results .search-result').first();
+  assert((await firstResult.innerText()).includes('Home'));
+  assert((await firstResult.locator('mark').count()) > 0);
+  await firstResult.click();
+  await page.waitForFunction(() => location.pathname.includes('Home'));
+  await page.waitForFunction(() => document.querySelector('.layout > main > article')?.textContent.includes('xylophone'));
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+
+  // Edit mode: formatting toolbar, atomic save, and conflict confirmation.
+  await page.click('[data-edit-mode-toggle]');
+  await page.waitForSelector('#note-editor-textarea');
+  await page.evaluate(() => {
+    const textarea = document.getElementById('note-editor-textarea');
+    textarea.focus();
+    textarea.setSelectionRange(0, 0);
+  });
+  await page.click('.note-editor-format[title^="Heading"]');
+  assert((await page.inputValue('#note-editor-textarea')).startsWith('## '));
+  await page.fill('#note-editor-textarea', '# Saved title\n\nSaved body with [[Target]].\n');
+  await writeFile(homePath, '# External\n\nExternal change.\n');
+  const conflictDialog = page.waitForEvent('dialog').then(async dialog => {
+    assert.equal(dialog.type(), 'confirm');
+    await dialog.accept();
+  });
+  await page.click('.note-editor-button.primary');
+  await conflictDialog;
+  await page.waitForSelector('#note-editor', { state: 'detached' });
+  await page.waitForFunction(() => document.querySelector('.layout > main > article')?.textContent.includes('Saved body'));
+  assert((await readFile(homePath, 'utf8')).includes('Saved body with [[Target]].'));
+
+  // Ctrl+S works when focus leaves the textarea.
+  await page.click('[data-edit-mode-toggle]');
+  await page.waitForSelector('#note-editor-textarea');
+  await page.fill('#note-editor-textarea', '# Shortcut save\n\nSaved with Ctrl+S.\n');
+  await page.locator('.note-editor-status').click();
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#note-editor', { state: 'detached' });
+  assert((await readFile(homePath, 'utf8')).includes('Saved with Ctrl+S.'));
+
+  // Unsaved edits guard in-page navigation.
+  await page.click('[data-edit-mode-toggle]');
+  await page.waitForSelector('#note-editor-textarea');
+  await page.fill('#note-editor-textarea', '# Unsaved\n');
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.locator('#vault-tree a.file[href*="Other"]').click();
+  await sleep(150);
+  assert(await page.locator('#note-editor-textarea').isVisible(), 'dismissed navigation guard should keep editor open');
+  assert((await page.evaluate(() => location.pathname)).includes('Home'));
+  const acceptDialog = page.waitForEvent('dialog').then(dialog => dialog.accept());
+  await page.locator('#vault-tree a.file[href*="Other"]').click();
+  await acceptDialog;
+  await page.waitForSelector('#note-editor', { state: 'detached' });
+  await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'Other');
+
+  // Block reference link and anchor exist, and external live changes refresh.
+  await writeFile(targetPath, '# Target\n\nUpdated externally zzz with [[Other]].\n\nBlock text. ^block-1\n');
+  await page.goto(serverUrl + 'note/Target%2Emd');
+  await page.waitForFunction(() => document.querySelector('.layout > main > article')?.textContent.includes('Updated externally zzz'));
+  await writeFile(targetPath, '# Target\n\nUpdated externally again with [[Other]].\n\nBlock text. ^block-1\n');
+  await page.waitForFunction(() => document.querySelector('.layout > main > article')?.textContent.includes('Updated externally again'), null, { timeout: 7000 });
+  await writeFile(path.join(vault, 'MadeLater.md'), '# Made later\n\nFresh file.\n');
+  await page.waitForSelector('#vault-tree a.file[href*="MadeLater"]', { timeout: 7000 });
+
+  // Graph filters and local graph depth controls.
+  await page.click('#open-graph');
+  await page.waitForSelector('#graph-host[data-graph-state="ready"]');
+  assert.equal(await page.locator('.graph-select').count(), 2);
+  await page.selectOption('.graph-select[aria-label="Filter graph by file type"]', 'notes');
+  await page.click('.graph-button[title="Show only unlinked files"]');
+  assert.equal(await page.locator('.graph-button[title="Show only unlinked files"]').getAttribute('aria-pressed'), 'true');
+  await page.goto(serverUrl + 'note/Target%2Emd');
+  await page.waitForSelector('[data-local-graph-toggle]');
+  await page.click('[data-local-graph-toggle]');
+  await page.waitForSelector('.local-graph-panel .local-graph-depth');
+  await page.selectOption('.local-graph-depth', '2');
+  await page.waitForSelector('.local-graph-body canvas');
+
+  // Image view hydrates backlinks.
+  await page.goto(serverUrl + 'image/photo%2Epng');
+  await page.waitForFunction(() => document.getElementById('backlinks')?.textContent.includes('Media'));
+
+  // Mobile drawers and backdrops.
+  const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mobile = await mobileContext.newPage();
+  mobile.on('pageerror', error => errors.push(String(error)));
+  await mobile.goto(serverUrl + 'note/Home%2Emd');
+  await mobile.waitForSelector('.note-title');
+  assert.equal(await mobile.evaluate(() => document.documentElement.dataset.navHidden), 'true');
+  await mobile.click('#show-sidebar');
+  await mobile.waitForSelector('body.nav-drawer-open');
+  assert(await mobile.locator('#nav-backdrop').isVisible());
+  await mobile.mouse.click(380, 400);
+  await mobile.waitForFunction(() => !document.body.classList.contains('nav-drawer-open'));
+  await mobile.click('#show-right-sidebar');
+  await mobile.waitForSelector('body.toc-drawer-open');
+  await mobile.mouse.click(10, 400);
+  await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
+  await mobileContext.close();
+
+  assert.deepEqual(errors, [], 'no uncaught page errors');
+  console.log('Browser tests passed.');
+} finally {
+  await browser.close();
+  server.kill();
+  await sleep(150);
+  await rm(base, { recursive: true, force: true });
+}

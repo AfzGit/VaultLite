@@ -113,6 +113,7 @@
 
   const exitApp = async () => {
     if (!window.confirm('Exit VaultLite and stop the local server?')) return;
+    if (editDirty() && !window.confirm('Discard unsaved changes and exit?')) return;
     try {
       await apiPost('/api/quit');
     } catch (_) { /* the server may stop before the response is read */ }
@@ -271,14 +272,9 @@
 
   /* File tree: compact, persisted folders, fuzzy filter --------------------- */
 
-  const folders = Array.from(tree.querySelectorAll('details.folder'));
-  const folderState = store.json('folder-state', {});
-  folders.forEach(folder => {
-    if (Object.prototype.hasOwnProperty.call(folderState, folder.dataset.path)) {
-      folder.open = !!folderState[folder.dataset.path];
-    }
-    folder.addEventListener('toggle', saveFolderState);
-  });
+  let folders = [];
+  const fileLinkByPath = new Map();
+  let activeFileLink = null;
   function saveFolderState() {
     const state = {};
     folders.forEach(folder => { state[folder.dataset.path] = folder.open; });
@@ -370,7 +366,6 @@
     return total;
   };
 
-  const fileLinkByPath = new Map();
   const indexTreeOrder = container => {
     Array.from(container.children).forEach((child, index) => {
       child._vaultOrder = index;
@@ -380,17 +375,6 @@
       }
     });
   };
-  indexTreeOrder(tree);
-  tree.querySelectorAll('a.file').forEach(node => {
-    node._vaultName = normalizeSearchText(node.dataset.name);
-    node._vaultPath = normalizeSearchText(node.dataset.path);
-    node._vaultNameWords = searchWords(node._vaultName);
-    node._vaultPathWords = searchWords(node._vaultPath);
-    let path = new URL(node.href, location.href).pathname;
-    if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) path = path.replace(/^\/file\//, '/note/');
-    fileLinkByPath.set(path, node);
-  });
-  let activeFileLink = null;
   const syncActiveFile = () => {
     if (activeFileLink) activeFileLink.classList.remove('active');
     let current = location.pathname;
@@ -441,16 +425,168 @@
     Array.from(tree.children).forEach(node => scoreNode(node, query, tokens));
     sortChildren(tree, !!query);
   };
+
+  /* Full-text note search. The server keeps an incrementally refreshed plain
+     text index so queries only scan memory; filename fuzzy matching still runs
+     locally in the tree at the same time. */
+
+  const contentSearchPanel = document.getElementById('content-search-results');
+  let contentSearchToken = 0;
+  let contentSearchTimer = 0;
+  let contentSearchResults = [];
+  const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const appendHighlighted = (parent, text, tokens) => {
+    if (!tokens.length) {
+      parent.append(document.createTextNode(text));
+      return;
+    }
+    const pattern = new RegExp('(' + tokens.slice().sort((a, b) => b.length - a.length).map(escapeRegExp).join('|') + ')', 'giu');
+    let last = 0;
+    let match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+      const mark = document.createElement('mark');
+      mark.textContent = match[0];
+      parent.append(mark);
+      last = match.index + match[0].length;
+      if (!match[0].length) pattern.lastIndex++;
+    }
+    if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  };
+  const clearContentSearch = () => {
+    contentSearchToken++;
+    window.clearTimeout(contentSearchTimer);
+    contentSearchResults = [];
+    if (contentSearchPanel) {
+      contentSearchPanel.hidden = true;
+      contentSearchPanel.replaceChildren();
+    }
+  };
+  const renderContentSearch = (query, data) => {
+    if (!contentSearchPanel) return;
+    contentSearchResults = Array.isArray(data.results) ? data.results : [];
+    contentSearchPanel.replaceChildren();
+    if (!contentSearchResults.length) {
+      const empty = document.createElement('div');
+      empty.className = 'search-results-empty';
+      empty.textContent = 'No note content matches';
+      contentSearchPanel.append(empty);
+      contentSearchPanel.hidden = false;
+      return;
+    }
+    const heading = document.createElement('div');
+    heading.className = 'search-results-heading';
+    heading.textContent = contentSearchResults.length + (contentSearchResults.length === 1 ? ' content match' : ' content matches');
+    contentSearchPanel.append(heading);
+    const tokens = normalizeSearchTokens(query);
+    for (const result of contentSearchResults) {
+      const link = document.createElement('a');
+      link.className = 'search-result';
+      link.href = typeof result.route === 'string' ? result.route : '/';
+      const title = document.createElement('span');
+      title.className = 'search-result-title';
+      appendHighlighted(title, String(result.title || result.path || ''), tokens);
+      const path = document.createElement('span');
+      path.className = 'search-result-path';
+      path.textContent = String(result.path || '');
+      const snippet = document.createElement('span');
+      snippet.className = 'search-result-snippet';
+      appendHighlighted(snippet, String(result.snippet || ''), tokens);
+      link.append(title, path, snippet);
+      contentSearchPanel.append(link);
+    }
+    contentSearchPanel.hidden = false;
+  };
+  const runContentSearch = async (query, attempt = 0) => {
+    const token = ++contentSearchToken;
+    if (!query) {
+      clearContentSearch();
+      return;
+    }
+    try {
+      const response = await fetch('/search?q=' + encodeURIComponent(query), { cache: 'no-store' });
+      if (token !== contentSearchToken || search.value.trim() !== query) return;
+      if (response.status === 202 && attempt < 20) {
+        window.setTimeout(() => {
+          if (token === contentSearchToken) runContentSearch(query, attempt + 1);
+        }, 200);
+        return;
+      }
+      if (!response.ok) {
+        renderContentSearch(query, { results: [] });
+        return;
+      }
+      const data = await response.json();
+      if (token !== contentSearchToken) return;
+      renderContentSearch(query, data);
+    } catch (_) {
+      if (token === contentSearchToken) renderContentSearch(query, { results: [] });
+    }
+  };
+  const scheduleContentSearch = () => {
+    window.clearTimeout(contentSearchTimer);
+    const query = search.value.trim();
+    if (!query) {
+      clearContentSearch();
+      return;
+    }
+    contentSearchTimer = window.setTimeout(() => runContentSearch(query), 110);
+  };
+
+  const setupTree = () => {
+    folders = Array.from(tree.querySelectorAll('details.folder'));
+    const folderState = store.json('folder-state', {});
+    folders.forEach(folder => {
+      if (Object.prototype.hasOwnProperty.call(folderState, folder.dataset.path)) {
+        folder.open = !!folderState[folder.dataset.path];
+      }
+      folder.addEventListener('toggle', saveFolderState);
+    });
+    indexTreeOrder(tree);
+    fileLinkByPath.clear();
+    tree.querySelectorAll('a.file').forEach(node => {
+      node._vaultName = normalizeSearchText(node.dataset.name);
+      node._vaultPath = normalizeSearchText(node.dataset.path);
+      node._vaultNameWords = searchWords(node._vaultName);
+      node._vaultPathWords = searchWords(node._vaultPath);
+      let path = new URL(node.href, location.href).pathname;
+      if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) path = path.replace(/^\/file\//, '/note/');
+      fileLinkByPath.set(path, node);
+    });
+    syncActiveFile();
+    if (search.value.trim()) applySearch();
+  };
+  const refreshTree = async () => {
+    try {
+      const response = await fetch('/fragment/nav', { cache: 'no-store' });
+      if (!response.ok) return;
+      const html = await response.text();
+      tree.innerHTML = html;
+      setupTree();
+    } catch (_) { /* keep the current tree */ }
+  };
+  setupTree();
+
   let searchTimer = 0;
   search.addEventListener('input', () => {
     window.clearTimeout(searchTimer);
-    searchTimer = window.setTimeout(applySearch, 45);
+    searchTimer = window.setTimeout(() => {
+      applySearch();
+      scheduleContentSearch();
+    }, 45);
   });
   search.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       search.value = '';
       applySearch();
+      clearContentSearch();
       search.blur();
+    } else if (event.key === 'Enter' && contentSearchResults.length) {
+      const first = contentSearchPanel && contentSearchPanel.querySelector('a.search-result');
+      if (first) {
+        event.preventDefault();
+        first.click();
+      }
     }
   });
   const openSearch = () => {
@@ -704,7 +840,10 @@
     }
 
     scrollToHeading = id => {
-      if (!headingById.has(id)) return;
+      if (!headingById.has(id)) {
+        document.getElementById(id)?.scrollIntoView({ block: 'start' });
+        return;
+      }
       setActive(id);
       stabilize(id);
     };
@@ -722,10 +861,6 @@
     };
 
     applyTocLevelOneState();
-    if (location.hash) {
-      const id = decodeURIComponent(location.hash.slice(1));
-      if (headingById.has(id)) requestAnimationFrame(() => scrollToHeading(id));
-    }
     window.addEventListener('load', () => {
       if (stabilizing) align(stabilizing);
       else updateActiveFromScroll();
@@ -1201,6 +1336,8 @@
         return {
           title,
           path,
+          folder: path.includes('/') ? path.slice(0, path.indexOf('/')) : '',
+          isNote: /\.md$/i.test(path),
           search: (title + ' ' + path).toLocaleLowerCase(),
           x: 0,
           y: 0,
@@ -1254,6 +1391,37 @@
     search.autocomplete = 'off';
     search.spellcheck = false;
     search.setAttribute('aria-label', 'Find a note in the graph');
+    const typeSelect = document.createElement('select');
+    typeSelect.className = 'graph-select';
+    typeSelect.setAttribute('aria-label', 'Filter graph by file type');
+    for (const [value, label] of [['all', 'All files'], ['notes', 'Notes'], ['attachments', 'Attachments']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      typeSelect.append(option);
+    }
+    const folderSelect = document.createElement('select');
+    folderSelect.className = 'graph-select';
+    folderSelect.setAttribute('aria-label', 'Filter graph by folder');
+    const allFolders = document.createElement('option');
+    allFolders.value = '';
+    allFolders.textContent = 'All folders';
+    folderSelect.append(allFolders);
+    const folderNames = Array.from(new Set(nodes.map(node => node.folder).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    for (const folder of folderNames) {
+      const option = document.createElement('option');
+      option.value = folder;
+      option.textContent = folder;
+      folderSelect.append(option);
+    }
+    folderSelect.disabled = folderNames.length === 0;
+    const orphanButton = document.createElement('button');
+    orphanButton.type = 'button';
+    orphanButton.className = 'graph-button';
+    orphanButton.textContent = 'Orphans';
+    orphanButton.title = 'Show only unlinked files';
+    orphanButton.setAttribute('aria-label', 'Show only unlinked files');
+    orphanButton.setAttribute('aria-pressed', 'false');
     const reheatButton = document.createElement('button');
     reheatButton.type = 'button';
     reheatButton.className = 'graph-button';
@@ -1262,7 +1430,7 @@
     fitButton.type = 'button';
     fitButton.className = 'graph-button';
     fitButton.textContent = 'Fit';
-    toolbar.append(stats, search, reheatButton, fitButton);
+    toolbar.append(stats, search, typeSelect, folderSelect, orphanButton, reheatButton, fitButton);
     const viewport = document.createElement('div');
     viewport.className = 'graph-viewport';
     const canvas = document.createElement('canvas');
@@ -1278,9 +1446,6 @@
     const ALPHA_STOP = 0.022;
     const MIN_ZOOM = 0.05;
     const MAX_ZOOM = 16;
-    const IDEAL_LINK = 150;
-    const CELL_SIZE = 190;
-    const REPULSION = 2400;
     let width = 1;
     let height = 1;
     let dpr = 1;
@@ -1296,8 +1461,20 @@
     let pointerStart = { x: 0, y: 0 };
     let pointerStartOffset = { x: 0, y: 0 };
     let query = '';
+    let typeFilter = 'all';
+    let folderFilter = '';
+    let orphansOnly = false;
+    let layoutWorker = null;
+    let workerUrl = '';
     let rafId = 0;
     let colors = null;
+    const matchesFilters = node => {
+      if (orphansOnly && node.degree !== 0) return false;
+      if (typeFilter === 'notes' && !node.isNote) return false;
+      if (typeFilter === 'attachments' && node.isNote) return false;
+      if (folderFilter && node.folder !== folderFilter) return false;
+      return true;
+    };
 
     const readColors = () => {
       const style = getComputedStyle(root);
@@ -1362,8 +1539,12 @@
 
     // Lightweight force layout: spatial-grid repulsion is O(n) on average and
     // the simulation stops once alpha cools, leaving a single static canvas.
-    const tick = () => {
-      if (alpha < ALPHA_STOP) return;
+    // The function is self-contained so its source can also run inside a Web
+    // Worker on large vaults without blocking interaction.
+    const layoutTick = (nodes, links, alpha) => {
+      const IDEAL_LINK = 150;
+      const CELL_SIZE = 190;
+      const REPULSION = 2400;
       const grid = new Map();
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
@@ -1432,7 +1613,82 @@
         node.x += node.vx;
         node.y += node.vy;
       }
-      alpha *= 0.975;
+      return alpha * 0.975;
+    };
+    const stopWorker = () => {
+      if (layoutWorker) {
+        layoutWorker.terminate();
+        layoutWorker = null;
+      }
+      if (workerUrl) {
+        URL.revokeObjectURL(workerUrl);
+        workerUrl = '';
+      }
+    };
+    const startWorkerLayout = () => {
+      if (nodes.length < 140 || typeof Worker === 'undefined' || typeof Blob === 'undefined') return false;
+      stopWorker();
+      const source = `const layoutTick = ${layoutTick.toString()};
+        self.onmessage = event => {
+          const data = event.data;
+          const nodes = data.nodes;
+          const links = data.links;
+          let alpha = data.alpha;
+          let tick = 0;
+          while (alpha >= 0.022 && tick < 600) {
+            alpha = layoutTick(nodes, links, alpha);
+            tick++;
+            if (tick % 10 === 0 || alpha < 0.022) {
+              self.postMessage({ type: 'progress', alpha, nodes: nodes.map(node => [node.x, node.y, node.vx, node.vy]) });
+            }
+          }
+          self.postMessage({ type: 'done', alpha });
+        };`;
+      try {
+        workerUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        layoutWorker = new Worker(workerUrl);
+        const payload = {
+          nodes: nodes.map(node => ({ x: node.x, y: node.y, vx: node.vx, vy: node.vy, degree: node.degree })),
+          links,
+          alpha,
+        };
+        layoutWorker.onmessage = event => {
+          if (!layoutWorker) return;
+          const message = event.data || {};
+          if (Array.isArray(message.nodes)) {
+            for (let index = 0; index < nodes.length && index < message.nodes.length; index++) {
+              const point = message.nodes[index];
+              nodes[index].x = point[0];
+              nodes[index].y = point[1];
+              nodes[index].vx = point[2];
+              nodes[index].vy = point[3];
+            }
+          }
+          if (typeof message.alpha === 'number') alpha = message.alpha;
+          if (message.type === 'done' || alpha < ALPHA_STOP) {
+            alpha = 0;
+            if (!userAdjusted) fitView();
+            stopWorker();
+            requestDraw();
+          } else {
+            requestDraw();
+          }
+        };
+        layoutWorker.onerror = () => {
+          stopWorker();
+          alpha = Math.max(alpha, 0.5);
+          requestDraw();
+        };
+        layoutWorker.postMessage(payload);
+        return true;
+      } catch (_) {
+        stopWorker();
+        return false;
+      }
+    };
+    const tick = () => {
+      if (alpha < ALPHA_STOP) return;
+      alpha = layoutTick(nodes, links, alpha);
     };
 
     const draw = () => {
@@ -1440,18 +1696,22 @@
       if (!colors) readColors();
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
-      const filter = query;
+      const hasQuery = !!query;
+      const hasControls = typeFilter !== 'all' || !!folderFilter || orphansOnly;
+      const filterActive = hasQuery || hasControls;
       let matchCount = 0;
-      if (filter) {
-        for (const node of nodes) {
-          node.matches = node.search.includes(filter);
-          if (node.matches) matchCount++;
-        }
+      for (const node of nodes) {
+        node.matches = (!hasQuery || node.search.includes(query)) && matchesFilters(node);
+        if (node.matches) matchCount++;
       }
+      const statsText = filterActive
+        ? `${matchCount} / ${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · ${links.length} ${links.length === 1 ? 'link' : 'links'}`
+        : `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · ${links.length} ${links.length === 1 ? 'link' : 'links'}`;
+      if (stats.textContent !== statsText) stats.textContent = statsText;
       context.lineWidth = Math.max(0.55, Math.min(1.4, scale * 0.85));
       context.strokeStyle = colors.edge;
       // Batch every group of edges into a single path and stroke once.
-      if (filter) {
+      if (filterActive) {
         context.globalAlpha = 0.07;
         context.beginPath();
         for (const link of links) {
@@ -1484,7 +1744,7 @@
         context.stroke();
       }
       const showAllLabels = nodes.length <= 140 || scale >= 1.22;
-      const showSearchLabels = filter && matchCount <= 220;
+      const showSearchLabels = filterActive && matchCount <= 220;
       // Batch node fills by colour/state instead of one fill call per node.
       const fillNodes = (isolated, matches, opacity) => {
         context.globalAlpha = opacity;
@@ -1493,7 +1753,7 @@
         let any = false;
         for (const node of nodes) {
           if ((node.degree === 0) !== isolated) continue;
-          if (filter && node.matches !== matches) continue;
+          if (filterActive && node.matches !== matches) continue;
           const x = node.x * scale + offsetX;
           const y = node.y * scale + offsetY;
           const radius = nodeRadius(node);
@@ -1504,7 +1764,7 @@
         }
         if (any) context.fill();
       };
-      if (filter) {
+      if (filterActive) {
         fillNodes(false, true, 1);
         fillNodes(true, true, 1);
         fillNodes(false, false, 0.16);
@@ -1534,7 +1794,7 @@
       context.fillStyle = colors.text;
       for (let i = 0; i < nodes.length; i++) {
         const node = nodes[i];
-        const highlighted = !filter || node.matches;
+        const highlighted = !filterActive || node.matches;
         if (i !== hovered && !(highlighted && (showAllLabels || showSearchLabels))) continue;
         const x = node.x * scale + offsetX;
         const y = node.y * scale + offsetY;
@@ -1560,15 +1820,16 @@
         controller.abort();
         observer.disconnect();
         themeObserver.disconnect();
+        stopWorker();
         return;
       }
-      if (alpha >= ALPHA_STOP) {
+      if (!layoutWorker && alpha >= ALPHA_STOP) {
         tick();
         // Fit once when the initial layout settles unless the user moved the view.
         if (alpha < ALPHA_STOP && !userAdjusted) fitView();
       }
       draw();
-      if (alpha >= ALPHA_STOP) rafId = requestAnimationFrame(frameLoop);
+      if (!layoutWorker && alpha >= ALPHA_STOP) rafId = requestAnimationFrame(frameLoop);
     };
     const requestDraw = () => {
       if (!rafId && host.isConnected) rafId = requestAnimationFrame(frameLoop);
@@ -1576,6 +1837,7 @@
 
     canvas.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
+      stopWorker();
       userAdjusted = true;
       pointerStart = { x: event.clientX, y: event.clientY };
       dragMoved = false;
@@ -1654,9 +1916,25 @@
       query = search.value.trim().toLocaleLowerCase();
       requestDraw();
     }, { signal });
+    typeSelect.addEventListener('change', () => {
+      typeFilter = typeSelect.value;
+      requestDraw();
+    }, { signal });
+    folderSelect.addEventListener('change', () => {
+      folderFilter = folderSelect.value;
+      requestDraw();
+    }, { signal });
+    orphanButton.addEventListener('click', () => {
+      orphansOnly = !orphansOnly;
+      orphanButton.setAttribute('aria-pressed', String(orphansOnly));
+      orphanButton.classList.toggle('is-active', orphansOnly);
+      requestDraw();
+    }, { signal });
     reheatButton.addEventListener('click', () => {
+      stopWorker();
       alpha = 1;
       userAdjusted = false;
+      startWorkerLayout();
       requestDraw();
     }, { signal });
     fitButton.addEventListener('click', () => {
@@ -1666,11 +1944,13 @@
 
     resize();
     fitView();
+    startWorkerLayout();
     requestDraw();
     return () => {
       controller.abort();
       observer.disconnect();
       themeObserver.disconnect();
+      stopWorker();
       if (rafId) cancelAnimationFrame(rafId);
     };
   };
@@ -1780,6 +2060,17 @@
     let pointerStart = { x: 0, y: 0 };
     let pointerStartOffset = { x: 0, y: 0 };
     let rafId = 0;
+    let colors = null;
+    const readColors = () => {
+      const style = getComputedStyle(root);
+      const value = name => style.getPropertyValue(name).trim() || '#888';
+      colors = {
+        edge: value('--line'),
+        accent: value('--accent'),
+        text: value('--fg'),
+        muted: value('--muted'),
+      };
+    };
 
     const nodeRadius = point => clamp(point.baseRadius * scale, 2.2, 52);
     const fitLocalView = () => {
@@ -1810,12 +2101,11 @@
 
     const draw = () => {
       if (!context) return;
-      const style = getComputedStyle(root);
-      const value = name => style.getPropertyValue(name).trim() || '#888';
-      const edgeColor = value('--line');
-      const accent = value('--accent');
-      const textColor = value('--fg');
-      const muted = value('--muted');
+      if (!colors) readColors();
+      const edgeColor = colors.edge;
+      const accent = colors.accent;
+      const textColor = colors.text;
+      const muted = colors.muted;
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
       const points = worldPoints.map(point => ({
@@ -1836,18 +2126,27 @@
       }
       context.stroke();
       context.globalAlpha = 1;
-      for (let index = 0; index < nodes.length; index++) {
-        const point = points[index];
-        if (!point) continue;
+      for (const center of [true, false]) {
+        context.fillStyle = center ? accent : muted;
+        context.beginPath();
+        let any = false;
+        for (let index = 0; index < points.length; index++) {
+          if ((index === 0) !== center) continue;
+          const point = points[index];
+          if (!point) continue;
+          context.moveTo(point.x + point.radius, point.y);
+          context.arc(point.x, point.y, point.radius, 0, Math.PI * 2);
+          any = true;
+        }
+        if (any) context.fill();
+      }
+      if (hovered >= 0 && points[hovered]) {
+        const point = points[hovered];
+        context.lineWidth = 2;
+        context.strokeStyle = textColor;
         context.beginPath();
         context.arc(point.x, point.y, point.radius, 0, Math.PI * 2);
-        context.fillStyle = index === 0 ? accent : muted;
-        context.fill();
-        if (index === hovered) {
-          context.lineWidth = 2;
-          context.strokeStyle = textColor;
-          context.stroke();
-        }
+        context.stroke();
       }
       const showAllLabels = nodes.length <= 9;
       const labelFont = clamp(10 * Math.sqrt(scale), 10, 20);
@@ -1890,7 +2189,10 @@
 
     const observer = new ResizeObserver(resize);
     observer.observe(host);
-    const themeObserver = new MutationObserver(requestDraw);
+    const themeObserver = new MutationObserver(() => {
+      colors = null;
+      requestDraw();
+    });
     themeObserver.observe(root, { attributes: true, attributeFilter: ['data-theme', 'style'] });
     if (fitButton) {
       fitButton.hidden = false;
@@ -1999,6 +2301,15 @@
       title.textContent = 'Local graph';
       const status = document.createElement('span');
       status.className = 'local-graph-status';
+      const depthSelect = document.createElement('select');
+      depthSelect.className = 'local-graph-depth';
+      depthSelect.setAttribute('aria-label', 'Local graph link depth');
+      for (const [value, label] of [['1', '1 hop'], ['2', '2 hops'], ['3', '3 hops']]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        depthSelect.append(option);
+      }
       const fitButton = document.createElement('button');
       fitButton.type = 'button';
       fitButton.className = 'local-graph-fit';
@@ -2006,7 +2317,7 @@
       fitButton.title = 'Fit local graph to view';
       fitButton.setAttribute('aria-label', 'Fit local graph to view');
       fitButton.hidden = true;
-      heading.append(title, status, fitButton);
+      heading.append(title, status, depthSelect, fitButton);
       const body = document.createElement('div');
       body.className = 'local-graph-body';
       panel.append(heading, body);
@@ -2015,6 +2326,15 @@
     const status = panel.querySelector('.local-graph-status');
     const body = panel.querySelector('.local-graph-body');
     const fitButton = panel.querySelector('.local-graph-fit');
+    const depthSelect = panel.querySelector('.local-graph-depth');
+    const depth = clamp(Number(store.get('local-graph-depth')) || 1, 1, 3);
+    if (depthSelect) {
+      depthSelect.value = String(depth);
+      depthSelect.onchange = () => {
+        store.set('local-graph-depth', depthSelect.value);
+        setupLocalGraph();
+      };
+    }
     body.replaceChildren();
     if (status) status.textContent = '';
     if (fitButton) fitButton.hidden = true;
@@ -2038,7 +2358,7 @@
     const load = async () => {
       if (!body.isConnected) return;
       try {
-        const response = await fetch('/local-graph/' + encoded, { cache: 'no-store', signal: controller.signal });
+        const response = await fetch('/local-graph/' + encoded + '?depth=' + depth, { cache: 'no-store', signal: controller.signal });
         if (!body.isConnected) return;
         if (response.status === 202 && attempts++ < 300) {
           retryTimer = window.setTimeout(load, 200);
@@ -2076,6 +2396,13 @@
   let editModeActive = false;
   let editModeLoading = false;
   let editSession = null;
+  const editDirty = () => !!(editModeActive && editSession && editSession.dirty);
+  const confirmDiscardEdit = () => !editDirty() || window.confirm('Discard unsaved changes?');
+  window.addEventListener('beforeunload', event => {
+    if (!editDirty()) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
 
   const syncEditModeButtons = () => {
     const noteAvailable = !!currentNotePath();
@@ -2102,7 +2429,7 @@
     syncEditModeButtons();
   };
 
-  const enterNoteEdit = (encoded, source) => {
+  const enterNoteEdit = (encoded, source, etag) => {
     const article = document.querySelector('.layout > main > article');
     if (!article || !article.parentElement) {
       showToast('Open a Markdown note before editing.', true);
@@ -2114,6 +2441,10 @@
     wrapper.id = 'note-editor';
     const toolbar = document.createElement('div');
     toolbar.className = 'note-editor-toolbar';
+    const formatting = document.createElement('div');
+    formatting.className = 'note-editor-formatting';
+    formatting.setAttribute('role', 'toolbar');
+    formatting.setAttribute('aria-label', 'Markdown formatting');
     const status = document.createElement('span');
     status.className = 'note-editor-status';
     status.textContent = 'Editing raw Markdown';
@@ -2125,7 +2456,7 @@
     cancelButton.type = 'button';
     cancelButton.className = 'note-editor-button';
     cancelButton.textContent = 'Cancel';
-    toolbar.append(status, saveButton, cancelButton);
+    toolbar.append(formatting, status, saveButton, cancelButton);
     const textarea = document.createElement('textarea');
     textarea.className = 'note-editor-textarea';
     textarea.id = 'note-editor-textarea';
@@ -2146,6 +2477,7 @@
       textarea,
       status,
       original: source,
+      etag: etag || '',
       dirty: false,
       saving: false,
       cleanup: () => controller.abort(),
@@ -2153,35 +2485,123 @@
     editSession = session;
     editModeActive = true;
 
+    const updateDirty = () => {
+      session.dirty = textarea.value !== session.original;
+      if (!session.saving) status.textContent = session.dirty ? 'Unsaved changes' : 'Editing raw Markdown';
+      syncEditModeButtons();
+    };
+    const replaceSelection = (start, end, text, selectStart, selectEnd) => {
+      textarea.focus();
+      textarea.setRangeText(text, start, end, 'select');
+      if (typeof selectStart === 'number') {
+        textarea.setSelectionRange(start + selectStart, start + (typeof selectEnd === 'number' ? selectEnd : selectStart));
+      }
+      updateDirty();
+    };
+    const wrapSelection = (before, after, placeholder) => {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const selected = textarea.value.slice(start, end);
+      const inner = selected || placeholder;
+      const text = before + inner + after;
+      const selectStart = start + before.length;
+      replaceSelection(start, end, text, selectStart, selectStart + inner.length);
+    };
+    const prefixLines = prefix => {
+      const value = textarea.value;
+      const start = value.lastIndexOf('\n', Math.max(0, textarea.selectionStart - 1)) + 1;
+      let end = value.indexOf('\n', textarea.selectionEnd);
+      if (end === -1) end = value.length;
+      const block = value.slice(start, end);
+      const lines = block.split('\n').map(line => line.startsWith(prefix) ? line.slice(prefix.length) : prefix + line);
+      const replacement = lines.join('\n');
+      replaceSelection(start, end, replacement, 0, replacement.length);
+    };
+    const formatButtons = [
+      { label: 'H', title: 'Heading', run: () => prefixLines('## ') },
+      { label: 'B', title: 'Bold (Ctrl+B)', run: () => wrapSelection('**', '**', 'bold text') },
+      { label: 'I', title: 'Italic (Ctrl+I)', run: () => wrapSelection('*', '*', 'italic text') },
+      { label: '</>', title: 'Inline code', run: () => wrapSelection('`', '`', 'code') },
+      {
+        label: 'Link',
+        title: 'Insert link',
+        run: () => {
+          const start = textarea.selectionStart;
+          const end = textarea.selectionEnd;
+          const selected = textarea.value.slice(start, end);
+          const label = selected || 'link text';
+          const text = '[' + label + '](url)';
+          const urlStart = start + label.length + 3;
+          replaceSelection(start, end, text, urlStart, urlStart + 3);
+        }
+      },
+      { label: 'List', title: 'Bullet list', run: () => prefixLines('- ') },
+      { label: 'Quote', title: 'Quote', run: () => prefixLines('> ') }
+    ];
+    for (const spec of formatButtons) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'note-editor-button note-editor-format';
+      button.textContent = spec.label;
+      button.title = spec.title;
+      button.setAttribute('aria-label', spec.title);
+      button.addEventListener('click', spec.run, { signal });
+      formatting.append(button);
+    }
+
     const cancel = () => {
       if (session.dirty && !window.confirm('Discard unsaved changes?')) return;
       leaveNoteEdit(true);
     };
-    const save = async () => {
+    const save = async force => {
       if (session.saving) return;
       session.saving = true;
       saveButton.disabled = true;
       cancelButton.disabled = true;
       status.textContent = 'Saving…';
       try {
+        const headers = {
+          'X-VaultLite-Token': runtimeToken,
+          'Content-Type': 'text/plain; charset=utf-8',
+        };
+        if (session.etag) headers['X-VaultLite-If-Match'] = session.etag;
+        if (force) headers['X-VaultLite-Force'] = '1';
         const response = await fetch('/api/note/' + encoded, {
           method: 'POST',
-          headers: {
-            'X-VaultLite-Token': runtimeToken,
-            'Content-Type': 'text/plain; charset=utf-8',
-          },
+          headers,
           body: textarea.value,
         });
+        if (response.status === 409) {
+          const allow = window.confirm('This note changed on disk since you opened it.\n\nOverwrite the version on disk with your edits?');
+          if (editSession === session) {
+            session.saving = false;
+            saveButton.disabled = false;
+            cancelButton.disabled = false;
+            if (!allow) {
+              status.textContent = 'Conflict on disk — reload the note or save again to overwrite';
+              return;
+            }
+          }
+          if (allow) await save(true);
+          return;
+        }
         if (!response.ok) {
           const message = await response.text();
           throw new Error(message || 'Unable to save note');
         }
+        let newEtag = '';
+        try {
+          const data = await response.json();
+          if (data && typeof data.etag === 'string') newEtag = data.etag;
+        } catch (_) { /* older server response */ }
         session.original = textarea.value;
+        session.etag = newEtag;
         session.dirty = false;
         session.saving = false;
         leaveNoteEdit(false);
         showToast('Note saved.');
         await navigateNote(location.pathname + location.search + location.hash, false);
+        await syncRevisionFromServer();
       } catch (error) {
         if (editSession === session) {
           session.saving = false;
@@ -2192,22 +2612,26 @@
         }
       }
     };
+    session.save = () => save(false);
 
-    textarea.addEventListener('input', () => {
-      session.dirty = textarea.value !== session.original;
-      if (session.dirty) status.textContent = 'Unsaved changes';
-      else status.textContent = 'Editing raw Markdown';
-    }, { signal });
+    textarea.addEventListener('input', updateDirty, { signal });
     textarea.addEventListener('keydown', event => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      const modifier = event.ctrlKey || event.metaKey;
+      if (modifier && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        save();
+        save(false);
       } else if (event.key === 'Escape') {
         event.preventDefault();
         cancel();
+      } else if (modifier && !event.shiftKey && event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        wrapSelection('**', '**', 'bold text');
+      } else if (modifier && !event.shiftKey && event.key.toLowerCase() === 'i') {
+        event.preventDefault();
+        wrapSelection('*', '*', 'italic text');
       }
     }, { signal });
-    saveButton.addEventListener('click', save, { signal });
+    saveButton.addEventListener('click', () => save(false), { signal });
     cancelButton.addEventListener('click', cancel, { signal });
     syncEditModeButtons();
     textarea.focus();
@@ -2230,8 +2654,9 @@
       const response = await fetch('/raw/' + encoded, { cache: 'no-store' });
       if (!response.ok) throw new Error('Could not load note source');
       const source = await response.text();
+      const etag = response.headers.get('ETag') || '';
       if (currentNotePath() !== encoded) return;
-      if (!editModeActive) enterNoteEdit(encoded, source);
+      if (!editModeActive) enterNoteEdit(encoded, source, etag);
     } catch (_) {
       showToast('Could not load note source.', true);
     } finally {
@@ -2239,10 +2664,31 @@
     }
   };
 
+  const reloadEditFromDisk = async () => {
+    const session = editSession;
+    if (!session || session.dirty) return false;
+    try {
+      const response = await fetch('/raw/' + session.encoded, { cache: 'no-store' });
+      if (!response.ok) return false;
+      const source = await response.text();
+      if (editSession !== session || session.dirty) return false;
+      session.original = source;
+      session.etag = response.headers.get('ETag') || '';
+      session.textarea.value = source;
+      session.dirty = false;
+      session.status.textContent = 'Reloaded changed note from disk';
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
   /* In-page navigation ----------------------------------------------------- */
 
   let navigationController = null;
-  const navigateNote = async (url, pushState) => {
+  let currentLocation = location.pathname + location.search + location.hash;
+  const navigateNote = async (url, pushState, options = {}) => {
+    if (!options.skipEditGuard && editDirty() && !confirmDiscardEdit()) return false;
     const target = new URL(url, location.href);
     let path = target.pathname;
     if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) path = path.replace(/^\/file\//, '/note/');
@@ -2256,6 +2702,7 @@
     if (navigationController) navigationController.abort();
     navigationController = new AbortController();
     content.classList.add('is-loading');
+    const savedScroll = window.scrollY;
     try {
       const encodedPath = isGraph ? '' : path.replace(/^\/(note|image|base|canvas)\//, '');
       const fragmentUrl = isGraph ? '/fragment/graph' : '/fragment/' + kind + '/' + encodedPath;
@@ -2273,6 +2720,7 @@
       content.innerHTML = await response.text();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
+      currentLocation = location.pathname + location.search + location.hash;
       const title = content.querySelector('.note-title')?.textContent || 'Vault';
       document.title = title + ' · VaultLite';
       applyWrap('right', getWrap('right'));
@@ -2288,11 +2736,12 @@
       syncActiveFile();
       if (target.hash) {
         const id = decodeURIComponent(target.hash.slice(1));
-        if (scrollToHeading) {
-          requestAnimationFrame(() => scrollToHeading(id));
-        } else {
-          requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView());
-        }
+        requestAnimationFrame(() => {
+          if (scrollToHeading) scrollToHeading(id);
+          if (!scrollToHeading) document.getElementById(id)?.scrollIntoView();
+        });
+      } else if (options.preserveScroll) {
+        requestAnimationFrame(() => window.scrollTo(0, savedScroll));
       } else {
         window.scrollTo(0, 0);
       }
@@ -2323,9 +2772,74 @@
     if (mobileQuery.matches && event.target.closest && event.target.closest('a.file')) leftSidebar.set(true);
   });
   window.addEventListener('popstate', () => {
-    if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/')) navigateNote(location.href, false);
-    else location.reload();
+    if (editDirty() && !confirmDiscardEdit()) {
+      history.pushState({}, '', currentLocation);
+      return;
+    }
+    if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/')) {
+      navigateNote(location.href, false);
+    } else {
+      location.reload();
+    }
   });
+
+  /* Live vault updates ----------------------------------------------------- */
+
+  let currentRevision = null;
+  let revisionTimer = 0;
+  let revisionInFlight = false;
+  const scrollToInitialHash = () => {
+    if (!location.hash) return;
+    const id = decodeURIComponent(location.hash.slice(1));
+    requestAnimationFrame(() => {
+      if (scrollToHeading) scrollToHeading(id);
+      else document.getElementById(id)?.scrollIntoView({ block: 'start' });
+    });
+  };
+  const syncRevisionFromServer = async () => {
+    try {
+      const response = await fetch('/revision', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (typeof data.revision === 'number') currentRevision = data.revision;
+    } catch (_) { /* keep polling */ }
+  };
+  const handleExternalChange = async () => {
+    await refreshTree();
+    if (editModeActive) {
+      if (editSession && editSession.dirty) {
+        editSession.externalChanged = true;
+        editSession.status.textContent = 'Changed on disk — saving will ask before overwriting';
+        showToast('Note changed on disk.');
+      } else if (!(await reloadEditFromDisk())) {
+        showToast('Vault files changed on disk.');
+      }
+      return;
+    }
+    showToast('Vault updated from disk.');
+    await navigateNote(location.href, false, { preserveScroll: true, skipEditGuard: true });
+    scheduleContentSearch();
+  };
+  const pollRevision = async () => {
+    if (!revisionInFlight && document.visibilityState === 'visible') {
+      revisionInFlight = true;
+      try {
+        const response = await fetch('/revision', { cache: 'no-store' });
+        if (response.ok) {
+          const data = await response.json();
+          if (typeof data.revision === 'number') {
+            if (currentRevision === null) currentRevision = data.revision;
+            else if (data.revision !== currentRevision) {
+              currentRevision = data.revision;
+              await handleExternalChange();
+            }
+          }
+        }
+      } catch (_) { /* server may be restarting */ }
+      revisionInFlight = false;
+    }
+    revisionTimer = window.setTimeout(pollRevision, 1500);
+  };
 
   /* Commands and keyboard shortcuts ---------------------------------------- */
 
@@ -2546,6 +3060,11 @@
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing) return;
     if (palette.isOpen()) return;
+    if (editModeActive && editSession && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      editSession.save();
+      return;
+    }
     if (event.key === 'Escape' && !paletteMenu.hidden) {
       setPaletteMenu(false);
       return;
@@ -2600,6 +3119,10 @@
   setupGraph();
   setupLocalGraph();
   syncEditModeButtons();
+  scrollToInitialHash();
   const initialBacklinks = document.getElementById('backlinks');
   if (initialBacklinks) hydrateBacklinks(initialBacklinks.dataset.notePath || null);
+  syncRevisionFromServer().finally(() => {
+    if (!revisionTimer) revisionTimer = window.setTimeout(pollRevision, 1500);
+  });
 })();

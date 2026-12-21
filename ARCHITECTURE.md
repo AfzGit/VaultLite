@@ -35,26 +35,32 @@ into clearly commented sections (index, rendering, routes, launcher, tests).
   the last vault in the platform config directory (`preferences_path`), checks
   that the folder is a directory (`is_valid_vault`), warns via
   `message_box_ok_cancel` when a picked folder has no `.obsidian` directory
-  (`is_obsidian_vault`), and starts the HTTP server in a background thread on
-  the chosen port (`0` = automatic). The launcher displays the URL and can open
-  the browser. The **Allow LAN access (0.0.0.0)** checkbox opts into binding all
-  interfaces and shows a warning while enabled.
+  (`is_obsidian_vault`), and starts the HTTP server **as a child process**
+  (`start_server_process`, running the same executable with `--vault`,
+  `--index`, `--port`, optional `--lan`, `--no-open`, and
+  `VAULTLITE_HEADLESS=1`). The launcher reads the child's printed URL and LAN
+  link, warns on LAN mode, and kills/waits for the child on Stop/close. Keeping
+  server parsing, caches, and watcher state in a child process isolates the GUI
+  shell and makes shutdown deterministic.
 - **Any CLI argument** → `run_cli()` parses `--vault`, `--port`, `--index`,
-  `--lan`, and related flags, then serves until interrupted. `--lan` binds
-  `0.0.0.0`, prints a warning on stderr, and prints the LAN link with the
-  detected device IP on stdout. On Windows a console is attached first
-  (`attach_cli_console`). On Android the CLI is the only runtime mode: the
-  APK's `MainActivity` starts the bundled binary with `--vault` and the chosen
-  `--port` (default `0`), warns before opening folders without `.obsidian`,
-  reads the printed localhost URL, and loads it in a WebView. The desktop GUI
-  dependencies (`eframe`, `tinyfiledialogs`) are excluded from Android builds,
-  and Android is treated as a CLI-only target.
+  `--lan`, `--no-open`, and related flags, then serves until interrupted.
+  `--lan` binds `0.0.0.0`, prints a warning on stderr, and prints the LAN link
+  with the detected device IP on stdout. `--no-open`/`VAULTLITE_NO_OPEN` skips
+  launching the default browser. On Windows a console is attached first unless
+  `VAULTLITE_HEADLESS` is set (`attach_cli_console`). On Android the CLI is the
+  only runtime mode: the APK's `MainActivity` starts the bundled binary with
+  `--vault` and the chosen `--port` (default `0`), warns before opening folders
+  without `.obsidian`, reads the printed localhost URL, and loads it in a
+  WebView. The desktop GUI dependencies (`eframe`, `tinyfiledialogs`) are
+  excluded from Android builds, and Android is treated as a CLI-only target.
+  The Android activity also offers a document-tree folder picker that resolves
+  local-storage tree URIs to filesystem paths, an **Open in browser** button,
+  and a **Share LAN link** action when LAN mode is active.
 
-`start_server_for_vault` accepts the launcher's LAN toggle and port and returns
-a `RunningServer` containing the loopback URL and optional LAN URL; its `Drop`
-implementation stops the server thread when the launcher closes. This matters
-on Windows: the executable cannot be rebuilt while a server still holds
-`target/debug/vaultlite.exe`.
+`start_server_for_vault` remains a test-only in-process server helper used by
+the Rust HTTP integration test; it returns a `RunningServer` whose `Drop`
+stops the server thread. The HTTP integration test uses it to exercise routes,
+search, static assets, and API token/method checks without spawning a process.
 
 ## HTTP server
 
@@ -78,13 +84,16 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/graph` | Full page shell for the interactive vault link graph. |
 | `/fragment/<kind>/<path>` | Content-only fragment used for in-page navigation. |
 | `/fragment/graph` | Content-only graph view fragment. |
+| `/fragment/nav` | Content-only navigator tree fragment used for live refresh. |
 | `/canvas-data/<path>` | Raw `.canvas` JSON for the client renderer. |
-| `/graph-data` | Compact JSON of Markdown-note nodes and resolved links, cached lazily from the backlink index (`202` while indexing). |
-| `/local-graph/<path>` | Local graph JSON for one Markdown note: center node plus direct incoming/outgoing neighbors and links (`202` while indexing). |
+| `/graph-data` | Compact JSON of all indexed vault files as nodes and resolved links, cached lazily from the backlink index (`202` while indexing). |
+| `/local-graph/<path>` | Local graph JSON for one Markdown note: center node plus incoming/outgoing neighbors up to `?depth=1..3` (clamped, default 1, max 80 neighbors; `202` while indexing). |
+| `/search?q=...` | JSON full-text search results from the incrementally maintained in-memory text index (`202` while indexing). |
+| `/revision` | JSON `{revision, ready}` used by the browser to detect live vault changes. |
 | `/asset/<path>` | Image bytes referenced by notes. |
-| `/raw/<path>` | Raw Markdown used by the “Copy note” command. |
+| `/raw/<path>` | Raw Markdown used by “Copy note” and edit mode; includes an `ETag` header for optimistic concurrency. |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML, possibly `202` while indexing. |
-| `/api/*` | Token-protected POST endpoints for launcher/commands/exit. |
+| `/api/*` | Token-protected POST endpoints for editing, launcher/commands/exit. |
 
 All filesystem paths pass through `safe_join`, which percent-decodes, rejects
 absolute paths and `..` components, and canonicalizes the result under the vault
@@ -98,10 +107,13 @@ whole files into memory.
 
 `session_token()` generates a random token embedded in the page as
 `window.__VAULTLITE_CONFIG__.token`. `/api/*` requests are POST-only and checked
-by `api_authorized`; they are used by the “open config folder” and “exit”
-commands. They also reject non-loopback clients, so LAN visitors cannot trigger
-host actions even though they receive the page token. Never move these actions
-to unauthenticated GET routes.
+by `api_authorized`; they are used by note saving, “open config folder”, and
+“exit”. They also reject non-loopback clients, so LAN visitors cannot trigger
+host actions even though they receive the page token. Note saving additionally
+requires an existing Markdown file under the vault, a size limit, and optional
+optimistic concurrency via `X-VaultLite-If-Match: <ETag>` (returning `409` on
+mismatch unless `X-VaultLite-Force: 1`). Never move these actions to
+unauthenticated GET routes.
 
 ## Vault index and link resolution
 
@@ -127,18 +139,57 @@ This enables Obsidian-style resolution:
 When adding a new file type, update the `is_*` helpers, `content_type`,
 `file_icon`, and the route dispatch together.
 
-### Backlinks
+### Snapshot state, live watching, and search
 
-`build_backlink_index` scans Markdown notes and records source→target and
-target→source maps keyed by compact indices into `VaultIndex::files` rather than
-cloned paths. Targets include all indexed vault files (Markdown, images, PDFs,
-canvases, Bases, and other attachments), not only notes. It runs on a background thread at startup; while `ready == false`,
-the `/backlinks/` route returns `202` and the client keeps polling (see
-`hydrateBacklinks`). The index is rebuilt on a timer/trigger rather than
-incrementally, so new links can take a moment to appear. `build_graph_json`
-reuses this index on first `/graph-data` request and stores the compact result
-in `BacklinkIndexState::graph_json` (`OnceLock`), so graph payloads cost nothing
-until viewed and are then served as shared `Arc<str>` JSON.
+`AppState` holds a single `RwLock<Arc<VaultSnapshot>>`. A snapshot bundles the
+`VaultIndex`, navigator HTML, file stamps (`len` + mtime), backlink maps,
+search entries, lazily cached graph JSON, a `ready` flag, and a monotonically
+increasing `revision`. Replacing the whole snapshot keeps index, backlink, and
+search data consistent for each request.
+
+`rebuild_snapshot` rescans file metadata/index/nav, then reuses `ParsedNote`
+entries (raw links + lowercased body text) from `AppState::parsed_notes` for
+files whose stamp is unchanged. Only changed/new Markdown files are re-read and
+re-parsed. It then resolves all cached raw links against the new index to build
+`by_target`/`by_source` and search entries. Initial indexing runs off the
+request path at startup; while `ready == false`, backlink/graph/search routes
+return `202` and the client retries.
+
+A background watcher (`spawn_vault_watcher`) polls metadata on an interval
+(`VAULTLITE_WATCH_MS`, default 1000 ms) and calls `rebuild_snapshot` once per
+poll; the rebuild reuses the index Arc, navigator HTML, and parsed cache when
+the file set is unchanged, re-reading only changed stamps. Saving a note uses
+`refresh_after_save`, an even tighter fast path that re-parses only the saved
+file and reuses the index, navigator, and every other cached note, then swaps
+the snapshot with a new revision. Set `VAULTLITE_FSYNC_SAVES` to fsync the
+temporary file before rename; by default rename alone gives atomic
+replacement. The browser polls `/revision` every 1.5 s when
+visible; on change it refreshes the navigator (`/fragment/nav`) and reloads the
+current fragment (or updates/guards the editor). This gives live refresh for
+external edits/additions without restarting.
+
+### Backlinks and graph data
+
+`build_snapshot_links` resolves cached raw wiki/Markdown targets into
+source→target and target→source maps keyed by compact indices into
+`VaultIndex::files` rather than cloned paths. Targets include all indexed vault
+files (Markdown, images, PDFs, canvases, Bases, and other attachments), not only
+notes. `build_graph_json` reuses this index on first `/graph-data` request and
+stores the compact result in `VaultSnapshot::graph_json` (`OnceLock`), so graph
+payloads cost nothing until viewed and are then served as shared `Arc<str>`
+JSON. `build_local_graph_json_depth` performs an undirected BFS over both link
+directions up to the requested 1–3 hop depth, capped at 80 neighbors, and emits
+edges between any selected nodes.
+
+### Search index
+
+Each `ParsedNote` stores the body and a lowercased copy. Search splits the query
+on whitespace, requires every term to match title, path, or body, scores title
+and path matches higher plus repeated body hits, and returns up to 60 results
+with a whitespace-collapsed snippet around the earliest body match. JSON is
+escaped with `config::json_escape`. The browser renders results with DOM APIs
+(`textContent`/`createElement`) and highlights query tokens with `<mark>`;
+it never uses `innerHTML` for search snippets.
 
 ## Note rendering pipeline
 
@@ -146,25 +197,33 @@ until viewed and are then served as shared `Arc<str>` JSON.
 
 1. **Frontmatter** — `split_frontmatter` separates YAML-ish properties from the
    body and renders a compact property list.
-2. **Wikilinks and embeds** — `rewrite_wikilinks` replaces `[[target]]` with
+2. **Obsidian preprocessing** — `preprocess_obsidian` strips `%%comments%%`,
+   converts `==highlights==` to `<mark>`, and turns trailing `^block-id`
+   markers into inline `<span id="^block-id">` anchors. It tracks fenced code
+   blocks and inline code spans so code is never rewritten.
+3. **Wikilinks and embeds** — `rewrite_wikilinks` replaces `[[target]]` with
    anchors and `![[target]]` with either an image/attachment or an embedded note.
-   Heading links normalize `#Heading` fragments to slug ids; heading embeds use
-   `extract_heading_section` to render only the matched heading through its
-   nested subheadings. Markdown embeds are represented by a token
+   Heading links normalize `#Heading` fragments to slug ids and support nested
+   paths (`#Parent#Child`); heading embeds use `extract_heading_section` to
+   render only the matched heading through its nested subheadings (ATX and
+   setext). Block links/embeds preserve `#^block-id` and use
+   `extract_block_section` for embeds. PDF links preserve raw fragments such as
+   `#page=3`, and `![[doc.pdf#page=3]]` emits an inline `<iframe class="pdf-embed">`.
+   Markdown embeds are represented by a token
    (`EmbedScope::token`) and substituted after the surrounding Markdown renders,
    so embedded headings do not appear in the outer TOC and raw HTML cannot
    swallow following lines.
-3. **Markdown path rewriting** — `rewrite_markdown_paths` resolves relative
+4. **Markdown path rewriting** — `rewrite_markdown_paths` resolves relative
    image and file links without breaking ordinary web links.
-4. **Markdown rendering** — `render_markdown_fragment` uses `pulldown-cmark`
+5. **Markdown rendering** — `render_markdown_fragment` uses `pulldown-cmark`
    with tables, footnotes, strike-through, task lists, and smart punctuation,
    then post-processes headings, callouts, and image width hints.
-5. **Heading ids and TOC** — headings are collected while ids are injected.
+6. **Heading ids and TOC** — headings are collected while ids are injected.
    The TOC is built afterwards so each entry knows whether it has child
    headings; entries carry `data-level` and `data-id` for the client.
-6. **Embed substitution** — `apply_embeds` replaces tokens with the rendered
+7. **Embed substitution** — `apply_embeds` replaces tokens with the rendered
    `<section class="note-embed">` HTML after the heading/TOC pass.
-7. **Page shell** — the article, backlink placeholder, and TOC are inserted into
+8. **Page shell** — the article, backlink placeholder, and TOC are inserted into
    `page.html` with the CSS/JS assets and runtime config JSON.
 
 ### Embeds and recursion guards
@@ -192,12 +251,17 @@ navigation, while modifier/middle clicks retain browser behaviour.
 ### Cache
 
 `cached_note` reads a note, renders it, and stores the HTML in `NoteCache`
-bounded to 8 MiB (`CACHE_LIMIT`). The cache is keyed by canonical path and
-cleared when the vault changes. Because render output for an embedding note depends on other
-files, those notes bypass the cache. The cache stores final article HTML, not
-the full page shell. Cached title and HTML are held as `Arc<str>` values, so
-cache hits and `/fragment/` responses share them without copying; `page()`
-assembles the shell from pre-split template segments in a single allocation.
+bounded to `VAULTLITE_NOTE_CACHE_MB` (default 8 MiB); oversized notes are
+rendered without being cached. Entries are validated by size and mtime and
+invalidated explicitly on save; removed/renamed files are ignored by routing.
+Because render output for an embedding note depends on other files, those notes
+bypass the cache. The cache stores final article HTML, not the full page shell.
+Cached title and HTML are held as `Arc<str>` values, so cache hits and
+`/fragment/` responses share them without copying; `page()` assembles the shell
+from pre-split template segments in a single allocation.
+
+`VAULTLITE_FRONTMATTER_CACHE_MB` controls the frontmatter cache (default 1 MiB).
+Both caches skip caching when configured to `0`.
 
 ## Other renderers
 
@@ -229,24 +293,34 @@ sections:
    toggle stays visible wherever a TOC exists; every content view (notes,
    Canvas, Bases, images, graph, landing) renders the aside shell with a
    “No headings” placeholder so the sidebar and its button never disappear.
-3. **File tree and fuzzy search** — folders persist their state; search ranks
-   filenames and paths (substring, subsequence, bounded typo distance). The
-   command palette reuses `fuzzyScoreTokens`. Normalized file words and query
-   tokens are prepared once per search rather than per file.
+3. **File tree and search** — `setupTree` owns folder persistence, active-file
+   tracking, and fuzzy file matching (substring, subsequence, bounded typo
+   distance). `refreshTree` swaps `/fragment/nav` HTML and re-binds state for
+   live updates. The same input drives server-side full-text search
+   (`runContentSearch`) with a DOM-built results panel. The command palette
+   reuses `fuzzyScoreTokens`.
 4. **Backlinks** — polls `/backlinks/` until the server index is ready, then
    replaces the placeholder table.
 5. **Canvas** — `renderCanvasBoard` builds DOM nodes (no `innerHTML` for note
    content), renders basic Markdown in text nodes, supports drag-to-pan, and
    scales around the cursor while zooming.
-- **Note editing:** edit mode loads `/raw/<path>` into a textarea and saves with `POST /api/note/<path>` (loopback + session token only). The endpoint writes only existing Markdown files resolved through `safe_join`, invalidates the note and frontmatter caches, and rebuilds the backlink index (and resets cached graph JSON) in the background. `Ctrl/Cmd+S` saves and `Escape` cancels; save refreshes the current view through `navigateNote`.
+- **Note editing:** edit mode loads `/raw/<path>` (capturing its `ETag`) into a textarea with a formatting toolbar. `Ctrl/Cmd+S` saves from anywhere, `Escape` cancels, and dirty navigation/unload is confirmed. Saving posts to `/api/note/<path>` with `X-VaultLite-If-Match`; a `409` asks before retrying with `X-VaultLite-Force`. The server writes atomically (temp + rename, preserving permissions; optional fsync with `VAULTLITE_FSYNC_SAVES`), backs up the prior content, invalidates caches, and updates the snapshot synchronously via the fast path so backlinks/search/current view are immediately consistent. External changes polled via `/revision` reload a clean editor or mark a dirty one as changed on disk.
 6. **Graph** — `setupGraph` polls `/graph-data`, then `renderGraphView` draws
-   all note nodes and resolved links on one canvas. A spatial-grid repulsion +
-   spring simulation stops at low alpha; pan/zoom/drag/search redraw on demand.
-   Labels are limited on large graphs, device pixel ratio is capped at 2, and an
-   `AbortController` + observers clean up global listeners on navigation.
-7. **In-page navigation** — intercepts local links, fetches
+   all nodes and resolved links on one canvas. The self-contained
+   `layoutTick` spatial-grid force simulation runs on the main thread for small
+   graphs and in a Blob Web Worker for graphs over ~140 nodes (dragging cancels
+   the worker and continues interactively on the main thread). Toolbar controls
+   filter by type/folder and toggle orphans; labels are limited on large graphs,
+   device pixel ratio is capped at 2, and an `AbortController` + observers clean
+   up listeners and terminate workers on navigation. The local graph panel
+   offers 1–3 hop depth and caches theme colors instead of reading computed
+   styles every frame.
+7. **In-page navigation and live updates** — intercepts local links, fetches
    `/fragment/<kind>/<path>`, swaps the content, and updates history without a
-   full reload. Keyboard modifiers and external links fall through to the
+   full reload. `navigateNote` enforces the dirty-edit guard, supports
+   scroll-preserving fragment refreshes, falls back to `getElementById` for
+   block-id anchors, and polls `/revision` to refresh the tree/view when the
+   vault changes. Keyboard modifiers and external links fall through to the
    browser.
 8. **Commands and shortcuts** — commands are declared in one array; their
    bindings come from `window.__VAULTLITE_CONFIG__.bindings` (generated from
@@ -289,6 +363,8 @@ is removed with the replaced content, so listeners do not accumulate.
 | `vaultlite-folder-state` | Open/closed folders |
 | `vaultlite-toc-level-one` | TOC collapsed-to-level-1 mode |
 | `vaultlite-left-wrap`, `vaultlite-right-wrap` | Text wrapping modes |
+| `vaultlite-local-graph` | Local graph panel visibility |
+| `vaultlite-local-graph-depth` | Local graph hop depth (1–3) |
 
 ## Command configuration
 
@@ -315,8 +391,12 @@ VaultLite is a local-first reader that still treats vault content as untrusted:
   server-rendered HTML.
 - `safe_join` prevents directory traversal; symlinks are skipped while indexing.
 - Canvas note text is rendered with DOM APIs, never `innerHTML`.
-- Mutating APIs are POST-only, require the session token, and are rejected for
-  non-loopback clients.
+- Mutating APIs are POST-only, require the session token, are rejected for
+  non-loopback clients, and note saves validate existing Markdown paths through
+  `safe_join` plus ETag conflict checks.
+- Search snippets are rendered with DOM text nodes on the client, never raw
+  `innerHTML`; note HTML escapes user text with `esc` (raw HTML in Markdown keeps
+  existing pass-through behavior).
 - Responses for arbitrary files include `X-Content-Type-Options: nosniff`.
 
 The default bind address is loopback (`127.0.0.1`). LAN access (`0.0.0.0`) is an
@@ -336,13 +416,24 @@ those libraries with `useLegacyPackaging = true`, so the app can execute
 `MainActivity` keeps path, optional port, and LAN-access controls, requests
 all-files access when the path is under shared external storage, confirms
 folders missing `.obsidian`, and starts the bundled server with the chosen
-`--port` (default `0`) and optional `--lan`. `HOME`, `XDG_CONFIG_HOME`, and
-`TMPDIR` are pointed at app-writable directories. Servers bind localhost (or
-`0.0.0.0` in LAN mode); the activity parses the localhost URL from server
-output and hands it to a WebView with JavaScript and DOM storage enabled (needed
-for preferences and in-page navigation). WebView links to non-localhost hosts
-open in the system browser. The Gradle `versionName`/`versionCode` are derived
-from `Cargo.toml`, so release bumps stay in sync automatically.
+`--port` (default `0`) and optional `--lan`. A **Pick…** button opens
+Android's document-tree picker and resolves local-storage tree URIs
+(`primary:`/volume IDs) back to filesystem paths; unsupported providers fall
+back to manual path entry. **Open in browser** launches the localhost URL
+externally, and **Share LAN link** shares the LAN URL when active. `HOME`,
+`XDG_CONFIG_HOME`, and `TMPDIR` are pointed at app-writable directories.
+Servers bind localhost (or `0.0.0.0` in LAN mode); the activity parses the
+localhost URL from server output and hands it to a WebView with JavaScript and
+DOM storage enabled (needed for preferences and in-page navigation). WebView
+links to non-localhost hosts open in the system browser. The activity saves its active vault/port in instance state and restarts the
+bundled server automatically when Android recreates it after a configuration
+change. The app ships a vector
+launcher icon, and Gradle reads optional release signing settings from
+`VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`,
+`VAULTLITE_KEY_ALIAS`, and `VAULTLITE_KEY_PASSWORD` (the Release workflow
+decodes an optional base64 keystore secret, otherwise building debug). The
+Gradle `versionName`/`versionCode` are derived from `Cargo.toml`, so release
+bumps stay in sync automatically.
 
 ## Development workflow
 
@@ -352,6 +443,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 node --check src/assets/app.js
 node --check scripts/prepare-release.mjs
+node --check tests/browser.mjs
 cargo build
 ```
 
@@ -360,9 +452,13 @@ Because the assets are compiled in, any change to `app.js`, `app.css`, or
 with `Access is denied` on Windows, stop the running VaultLite process first —
 the executable is still in use.
 
-Tests live in `src/main.rs` (`page_tests`) and `src/config.rs`. Front-end tests
-are usually driven through a headless browser (Chrome DevTools Protocol) against
-a temporary vault; keep such scripts outside the repository.
+Tests live in `src/main.rs` (`page_tests`, including HTTP route integration
+tests over a real loopback socket, path-traversal/symlink checks, incremental
+refresh, conflict saves, search, and Obsidian syntax) and `src/config.rs`.
+Front-end regression tests live in `tests/browser.mjs` (Playwright) and run in
+CI against the debug binary; they cover editing, search, live refresh, graph
+filters/local depth, media backlinks, mobile drawers, and accessible names.
+One-off exploratory browser scripts should stay outside the repository.
 
 ## Release automation
 
@@ -379,8 +475,9 @@ runner and locally:
 - `changelog-section.mjs <tag>` prints one version's notes for the GitHub
   Release body.
 
-`.github/workflows/ci.yml` runs formatting, Clippy with warnings denied, tests, a
-debug build, and the JavaScript/script syntax checks.
+`.github/workflows/ci.yml` runs formatting, Clippy with warnings denied, Rust
+tests, a debug build, JavaScript/script syntax checks, and the Playwright
+browser suite.
 
 `.github/workflows/release.yml` supports two entry points:
 
@@ -404,7 +501,14 @@ only credential required.
   headings will pollute the outline.
 - **Cache correctness**: any feature that makes a note depend on another file
   must also bypass or invalidate the note cache (`has_markdown_embed` is the
-  existing example).
+  existing example). Parsed note cache entries are keyed by `FileStamp`; save
+  paths must call `invalidate_note_caches` and `rebuild_snapshot`.
+- **Snapshot coherence**: requests should grab one `state.snapshot()` and use
+  its index/backlink/search maps together; never mix indices from two
+  snapshots because file indices can shift when files are added/removed.
+- **Block anchors**: block ids are inline `<span id="^id">` elements; client
+  hash navigation must try `scrollToHeading` and then `getElementById` so block
+  refs work when a note has no TOC entries.
 - **Backlink latency**: `202` responses are normal during startup; the client is
   designed to poll, so avoid treating them as failures.
 - **Sticky TOC**: the right sidebar is a sticky, full-height panel. Resizing it

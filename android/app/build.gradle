@@ -12,6 +12,9 @@ def appVersionCode = versionParts.size() >= 3
     ? versionParts[0].toInteger() * 10000 + versionParts[1].toInteger() * 100 + versionParts[2].toInteger()
     : 1
 
+def releaseStoreFile = System.getenv('VAULTLITE_KEYSTORE_FILE')
+def hasReleaseKeystore = releaseStoreFile != null && !releaseStoreFile.trim().isEmpty()
+
 android {
     namespace 'com.afzgit.vaultlite'
     compileSdk 35
@@ -24,9 +27,23 @@ android {
         versionName appVersion
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(releaseStoreFile)
+                storePassword System.getenv('VAULTLITE_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('VAULTLITE_KEY_ALIAS')
+                keyPassword System.getenv('VAULTLITE_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

@@ -82,9 +82,10 @@ __CSS__
   </div>
   <div class="search-row">
     <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"/></svg>
-    <input id="vault-search" type="search" placeholder="Search files…" autocomplete="off" spellcheck="false" aria-label="Fuzzy search files by name">
+    <input id="vault-search" type="search" placeholder="Search files and notes…" autocomplete="off" spellcheck="false" aria-label="Search files by name or note content">
     <kbd class="search-hint" id="search-hint" aria-hidden="true">Ctrl+O</kbd>
   </div>
+  <div class="search-results" id="content-search-results" hidden aria-live="polite"></div>
   <div class="tree" id="vault-tree">__NAV__</div>
 </nav>
 <div class="content" id="content">__CONTENT__</div>

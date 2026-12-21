@@ -55,3 +55,14 @@ jobs:
           node --check scripts/prepare-release.mjs
           node --check scripts/changelog-section.mjs
           node --check scripts/verify-release.mjs
+          node --check tests/browser.mjs
+
+      - name: Install browser test dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Browser tests
+        env:
+          VAULTLITE_BIN: target/debug/vaultlite
+        run: npm test

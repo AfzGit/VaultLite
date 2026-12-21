@@ -38,6 +38,9 @@ const COMMANDS_FILE: &str = "commands.conf";
 
 /// Returns the platform configuration directory used by VaultLite.
 pub fn config_dir() -> PathBuf {
+    if let Some(override_dir) = env::var_os("VAULTLITE_CONFIG_DIR") {
+        return PathBuf::from(override_dir);
+    }
     #[cfg(target_os = "windows")]
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
