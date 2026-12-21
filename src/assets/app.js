@@ -13,6 +13,15 @@
   const runtimeToken = config.token || '';
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
   const mobileQuery = window.matchMedia('(max-width: 760px)');
+  // Present only inside the Android WebView wrapper (MainActivity's JS bridge).
+  const androidBridge = window.vaultliteAndroid || null;
+  const androidLauncherButton = document.getElementById('android-launcher-toggle');
+  if (androidBridge && androidLauncherButton) {
+    androidLauncherButton.hidden = false;
+    androidLauncherButton.addEventListener('click', () => {
+      try { androidBridge.toggleLauncher(); } catch (_) { /* bridge unavailable */ }
+    });
+  }
 
   const store = {
     get(key) {
@@ -2841,6 +2850,276 @@
     revisionTimer = window.setTimeout(pollRevision, 1500);
   };
 
+  /* Archive and download vault --------------------------------------------- */
+
+  const archiveDialog = document.getElementById('archive-dialog');
+  const archiveElements = {
+    dialog: archiveDialog,
+    custom: document.getElementById('archive-custom-options'),
+    include: document.getElementById('archive-include'),
+    exclude: document.getElementById('archive-exclude'),
+    progress: document.getElementById('archive-progress'),
+    stage: document.getElementById('archive-stage'),
+    progressbar: document.getElementById('archive-progressbar'),
+    progressBar: document.getElementById('archive-progress-bar'),
+    detail: document.getElementById('archive-progress-detail'),
+    start: document.getElementById('archive-start'),
+    cancel: document.getElementById('archive-cancel')
+  };
+  let archiveRunId = 0;
+  let archivePollTimer = 0;
+  let archiveBusy = false;
+  let activeArchiveJob = null;
+
+  const archiveModes = () => Array.from(document.querySelectorAll('input[name="archive-mode"]'));
+  const archiveModeValue = () => {
+    const checked = archiveModes().find(input => input.checked);
+    return checked ? checked.value : 'notes';
+  };
+  const formatArchiveBytes = value => {
+    const number = Math.max(0, Number(value) || 0);
+    if (number < 1024) return Math.round(number) + ' B';
+    if (number < 1024 * 1024) return (number / 1024).toFixed(1) + ' KB';
+    if (number < 1024 * 1024 * 1024) return (number / (1024 * 1024)).toFixed(1) + ' MB';
+    return (number / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  };
+  const syncArchiveCustom = () => {
+    if (archiveElements.custom) archiveElements.custom.hidden = archiveModeValue() !== 'custom';
+  };
+  const stopArchivePolling = () => {
+    window.clearTimeout(archivePollTimer);
+    archivePollTimer = 0;
+  };
+  const setArchiveProgress = options => {
+    if (!archiveElements.progress) return;
+    const label = options.label || 'Working…';
+    const detail = options.detail || '';
+    const indeterminate = options.indeterminate || options.percent === null || options.percent === undefined;
+    const percent = indeterminate ? 0 : clamp(Math.round(options.percent), 0, 100);
+    archiveElements.progress.hidden = false;
+    archiveElements.progress.dataset.state = options.error ? 'error' : 'running';
+    archiveElements.stage.textContent = label;
+    archiveElements.detail.textContent = detail;
+    archiveElements.progressbar.classList.toggle('is-indeterminate', indeterminate);
+    archiveElements.progressBar.style.width = indeterminate ? '' : percent + '%';
+    archiveElements.progressbar.setAttribute('aria-valuenow', String(percent));
+  };
+  const setArchiveControlsEnabled = enabled => {
+    archiveElements.start.disabled = !enabled;
+    if (archiveElements.include) archiveElements.include.disabled = !enabled;
+    if (archiveElements.exclude) archiveElements.exclude.disabled = !enabled;
+    archiveModes().forEach(input => { input.disabled = !enabled; });
+  };
+  const archiveRequest = (path, payload) => fetch(path, {
+    method: 'POST',
+    headers: {
+      'X-VaultLite-Token': runtimeToken,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  const archiveErrorMessage = async response => {
+    const text = (await response.text()).trim();
+    if (!text) return 'Archive request failed (' + response.status + ')';
+    try {
+      const data = JSON.parse(text);
+      if (data && typeof data.error === 'string') return data.error;
+    } catch (_) { /* plain text error */ }
+    return text;
+  };
+  const failArchive = (error, runId) => {
+    if (runId !== undefined && runId !== archiveRunId) return;
+    stopArchivePolling();
+    archiveBusy = false;
+    activeArchiveJob = null;
+    setArchiveControlsEnabled(true);
+    archiveElements.start.textContent = 'Try again';
+    archiveElements.cancel.textContent = 'Close';
+    setArchiveProgress({
+      label: 'Archive failed',
+      percent: 0,
+      detail: error && error.message ? error.message : String(error || 'Unable to archive vault.'),
+      error: true
+    });
+    showToast(error && error.message ? error.message : 'Could not archive vault.', true);
+  };
+  const updateArchiveProgress = progress => {
+    const stage = progress.stage;
+    const filesDone = Number(progress.files_done) || 0;
+    const filesTotal = Number(progress.files_total) || 0;
+    const bytesDone = Number(progress.bytes_done) || 0;
+    const bytesTotal = Number(progress.bytes_total) || 0;
+    const archiveBytes = Number(progress.archive_bytes) || 0;
+    if (stage === 'scanning') {
+      setArchiveProgress({
+        label: 'Scanning vault…',
+        indeterminate: true,
+        detail: `${filesTotal} ${filesTotal === 1 ? 'file' : 'files'} · ${formatArchiveBytes(bytesTotal)}`
+      });
+    } else if (stage === 'archiving') {
+      const fraction = bytesTotal > 0
+        ? bytesDone / bytesTotal
+        : filesTotal > 0 ? filesDone / filesTotal : 0;
+      setArchiveProgress({
+        label: 'Writing archive…',
+        percent: Math.min(100, fraction * 100),
+        detail: `${filesDone} / ${filesTotal} files · ${formatArchiveBytes(bytesDone)} / ${formatArchiveBytes(bytesTotal)} · archive ${formatArchiveBytes(archiveBytes)}`
+      });
+    } else if (stage === 'finalizing') {
+      setArchiveProgress({
+        label: 'Finalizing archive…',
+        percent: 100,
+        detail: `${filesTotal} ${filesTotal === 1 ? 'file' : 'files'} · ${formatArchiveBytes(archiveBytes)}`
+      });
+    } else if (stage === 'ready') {
+      setArchiveProgress({
+        label: 'Archive ready',
+        percent: 100,
+        detail: `${filesTotal} ${filesTotal === 1 ? 'file' : 'files'} · ${formatArchiveBytes(archiveBytes)}`
+      });
+    } else if (stage === 'error') {
+      throw new Error(progress.error || 'Archive failed.');
+    }
+  };
+  const downloadArchive = async (jobId, filename, archiveBytes, runId) => {
+    setArchiveProgress({
+      label: 'Downloading archive…',
+      percent: 0,
+      detail: formatArchiveBytes(archiveBytes)
+    });
+    const response = await archiveRequest('/api/archive/download', { job: jobId });
+    if (!response.ok) throw new Error(await archiveErrorMessage(response));
+    const total = Number(response.headers.get('Content-Length')) || Number(archiveBytes) || 0;
+    const chunks = [];
+    let received = 0;
+    if (response.body && response.body.getReader) {
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (runId !== archiveRunId) {
+          try { await reader.cancel(); } catch (_) { /* already closed */ }
+          return;
+        }
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        const percent = total > 0 ? Math.min(100, (received / total) * 100) : null;
+        setArchiveProgress({
+          label: 'Downloading archive…',
+          percent,
+          indeterminate: percent === null,
+          detail: total > 0
+            ? `${formatArchiveBytes(received)} / ${formatArchiveBytes(total)}`
+            : formatArchiveBytes(received)
+        });
+      }
+    } else {
+      const blob = await response.blob();
+      chunks.push(blob);
+      received = blob.size;
+    }
+    const blob = new Blob(chunks, { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename || 'vault-archive.zip';
+    link.style.display = 'none';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+    archiveBusy = false;
+    activeArchiveJob = null;
+    setArchiveControlsEnabled(true);
+    archiveElements.start.textContent = 'Create another';
+    archiveElements.cancel.textContent = 'Close';
+    setArchiveProgress({
+      label: 'Archive downloaded',
+      percent: 100,
+      detail: `${filename || 'vault-archive.zip'} · ${formatArchiveBytes(received)}`
+    });
+    showToast('Vault archive downloaded.');
+  };
+  const pollArchiveJob = async (jobId, runId) => {
+    if (runId !== archiveRunId || activeArchiveJob !== jobId) return;
+    try {
+      const response = await archiveRequest('/api/archive/status', { job: jobId });
+      if (!response.ok) throw new Error(await archiveErrorMessage(response));
+      const progress = await response.json();
+      if (runId !== archiveRunId || activeArchiveJob !== jobId) return;
+      updateArchiveProgress(progress);
+      if (progress.stage === 'ready') {
+        await downloadArchive(jobId, progress.filename || 'vault-archive.zip', progress.archive_bytes, runId);
+        return;
+      }
+      archivePollTimer = window.setTimeout(() => pollArchiveJob(jobId, runId), 150);
+    } catch (error) {
+      failArchive(error, runId);
+    }
+  };
+  const startArchive = async () => {
+    if (archiveBusy) return;
+    if (palette.isOpen()) palette.close();
+    archiveBusy = true;
+    const runId = ++archiveRunId;
+    setArchiveControlsEnabled(false);
+    archiveElements.start.textContent = 'Archiving…';
+    archiveElements.cancel.textContent = 'Cancel';
+    setArchiveProgress({ label: 'Starting archive…', indeterminate: true, detail: '' });
+    const payload = {
+      mode: archiveModeValue(),
+      include: archiveElements.include ? archiveElements.include.value : '',
+      exclude: archiveElements.exclude ? archiveElements.exclude.value : ''
+    };
+    try {
+      const response = await archiveRequest('/api/archive', payload);
+      if (!response.ok) throw new Error(await archiveErrorMessage(response));
+      const data = await response.json();
+      if (runId !== archiveRunId) return;
+      activeArchiveJob = data.job;
+      pollArchiveJob(data.job, runId);
+    } catch (error) {
+      failArchive(error, runId);
+    }
+  };
+  const closeArchiveDialog = () => {
+    stopArchivePolling();
+    archiveRunId++;
+    archiveBusy = false;
+    activeArchiveJob = null;
+    if (archiveElements.dialog) archiveElements.dialog.hidden = true;
+    body.classList.remove('archive-open');
+  };
+  const openArchiveDialog = () => {
+    if (!archiveElements.dialog) return;
+    if (palette.isOpen()) palette.close();
+    stopArchivePolling();
+    archiveRunId++;
+    archiveBusy = false;
+    activeArchiveJob = null;
+    archiveElements.progress.hidden = true;
+    archiveElements.progress.dataset.state = 'running';
+    archiveElements.start.disabled = false;
+    archiveElements.start.textContent = 'Create archive';
+    archiveElements.cancel.textContent = 'Cancel';
+    setArchiveControlsEnabled(true);
+    syncArchiveCustom();
+    archiveElements.dialog.hidden = false;
+    body.classList.add('archive-open');
+    window.requestAnimationFrame(() => {
+      const checked = archiveModes().find(input => input.checked);
+      if (checked) checked.focus();
+    });
+  };
+  if (archiveElements.dialog) {
+    archiveModes().forEach(input => input.addEventListener('change', syncArchiveCustom));
+    archiveElements.start.addEventListener('click', startArchive);
+    archiveElements.cancel.addEventListener('click', closeArchiveDialog);
+    archiveElements.dialog.addEventListener('mousedown', event => {
+      if (event.target === archiveElements.dialog) closeArchiveDialog();
+    });
+  }
+
   /* Commands and keyboard shortcuts ---------------------------------------- */
 
   const commands = [
@@ -2864,10 +3143,21 @@
     { id: 'toggle-local-graph', title: 'Toggle local graph', keywords: 'sidebar neighborhood connections links graph', run: toggleLocalGraph },
     { id: 'toggle-edit-mode', title: 'Toggle edit mode', keywords: 'edit write modify save markdown text note', run: toggleEditMode },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
+    { id: 'archive-vault', title: 'Archive and download vault', keywords: 'backup export zip download archive notes media vault', run: openArchiveDialog },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
     { id: 'exit-app', title: 'Exit VaultLite and stop server', keywords: 'quit close shutdown terminate', run: exitApp }
   ];
+  if (androidBridge) {
+    commands.push({
+      id: 'toggle-android-launcher',
+      title: 'Show or hide vault selector',
+      keywords: 'android vault folder port settings launcher',
+      run: () => {
+        try { androidBridge.toggleLauncher(); } catch (_) { /* bridge unavailable */ }
+      }
+    });
+  }
   commands.forEach(command => {
     command.binding = BINDINGS[command.id] || '';
     command.parsed = parseBinding(command.binding);
@@ -3059,6 +3349,13 @@
   }
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing) return;
+    if (archiveElements.dialog && !archiveElements.dialog.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeArchiveDialog();
+      }
+      return;
+    }
     if (palette.isOpen()) return;
     if (editModeActive && editSession && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
       event.preventDefault();

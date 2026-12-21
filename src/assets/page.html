@@ -91,6 +91,7 @@ __CSS__
 <div class="content" id="content">__CONTENT__</div>
 </div>
 <button class="floating-toggle icon-button" id="show-sidebar" type="button" aria-label="Show left sidebar" title="Show left sidebar" data-command="toggle-left-sidebar"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+<button class="android-launcher-toggle" id="android-launcher-toggle" type="button" aria-label="Show or hide vault selector" title="Show or hide vault selector" hidden><svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg></button>
 <div class="global-tools" role="toolbar" aria-label="View controls">
   <button class="icon-button" id="theme-toggle" type="button" aria-label="Switch to dark theme" title="Switch theme" data-command="toggle-theme"><svg class="icon" aria-hidden="true"><use id="theme-icon" href="#i-moon"/></svg></button>
   <button class="icon-button" id="palette-toggle" type="button" title="Choose color palette" aria-label="Choose color palette" data-command="choose-palette"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
@@ -112,6 +113,35 @@ __CSS__
 <div class="nav-backdrop" id="nav-backdrop" hidden></div>
 <div class="nav-backdrop" id="toc-backdrop" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="archive-overlay" id="archive-dialog" hidden>
+  <div class="archive-dialog" role="dialog" aria-modal="true" aria-labelledby="archive-title">
+    <h2 id="archive-title">Archive vault</h2>
+    <p class="archive-description">Create a ZIP archive of the vault currently being served and download it.</p>
+    <fieldset class="archive-options">
+      <legend>What to include</legend>
+      <label class="archive-option"><input type="radio" name="archive-mode" value="notes" checked><span><b>Notes only</b><small>Markdown notes (.md, .markdown)</small></span></label>
+      <label class="archive-option"><input type="radio" name="archive-mode" value="media"><span><b>All media &amp; attachments</b><small>Non-note files outside hidden folders</small></span></label>
+      <label class="archive-option"><input type="radio" name="archive-mode" value="whole"><span><b>Whole vault</b><small>Everything, including .obsidian</small></span></label>
+      <label class="archive-option"><input type="radio" name="archive-mode" value="custom"><span><b>Custom extensions</b><small>Choose extensions to include or exclude</small></span></label>
+    </fieldset>
+    <div class="archive-custom" id="archive-custom-options" hidden>
+      <label class="archive-field" for="archive-include"><b>Include extensions</b><span>e.g. md png pdf (comma or space separated)</span></label>
+      <input id="archive-include" type="text" autocomplete="off" spellcheck="false" placeholder="Empty = whole vault">
+      <label class="archive-field" for="archive-exclude"><b>Exclude extensions</b><span>e.g. mp4 mov (applied after includes)</span></label>
+      <input id="archive-exclude" type="text" autocomplete="off" spellcheck="false" placeholder="Empty = no exclusions">
+      <p class="archive-hint">Leave both empty to download the whole vault, including <code>.obsidian</code>.</p>
+    </div>
+    <div class="archive-progress" id="archive-progress" hidden>
+      <div class="archive-stage" id="archive-stage" role="status" aria-live="polite">Preparing archive…</div>
+      <div class="archive-progress-track" id="archive-progressbar" role="progressbar" aria-label="Archive progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="archive-progress-bar" id="archive-progress-bar"></div></div>
+      <div class="archive-progress-detail" id="archive-progress-detail"></div>
+    </div>
+    <div class="archive-actions">
+      <button type="button" class="note-editor-button" id="archive-cancel">Cancel</button>
+      <button type="button" class="note-editor-button primary" id="archive-start">Create archive</button>
+    </div>
+  </div>
+</div>
 <div class="command-overlay" id="command-palette" hidden>
   <div class="command-dialog" role="dialog" aria-modal="true" aria-labelledby="command-title">
     <h2 class="sr-only" id="command-title">Command palette</h2>

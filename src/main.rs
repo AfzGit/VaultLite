@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
 };
 use std::{
     env, fs,
@@ -340,6 +340,7 @@ struct AppState {
     note_cache_limit: usize,
     frontmatter_cache: Mutex<FrontmatterCache>,
     parsed_notes: Mutex<HashMap<PathBuf, ParsedNote>>,
+    archive_jobs: Mutex<HashMap<String, Arc<Mutex<ArchiveJob>>>>,
     refresh_lock: Mutex<()>,
     revision: AtomicU64,
     config_json: String,
@@ -1148,6 +1149,7 @@ fn empty_app_state(
         note_cache_limit: env_cache_limit("VAULTLITE_NOTE_CACHE_MB", 8 * 1024 * 1024),
         frontmatter_cache: Mutex::new(frontmatter_cache),
         parsed_notes: Mutex::new(HashMap::new()),
+        archive_jobs: Mutex::new(HashMap::new()),
         refresh_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
         config_json,
@@ -3489,6 +3491,753 @@ fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     }
 }
 
+const ARCHIVE_JOB_MAX_AGE: Duration = Duration::from_secs(3600);
+
+struct ArchiveJob {
+    filename: String,
+    path: PathBuf,
+    stage: String,
+    files_done: u64,
+    files_total: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+    archive_bytes: u64,
+    error: Option<String>,
+    created: SystemTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveMode {
+    Notes,
+    Media,
+    Whole,
+    Custom,
+}
+
+impl ArchiveMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ArchiveMode::Notes => "notes",
+            ArchiveMode::Media => "media",
+            ArchiveMode::Whole => "whole",
+            ArchiveMode::Custom => "custom",
+        }
+    }
+}
+
+struct ArchiveFilter {
+    mode: ArchiveMode,
+    include: HashSet<String>,
+    exclude: HashSet<String>,
+}
+
+impl ArchiveFilter {
+    fn from_request(mode: &str, include: &str, exclude: &str) -> Result<Self, String> {
+        let mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "notes" => ArchiveMode::Notes,
+            "media" => ArchiveMode::Media,
+            "whole" | "vault" | "all" => ArchiveMode::Whole,
+            "custom" => ArchiveMode::Custom,
+            other => return Err(format!("Unknown archive mode: {other}")),
+        };
+        Ok(Self {
+            mode,
+            include: parse_extension_list(include),
+            exclude: parse_extension_list(exclude),
+        })
+    }
+
+    /// Whole-vault backups and custom archives with an empty include list keep
+    /// hidden entries such as `.obsidian`. Notes/media presets skip dotfiles.
+    fn include_hidden(&self) -> bool {
+        self.mode == ArchiveMode::Whole
+            || (self.mode == ArchiveMode::Custom && self.include.is_empty())
+    }
+
+    fn matches(&self, relative: &Path) -> bool {
+        let extension = archive_extension(relative);
+        match self.mode {
+            ArchiveMode::Notes => matches!(extension.as_str(), "md" | "markdown"),
+            ArchiveMode::Media => {
+                !extension.is_empty() && !matches!(extension.as_str(), "md" | "markdown")
+            }
+            ArchiveMode::Whole => true,
+            ArchiveMode::Custom => {
+                let included = self.include.is_empty() || self.include.contains(&extension);
+                let excluded = self.exclude.contains(&extension);
+                included && !excluded
+            }
+        }
+    }
+}
+
+fn archive_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn parse_extension_list(raw: &str) -> HashSet<String> {
+    raw.split(|character: char| character == ',' || character.is_whitespace())
+        .filter_map(|part| {
+            let normalized = part
+                .trim()
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if normalized.is_empty() {
+                None
+            } else {
+                Some(normalized)
+            }
+        })
+        .collect()
+}
+
+struct ArchiveEntry {
+    path: PathBuf,
+    name: String,
+    size: u64,
+}
+
+struct CentralEntry {
+    name: String,
+    crc: u32,
+    size: u64,
+    offset: u64,
+    time: u16,
+    date: u16,
+}
+
+fn update_archive_job(job: &Arc<Mutex<ArchiveJob>>, update: impl FnOnce(&mut ArchiveJob)) {
+    if let Ok(mut guard) = job.lock() {
+        update(&mut guard);
+    }
+}
+
+fn collect_archive_files(
+    root: &Path,
+    dir: &Path,
+    filter: &ArchiveFilter,
+    include_hidden: bool,
+    entries: &mut Vec<ArchiveEntry>,
+    total_bytes: &mut u64,
+    job: &Arc<Mutex<ArchiveJob>>,
+) -> Result<(), String> {
+    let read_dir =
+        fs::read_dir(dir).map_err(|error| format!("Unable to read {}: {error}", dir.display()))?;
+    let mut children: Vec<_> = read_dir.flatten().collect();
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let name_text = name_os.to_string_lossy();
+        if !include_hidden && name_text.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_archive_files(
+                root,
+                &path,
+                filter,
+                include_hidden,
+                entries,
+                total_bytes,
+                job,
+            )?;
+        } else if file_type.is_file() {
+            if name_text.contains(".vaultlite-tmp-") {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if !filter.matches(relative) {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            let name = normalized_rel(relative);
+            entries.push(ArchiveEntry {
+                path,
+                name,
+                size: metadata.len(),
+            });
+            *total_bytes = total_bytes.saturating_add(metadata.len());
+            if entries.len() % 32 == 0 {
+                let files_total = entries.len() as u64;
+                let bytes_total = *total_bytes;
+                update_archive_job(job, |progress| {
+                    progress.files_total = files_total;
+                    progress.bytes_total = bytes_total;
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (index, slot) in table.iter_mut().enumerate() {
+            let mut value = index as u32;
+            for _ in 0..8 {
+                value = if value & 1 != 0 {
+                    0xEDB8_8320 ^ (value >> 1)
+                } else {
+                    value >> 1
+                };
+            }
+            *slot = value;
+        }
+        table
+    })
+}
+
+fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
+    let table = crc32_table();
+    let mut value = !crc;
+    for &byte in bytes {
+        value = table[((value ^ byte as u32) & 0xFF) as usize] ^ (value >> 8);
+    }
+    !value
+}
+
+fn push_le16(buffer: &mut Vec<u8>, value: u16) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_le32(buffer: &mut Vec<u8>, value: u32) {
+    buffer.extend_from_slice(&value.to_le_bytes());
+}
+
+fn utc_datetime(seconds: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let remainder = (seconds % 86_400) as u32;
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = (shifted - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (
+        year as i32,
+        month as u32,
+        day as u32,
+        remainder / 3600,
+        (remainder % 3600) / 60,
+        remainder % 60,
+    )
+}
+
+fn dos_datetime(time: SystemTime) -> (u16, u16) {
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, second) = utc_datetime(seconds);
+    let year = year.clamp(1980, 2107) as u16;
+    let date = ((year - 1980) << 9) | ((month as u16) << 5) | day as u16;
+    let time = ((hour as u16) << 11) | ((minute as u16) << 5) | (second as u16 / 2);
+    (time, date)
+}
+
+fn write_zip_bytes<W: Write>(writer: &mut W, offset: &mut u64, bytes: &[u8]) -> Result<(), String> {
+    writer
+        .write_all(bytes)
+        .map_err(|error| format!("Unable to write archive: {error}"))?;
+    *offset += bytes.len() as u64;
+    Ok(())
+}
+
+fn build_archive(
+    root: &Path,
+    filter: &ArchiveFilter,
+    output_path: &Path,
+    job: &Arc<Mutex<ArchiveJob>>,
+) -> Result<(), String> {
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    collect_archive_files(
+        root,
+        root,
+        filter,
+        filter.include_hidden(),
+        &mut entries,
+        &mut total_bytes,
+        job,
+    )?;
+    let files_total = entries.len() as u64;
+    update_archive_job(job, |progress| {
+        progress.stage = "archiving".into();
+        progress.files_total = files_total;
+        progress.bytes_total = total_bytes;
+        progress.files_done = 0;
+        progress.bytes_done = 0;
+        progress.archive_bytes = 0;
+        progress.error = None;
+    });
+    if files_total > u16::MAX as u64 {
+        return Err("Vault has too many files for the ZIP format (maximum 65535)".into());
+    }
+
+    let file = fs::File::create(output_path)
+        .map_err(|error| format!("Unable to create archive file: {error}"))?;
+    let mut writer = BufWriter::with_capacity(128 * 1024, file);
+    let mut offset = 0u64;
+    let mut central = Vec::with_capacity(entries.len());
+    let (dos_time, dos_date) = dos_datetime(SystemTime::now());
+    let mut written_bytes = 0u64;
+
+    for (completed_index, entry) in entries.iter().enumerate() {
+        if entry.size > u32::MAX as u64 {
+            return Err(format!(
+                "File is too large for the ZIP format: {}",
+                entry.name
+            ));
+        }
+        let name_bytes = entry.name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("File name is too long for the ZIP format: {}", entry.name))?;
+        if offset > u32::MAX as u64 {
+            return Err("Archive exceeds the 4 GiB ZIP format limit".into());
+        }
+        let local_offset = offset;
+        let mut local_header = Vec::with_capacity(30);
+        push_le32(&mut local_header, 0x0403_4b50);
+        push_le16(&mut local_header, 20);
+        push_le16(&mut local_header, 0x0808);
+        push_le16(&mut local_header, 0);
+        push_le16(&mut local_header, dos_time);
+        push_le16(&mut local_header, dos_date);
+        push_le32(&mut local_header, 0);
+        push_le32(&mut local_header, 0);
+        push_le32(&mut local_header, 0);
+        push_le16(&mut local_header, name_len);
+        push_le16(&mut local_header, 0);
+        write_zip_bytes(&mut writer, &mut offset, &local_header)?;
+        write_zip_bytes(&mut writer, &mut offset, name_bytes)?;
+
+        let mut source = fs::File::open(&entry.path)
+            .map_err(|error| format!("Unable to read {}: {error}", entry.name))?;
+        let mut crc = 0u32;
+        let mut size = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = source
+                .read(&mut buffer)
+                .map_err(|error| format!("Unable to read {}: {error}", entry.name))?;
+            if count == 0 {
+                break;
+            }
+            let chunk = &buffer[..count];
+            crc = crc32_update(crc, chunk);
+            write_zip_bytes(&mut writer, &mut offset, chunk)?;
+            size += count as u64;
+            if size > u32::MAX as u64 {
+                return Err(format!(
+                    "File is too large for the ZIP format: {}",
+                    entry.name
+                ));
+            }
+            let done_bytes = written_bytes + size;
+            let archive_bytes = offset;
+            update_archive_job(job, |progress| {
+                progress.bytes_done = done_bytes;
+                progress.archive_bytes = archive_bytes;
+            });
+        }
+        let mut descriptor = Vec::with_capacity(16);
+        push_le32(&mut descriptor, 0x0807_4b50);
+        push_le32(&mut descriptor, crc);
+        push_le32(&mut descriptor, size as u32);
+        push_le32(&mut descriptor, size as u32);
+        write_zip_bytes(&mut writer, &mut offset, &descriptor)?;
+        central.push(CentralEntry {
+            name: entry.name.clone(),
+            crc,
+            size,
+            offset: local_offset,
+            time: dos_time,
+            date: dos_date,
+        });
+        written_bytes += size;
+        let completed_files = completed_index as u64 + 1;
+        let archive_bytes = offset;
+        update_archive_job(job, |progress| {
+            progress.files_done = completed_files;
+            progress.bytes_done = written_bytes;
+            progress.archive_bytes = archive_bytes;
+        });
+    }
+
+    update_archive_job(job, |progress| {
+        progress.stage = "finalizing".into();
+    });
+    if offset > u32::MAX as u64 {
+        return Err("Archive exceeds the 4 GiB ZIP format limit".into());
+    }
+    let central_offset = offset;
+    for entry in &central {
+        let name_bytes = entry.name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("File name is too long for the ZIP format: {}", entry.name))?;
+        let local_offset = u32::try_from(entry.offset)
+            .map_err(|_| "Archive exceeds the 4 GiB ZIP format limit".to_string())?;
+        let size = u32::try_from(entry.size)
+            .map_err(|_| format!("File is too large for the ZIP format: {}", entry.name))?;
+        let mut header = Vec::with_capacity(46);
+        push_le32(&mut header, 0x0201_4b50);
+        push_le16(&mut header, 20);
+        push_le16(&mut header, 20);
+        push_le16(&mut header, 0x0808);
+        push_le16(&mut header, 0);
+        push_le16(&mut header, entry.time);
+        push_le16(&mut header, entry.date);
+        push_le32(&mut header, entry.crc);
+        push_le32(&mut header, size);
+        push_le32(&mut header, size);
+        push_le16(&mut header, name_len);
+        push_le16(&mut header, 0);
+        push_le16(&mut header, 0);
+        push_le16(&mut header, 0);
+        push_le16(&mut header, 0);
+        push_le32(&mut header, 0);
+        push_le32(&mut header, local_offset);
+        write_zip_bytes(&mut writer, &mut offset, &header)?;
+        write_zip_bytes(&mut writer, &mut offset, name_bytes)?;
+    }
+    let central_size = offset - central_offset;
+    let entry_count = u16::try_from(central.len())
+        .map_err(|_| "Vault has too many files for the ZIP format (maximum 65535)".to_string())?;
+    let central_offset_u32 = u32::try_from(central_offset)
+        .map_err(|_| "Archive exceeds the 4 GiB ZIP format limit".to_string())?;
+    let central_size_u32 = u32::try_from(central_size)
+        .map_err(|_| "Archive exceeds the 4 GiB ZIP format limit".to_string())?;
+    let mut eocd = Vec::with_capacity(22);
+    push_le32(&mut eocd, 0x0605_4b50);
+    push_le16(&mut eocd, 0);
+    push_le16(&mut eocd, 0);
+    push_le16(&mut eocd, entry_count);
+    push_le16(&mut eocd, entry_count);
+    push_le32(&mut eocd, central_size_u32);
+    push_le32(&mut eocd, central_offset_u32);
+    push_le16(&mut eocd, 0);
+    write_zip_bytes(&mut writer, &mut offset, &eocd)?;
+    writer
+        .flush()
+        .map_err(|error| format!("Unable to finalize archive: {error}"))?;
+    drop(writer);
+    let archive_bytes = fs::metadata(output_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(offset);
+    update_archive_job(job, |progress| {
+        progress.stage = "ready".into();
+        progress.files_done = progress.files_total;
+        progress.bytes_done = progress.bytes_total;
+        progress.archive_bytes = archive_bytes;
+        progress.error = None;
+    });
+    Ok(())
+}
+
+fn archive_timestamp() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, _) = utc_datetime(seconds);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}")
+}
+
+fn archive_filename(root: &Path, mode: &str) -> String {
+    let sanitized: String = vault_name(root)
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base = sanitized.trim_matches('-');
+    let base = if base.is_empty() { "vault" } else { base };
+    format!("{base}-{mode}-{}.zip", archive_timestamp())
+}
+
+fn archive_job_json(job_id: &str, job: &ArchiveJob) -> String {
+    format!(
+        "{{\"job\":{},\"filename\":{},\"stage\":{},\"files_done\":{},\"files_total\":{},\"bytes_done\":{},\"bytes_total\":{},\"archive_bytes\":{},\"error\":{}}}",
+        json_string(job_id),
+        json_string(&job.filename),
+        json_string(&job.stage),
+        job.files_done,
+        job.files_total,
+        job.bytes_done,
+        job.bytes_total,
+        job.archive_bytes,
+        job.error
+            .as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".to_string())
+    )
+}
+
+fn cleanup_archive_jobs(state: &AppState) {
+    let Ok(mut jobs) = state.archive_jobs.lock() else {
+        return;
+    };
+    let mut expired = Vec::new();
+    for (job_id, job) in jobs.iter() {
+        let old = job
+            .lock()
+            .ok()
+            .and_then(|progress| progress.created.elapsed().ok())
+            .map(|age| age > ARCHIVE_JOB_MAX_AGE)
+            .unwrap_or(false);
+        if old {
+            expired.push(job_id.clone());
+        }
+    }
+    for job_id in expired {
+        if let Some(job) = jobs.remove(&job_id) {
+            if let Ok(progress) = job.lock() {
+                let _ = fs::remove_file(&progress.path);
+            }
+        }
+    }
+}
+
+fn read_archive_job_request(request: &mut tiny_http::Request) -> Option<String> {
+    let body = read_limited_body(request, 4096).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&body).ok()?;
+    let job = value.get("job")?.as_str()?.trim().to_string();
+    if job.is_empty()
+        || job.len() > 128
+        || !job.chars().all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(job)
+}
+
+fn start_archive_job(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let body = match read_limited_body(&mut request, 64 * 1024) {
+        Ok(body) => body,
+        Err(_) => {
+            send_text(
+                request,
+                400,
+                "Invalid archive request".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+    };
+    let value: serde_yaml::Value = serde_yaml::from_str(&body).unwrap_or(serde_yaml::Value::Null);
+    let mode = value
+        .get("mode")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("notes");
+    let include = value
+        .get("include")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let exclude = value
+        .get("exclude")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let filter = match ArchiveFilter::from_request(mode, include, exclude) {
+        Ok(filter) => filter,
+        Err(error) => {
+            send_text(request, 400, error, "text/plain; charset=utf-8");
+            return;
+        }
+    };
+    cleanup_archive_jobs(state);
+    let job_id = session_token();
+    let filename = archive_filename(&state.root, filter.mode.as_str());
+    let path = env::temp_dir().join(format!(
+        "vaultlite-archive-{}-{}.zip",
+        process::id(),
+        job_id
+    ));
+    let job = Arc::new(Mutex::new(ArchiveJob {
+        filename: filename.clone(),
+        path: path.clone(),
+        stage: "scanning".into(),
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        archive_bytes: 0,
+        error: None,
+        created: SystemTime::now(),
+    }));
+    if let Ok(mut jobs) = state.archive_jobs.lock() {
+        jobs.insert(job_id.clone(), Arc::clone(&job));
+    }
+    let root = state.root.clone();
+    let output_path = path.clone();
+    thread::spawn(move || {
+        if let Err(error) = build_archive(&root, &filter, &output_path, &job) {
+            let _ = fs::remove_file(&output_path);
+            update_archive_job(&job, |progress| {
+                progress.stage = "error".into();
+                progress.error = Some(error);
+            });
+        }
+    });
+    send_text(
+        request,
+        200,
+        format!(
+            "{{\"job\":{},\"filename\":{}}}",
+            json_string(&job_id),
+            json_string(&filename)
+        ),
+        "application/json; charset=utf-8",
+    );
+}
+
+fn archive_status_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let Some(job_id) = read_archive_job_request(&mut request) else {
+        send_text(
+            request,
+            400,
+            "Invalid archive job".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let job = state
+        .archive_jobs
+        .lock()
+        .ok()
+        .and_then(|jobs| jobs.get(&job_id).cloned());
+    let Some(job) = job else {
+        send_text(
+            request,
+            404,
+            "Archive job not found".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let body = match job.lock() {
+        Ok(progress) => archive_job_json(&job_id, &progress),
+        Err(_) => {
+            send_text(
+                request,
+                500,
+                "Unable to read archive progress".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+    };
+    send_text(request, 200, body, "application/json; charset=utf-8");
+}
+
+fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let Some(job_id) = read_archive_job_request(&mut request) else {
+        send_text(
+            request,
+            400,
+            "Invalid archive job".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let job = state
+        .archive_jobs
+        .lock()
+        .ok()
+        .and_then(|jobs| jobs.get(&job_id).cloned());
+    let Some(job) = job else {
+        send_text(
+            request,
+            404,
+            "Archive job not found".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let (path, ready) = match job.lock() {
+        Ok(progress) => (progress.path.clone(), progress.stage == "ready"),
+        Err(_) => {
+            send_text(
+                request,
+                500,
+                "Unable to read archive".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+    };
+    if !ready {
+        send_text(
+            request,
+            409,
+            "Archive is not ready yet".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
+    let Ok(file) = fs::File::open(&path) else {
+        send_text(
+            request,
+            500,
+            "Unable to open archive".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let mut response = Response::from_file(file);
+    for (name, value) in [
+        ("Content-Type", "application/zip"),
+        (
+            "Content-Disposition",
+            "attachment; filename=\"vault-archive.zip\"",
+        ),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+    ] {
+        if let Ok(header) = Header::from_bytes(name, value) {
+            response = response.with_header(header);
+        }
+    }
+    let _ = request.respond(response);
+    if let Ok(mut jobs) = state.archive_jobs.lock() {
+        jobs.remove(&job_id);
+    }
+    let _ = fs::remove_file(&path);
+}
+
 /// Result of saving an edited note, separated from HTTP handling for tests.
 enum SaveOutcome {
     Saved { etag: String },
@@ -3649,6 +4398,9 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         return;
     }
     match route {
+        "/api/archive" => start_archive_job(request, state),
+        "/api/archive/status" => archive_status_request(request, state),
+        "/api/archive/download" => archive_download_request(request, state),
         "/api/open-config-folder" => {
             let folder = config::config_dir();
             let result = fs::create_dir_all(&folder).and_then(|_| open_folder(&folder));
@@ -5497,8 +6249,9 @@ mod page_tests {
         request.push_str("\r\n");
         request.push_str(body);
         stream.write_all(request.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
+        let mut response_bytes = Vec::new();
+        stream.read_to_end(&mut response_bytes).unwrap();
+        let response = String::from_utf8_lossy(&response_bytes);
         let (head, response_body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
         let status = head
             .lines()
@@ -5513,6 +6266,122 @@ mod page_tests {
             }
         }
         (status, parsed_headers, response_body.to_string())
+    }
+
+    fn read_zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let eocd = (0..=bytes.len().saturating_sub(4))
+            .rev()
+            .find(|&index| bytes[index..index + 4] == [0x50, 0x4b, 0x05, 0x06])
+            .expect("ZIP EOCD");
+        let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+        let central_offset =
+            u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let mut position = central_offset;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            assert_eq!(&bytes[position..position + 4], &[0x50, 0x4b, 0x01, 0x02]);
+            let size = u32::from_le_bytes(bytes[position + 24..position + 28].try_into().unwrap())
+                as usize;
+            let name_len =
+                u16::from_le_bytes([bytes[position + 28], bytes[position + 29]]) as usize;
+            let extra_len =
+                u16::from_le_bytes([bytes[position + 30], bytes[position + 31]]) as usize;
+            let comment_len =
+                u16::from_le_bytes([bytes[position + 32], bytes[position + 33]]) as usize;
+            let local_offset =
+                u32::from_le_bytes(bytes[position + 42..position + 46].try_into().unwrap())
+                    as usize;
+            let name =
+                String::from_utf8(bytes[position + 46..position + 46 + name_len].to_vec()).unwrap();
+            assert_eq!(
+                &bytes[local_offset..local_offset + 4],
+                &[0x50, 0x4b, 0x03, 0x04]
+            );
+            let local_name_len =
+                u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
+            let local_extra_len =
+                u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
+            let data_start = local_offset + 30 + local_name_len + local_extra_len;
+            entries.push((name, bytes[data_start..data_start + size].to_vec()));
+            position += 46 + name_len + extra_len + comment_len;
+        }
+        entries
+    }
+
+    #[test]
+    fn archive_filters_cover_presets_custom_and_whole_vault() {
+        let root = temp_vault("archive");
+        fs::write(root.join("Note.md"), "# Note\n").unwrap();
+        fs::write(root.join("Other.markdown"), "other").unwrap();
+        fs::write(root.join("image.png"), b"pngdata").unwrap();
+        fs::write(root.join("doc.pdf"), b"%PDF").unwrap();
+        fs::write(root.join("secret.txt"), b"text").unwrap();
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        fs::write(root.join(".obsidian/app.json"), "{}").unwrap();
+
+        let build = |mode: &str, include: &str, exclude: &str| -> Vec<(String, Vec<u8>)> {
+            let filter = ArchiveFilter::from_request(mode, include, exclude).unwrap();
+            let out_dir = temp_vault("archive-out");
+            let output = out_dir.join("out.zip");
+            let job = Arc::new(Mutex::new(ArchiveJob {
+                filename: "out.zip".into(),
+                path: output.clone(),
+                stage: "scanning".into(),
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                archive_bytes: 0,
+                error: None,
+                created: SystemTime::now(),
+            }));
+            build_archive(&root, &filter, &output, &job).unwrap();
+            let bytes = fs::read(&output).unwrap();
+            let entries = read_zip_entries(&bytes);
+            let progress = job.lock().unwrap();
+            assert_eq!(progress.stage, "ready");
+            assert_eq!(progress.files_done, entries.len() as u64);
+            assert_eq!(progress.error, None);
+            let _ = fs::remove_dir_all(&out_dir);
+            entries
+        };
+        let names = |entries: &[(String, Vec<u8>)]| -> Vec<String> {
+            entries.iter().map(|(name, _)| name.clone()).collect()
+        };
+
+        let notes = build("notes", "", "");
+        assert_eq!(names(&notes), vec!["Note.md", "Other.markdown"]);
+        assert_eq!(
+            notes
+                .iter()
+                .find(|(name, _)| name == "Note.md")
+                .map(|(_, bytes)| bytes.as_slice()),
+            Some(b"# Note\n".as_slice())
+        );
+
+        let media = names(&build("media", "", ""));
+        assert!(!media.contains(&"Note.md".to_string()));
+        assert!(media.contains(&"image.png".to_string()));
+        assert!(media.contains(&"doc.pdf".to_string()));
+        assert!(media.contains(&"secret.txt".to_string()));
+        assert!(!media.iter().any(|name| name.starts_with(".obsidian")));
+
+        let whole = names(&build("whole", "", ""));
+        assert!(whole.iter().any(|name| name == ".obsidian/app.json"));
+        assert!(whole.contains(&"Note.md".to_string()));
+        assert!(whole.contains(&"secret.txt".to_string()));
+
+        let custom = names(&build("custom", "MD, .PNG", "png"));
+        assert_eq!(custom, vec!["Note.md"]);
+        let custom_exclude = names(&build("custom", "", "pdf"));
+        assert!(!custom_exclude.contains(&"doc.pdf".to_string()));
+        assert!(custom_exclude.contains(&"Note.md".to_string()));
+        assert!(custom_exclude
+            .iter()
+            .any(|name| name == ".obsidian/app.json"));
+        let custom_empty = names(&build("custom", "", ""));
+        assert_eq!(custom_empty, whole);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5600,6 +6469,85 @@ mod page_tests {
         assert!(fs::read_to_string(root.join("Note.md"))
             .unwrap()
             .contains("updated content"));
+
+        let (status, _, _) = http_request(
+            port,
+            "POST",
+            "/api/archive",
+            &[("Content-Type", "application/json")],
+            "{\"mode\":\"notes\"}",
+        );
+        assert_eq!(status, 403);
+        let (status, _, body) = http_request(
+            port,
+            "POST",
+            "/api/archive",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            "{\"mode\":\"notes\"}",
+        );
+        assert_eq!(status, 200);
+        let job = body
+            .split("\"job\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("archive job id")
+            .to_string();
+        let status_body = format!("{{\"job\":\"{job}\"}}");
+        let mut ready = false;
+        for _ in 0..300 {
+            let (status, _, body) = http_request(
+                port,
+                "POST",
+                "/api/archive/status",
+                &[
+                    ("X-VaultLite-Token", "test-token"),
+                    ("Content-Type", "application/json"),
+                ],
+                &status_body,
+            );
+            assert_eq!(status, 200);
+            if body.contains("\"stage\":\"error\"") {
+                panic!("archive failed: {body}");
+            }
+            if body.contains("\"stage\":\"ready\"") {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "archive did not become ready");
+        let (status, headers, body) = http_request(
+            port,
+            "POST",
+            "/api/archive/download",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            &status_body,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/zip")
+        );
+        assert!(body.starts_with("PK"));
+        assert!(body.contains("Note.md"));
+        let (status, _, _) = http_request(
+            port,
+            "POST",
+            "/api/archive/status",
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            &status_body,
+        );
+        assert_eq!(status, 404);
+
         let (status, _, _) = http_request(port, "GET", "/note/..%2F..%2Fetc%2Fpasswd", &[], "");
         assert_eq!(status, 404);
         let (status, _, _) = http_request(port, "GET", "/note/Missing%2Emd", &[], "");

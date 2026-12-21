@@ -30,6 +30,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("toggle-justify", ""),
     ("copy-note", ""),
     ("open-in-obsidian", ""),
+    ("archive-vault", ""),
+    ("toggle-android-launcher", ""),
     ("exit-app", ""),
     ("open-config-folder", ""),
 ];
@@ -254,7 +256,8 @@ fn write_template(path: &Path) -> std::io::Result<()> {
          #   expand-folders, font-increase, font-decrease, reset-font-size,\n\
          #   toggle-left-wrap, toggle-right-wrap, choose-palette, go-home,\n\
          #   open-graph, toggle-local-graph, toggle-edit-mode, toggle-toc-level-one,\n\
-         #   toggle-justify, copy-note, open-in-obsidian, exit-app, open-config-folder\n\
+         #   toggle-justify, copy-note, open-in-obsidian, archive-vault,\n\
+         #   toggle-android-launcher (Android app only), exit-app, open-config-folder\n\
          \n\
          [commands]\n",
     );
@@ -359,6 +362,8 @@ mod tests {
         assert!(json.contains("\"open-in-obsidian\":\"\""));
         assert!(json.contains("\"exit-app\":\"\""));
         assert!(json.contains("\"open-config-folder\":\"\""));
+        assert!(json.contains("\"archive-vault\":\"\""));
+        assert!(json.contains("\"toggle-android-launcher\":\"\""));
     }
 
     #[test]

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Android vault selector:** hide the native vault/port launcher controls once the bundled server opens in the WebView, and expose them again from an Android-only left-side folder button or the **Show or hide vault selector** command palette command via a `vaultliteAndroid` JavaScript bridge. Relaunching the app shows the selector again and never auto-opens the last vault.
+- **Archive and download vault:** add an `Archive and download vault` command with **Notes only**, **All media & attachments**, **Whole vault (including .obsidian)**, and **Custom extensions** options. Custom mode shows include/exclude extension fields (space/comma separated; empty include/exclude means whole vault; excludes override includes). Archives are built in the background as standard stored ZIPs with scanning/archiving/finalizing/downloading progress, token-protected POST endpoints, and automatic cleanup.
+
 ## [1.1.0-preview.1] - 2026-12-21
 
 - **Live vault watching and incremental indexing:** poll vault metadata (`VAULTLITE_WATCH_MS`, default 1000 ms), reuse parsed links/search text for unchanged Markdown files (and reuse the vault index/navigator cache when only file contents changed), use a single-file fast path for saves, atomically swap coherent vault snapshots, and expose `/revision` plus `/fragment/nav`. The browser refreshes the tree and current view automatically when files are edited, added, or removed, and reloads/marks the editor appropriately.

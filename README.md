@@ -49,8 +49,11 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
 3. Tap **Pick…** to choose a folder from Android’s document picker (local-storage folders are resolved to their filesystem path), or enter the path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
-4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server and loads it in the WebView. **Open in browser** launches the same local URL in an external browser.
-5. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link and a **Share LAN link** button.
+4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server, hides the vault/port launcher controls, and loads the vault full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
+5. After opening a vault, use the Android-only folder button on the left side or the **Show or hide vault selector** command in the command palette to bring the vault/port controls back at any time.
+6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link and a **Share LAN link** button.
+
+On relaunch, the Android app always shows the vault selector again and does not automatically reopen the last vault. The last vault path and port are remembered in the input fields for convenience.
 
 The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher. Release builds can be signed by setting `VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`, `VAULTLITE_KEY_ALIAS`, and `VAULTLITE_KEY_PASSWORD` (the Release workflow accepts a base64-encoded keystore in the `VAULTLITE_KEYSTORE_BASE64` secret plus the other values as secrets). Without a keystore the workflow builds the debug APK.
 
@@ -125,6 +128,14 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Preserves the application shell and file tree when navigating between notes, image previews, Bases, and Canvas views. These view changes fetch only the content fragment.
 - Supports browser Back and Forward navigation between views.
 
+### Archive and download
+
+- Run **Archive and download vault** from the command palette to create and download a ZIP backup of the vault currently being served.
+- Choose a preset: **Notes only** (`.md`, `.markdown`), **All media & attachments** (non-note files outside hidden folders), **Whole vault** (everything, including `.obsidian`), or **Custom extensions**.
+- Custom extensions reveals **Include extensions** and **Exclude extensions** inputs. Enter space- or comma-separated extensions such as `md png pdf` or `.md, .png`; leading dots are optional and matching is case-insensitive. Excludes override includes. Leaving include and exclude empty archives the whole vault, including `.obsidian`.
+- Progress is shown from scanning, writing the archive, finalizing, and downloading through completion. Archives are built in the background on the server and downloaded through token-protected local endpoints (POST-only, loopback-only).
+- ZIP files are built with the standard stored (uncompressed) method, so no external compression tool is required. Archives are limited to 4 GiB and 65,535 files.
+
 ### Performance and file handling
 
 - Indexes the vault once at startup for constant-time path, filename, and stem lookups; files are scanned without per-file canonicalization syscalls.
@@ -194,6 +205,8 @@ The following commands are available from the palette and have no default shortc
 - Toggle justified text
 - Copy the current note
 - Open the current note in Obsidian
+- Archive and download vault
+- Show or hide vault selector (Android app only)
 - Open the VaultLite configuration folder
 - Exit VaultLite and stop the server
 

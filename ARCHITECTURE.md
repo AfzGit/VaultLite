@@ -55,7 +55,12 @@ into clearly commented sections (index, rendering, routes, launcher, tests).
   excluded from Android builds, and Android is treated as a CLI-only target.
   The Android activity also offers a document-tree folder picker that resolves
   local-storage tree URIs to filesystem paths, an **Open in browser** button,
-  and a **Share LAN link** action when LAN mode is active.
+  and a **Share LAN link** action when LAN mode is active. Launcher controls
+  live in a `launcherPanel` that is hidden (and the WebView shown) as soon as
+  the server URL is ready; a `vaultliteAndroid` JavaScript bridge lets the web
+  UI toggle it back from an Android-only left-side button or the
+  `toggle-android-launcher` command. Relaunching the activity shows the
+  selector again and never auto-starts the last vault.
 
 `start_server_for_vault` remains a test-only in-process server helper used by
 the Rust HTTP integration test; it returns a `RunningServer` whose `Drop`
@@ -93,7 +98,10 @@ LAN IPv4 address, and `lan_url` formats the shareable `http://<ip>:<port>/` link
 | `/asset/<path>` | Image bytes referenced by notes. |
 | `/raw/<path>` | Raw Markdown used by “Copy note” and edit mode; includes an `ETag` header for optimistic concurrency. |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML, possibly `202` while indexing. |
-| `/api/*` | Token-protected POST endpoints for editing, launcher/commands/exit. |
+| `/api/archive` | Start a background ZIP archive job from a JSON mode/include/exclude request. |
+| `/api/archive/status` | Poll archive job stage (`scanning`, `archiving`, `finalizing`, `ready`, `error`) and byte/file progress. |
+| `/api/archive/download` | Stream the completed archive with attachment headers and remove the job/temp file afterward. |
+| `/api/*` | Token-protected POST endpoints for editing, archiving, launcher/commands/exit. |
 
 All filesystem paths pass through `safe_join`, which percent-decodes, rejects
 absolute paths and `..` components, and canonicalizes the result under the vault
@@ -112,8 +120,32 @@ by `api_authorized`; they are used by note saving, “open config folder”, and
 host actions even though they receive the page token. Note saving additionally
 requires an existing Markdown file under the vault, a size limit, and optional
 optimistic concurrency via `X-VaultLite-If-Match: <ETag>` (returning `409` on
-mismatch unless `X-VaultLite-Force: 1`). Never move these actions to
-unauthenticated GET routes.
+mismatch unless `X-VaultLite-Force: 1`). Archive creation/status/download use
+the same POST-only loopback + token rules; archive jobs are stored in memory
+with temp files and cleaned up after download or after one hour. Never move
+these actions to unauthenticated GET routes.
+
+### Archive writer
+
+`ArchiveFilter` implements the presets and custom extension filters shared by
+the HTTP API and UI:
+
+- `notes`: Markdown files (`.md`, `.markdown`) outside hidden folders.
+- `media`: non-Markdown files with extensions outside hidden folders.
+- `whole`: every non-symlink file, including `.obsidian` and other dotfiles.
+- `custom`: extension include/exclude sets parsed from space/comma-separated
+  input. Include empty means all files (including hidden entries); excludes
+  override includes; both empty equals a whole-vault archive.
+
+`build_archive` scans files (updating `scanning` progress), writes a standard
+stored ZIP with CRC32 checksums, local headers, data descriptors, central
+directory, and EOCD to a temp file, and updates progress through `archiving`,
+`finalizing`, and `ready`/`error`. No compression dependency is required. The
+frontend archive dialog polls status every 150 ms, displays each stage and
+byte/file counts, streams the download with a progress bar, and saves via an
+object URL. The Android WebView bridge (`vaultliteAndroid.toggleLauncher`)
+backs the Android-only left-side button and command; the bridge does not exist
+in normal browsers, so those controls stay hidden outside the APK.
 
 ## Vault index and link resolution
 
@@ -322,11 +354,16 @@ sections:
    block-id anchors, and polls `/revision` to refresh the tree/view when the
    vault changes. Keyboard modifiers and external links fall through to the
    browser.
-8. **Commands and shortcuts** — commands are declared in one array; their
+8. **Archive dialog** — `openArchiveDialog` shows preset/custom extension
+   options, toggles the custom inputs, polls `/api/archive/status`, and streams
+   `/api/archive/download` while rendering scanning/archiving/finalizing/
+   downloading progress before saving the blob. Escape or Cancel closes it.
+9. **Commands and shortcuts** — commands are declared in one array; their
    bindings come from `window.__VAULTLITE_CONFIG__.bindings` (generated from
-   `commands.conf`). `bindingMatches` handles platform modifiers.
-9. **Initial view** — syncs the active file, initializes the canvas and graph,
-   and hydrates backlinks.
+   `commands.conf`). `bindingMatches` handles platform modifiers. The Android
+   launcher command is appended only when `window.vaultliteAndroid` exists.
+10. **Initial view** — syncs the active file, initializes the canvas and graph,
+    and hydrates backlinks.
 
 ### Table of contents behaviour
 
@@ -425,9 +462,11 @@ externally, and **Share LAN link** shares the LAN URL when active. `HOME`,
 Servers bind localhost (or `0.0.0.0` in LAN mode); the activity parses the
 localhost URL from server output and hands it to a WebView with JavaScript and
 DOM storage enabled (needed for preferences and in-page navigation). WebView
-links to non-localhost hosts open in the system browser. The activity saves its active vault/port in instance state and restarts the
-bundled server automatically when Android recreates it after a configuration
-change. The app ships a vector
+links to non-localhost hosts open in the system browser. The selector UI lives in a panel that is hidden once the WebView loads the
+served vault. A `vaultliteAndroid` JavaScript bridge exposes `toggleLauncher()`
+for the web UI's Android-only button and command; the panel is shown again on
+errors/stop or on demand. Relaunching shows the selector and never auto-opens
+the last vault. The app ships a vector
 launcher icon, and Gradle reads optional release signing settings from
 `VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`,
 `VAULTLITE_KEY_ALIAS`, and `VAULTLITE_KEY_PASSWORD` (the Release workflow

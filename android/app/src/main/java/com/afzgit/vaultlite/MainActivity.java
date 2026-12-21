@@ -17,6 +17,7 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -52,13 +53,12 @@ public class MainActivity extends Activity {
     private CheckBox lanCheckBox;
     private TextView lanWarningView;
     private TextView statusView;
+    private LinearLayout launcherPanel;
     private WebView webView;
     private SharedPreferences preferences;
     private volatile Process serverProcess;
     private String lastLocalUrl;
     private String lastLanUrl;
-    private String activeVaultPath;
-    private int activePort;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -166,34 +166,33 @@ public class MainActivity extends Activity {
             }
         });
 
-        root.addView(toolbar);
-        root.addView(portRow);
-        root.addView(actionsRow);
-        root.addView(lanCheckBox);
-        root.addView(lanWarningView);
-        root.addView(statusView);
+        webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void toggleLauncher() {
+                runOnUiThread(() -> setLauncherVisible(launcherPanel.getVisibility() != View.VISIBLE));
+            }
+        }, "vaultliteAndroid");
+
+        launcherPanel = new LinearLayout(this);
+        launcherPanel.setOrientation(LinearLayout.VERTICAL);
+        launcherPanel.addView(toolbar);
+        launcherPanel.addView(portRow);
+        launcherPanel.addView(actionsRow);
+        launcherPanel.addView(lanCheckBox);
+        launcherPanel.addView(lanWarningView);
+        launcherPanel.addView(statusView);
+
+        webView.setVisibility(View.GONE);
+        root.addView(launcherPanel);
         root.addView(webView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
-        if (savedInstanceState != null && savedInstanceState.getBoolean("serving", false)) {
-            String savedPath = savedInstanceState.getString("vault", "");
-            int savedPort = savedInstanceState.getInt("port", 0);
-            if (!savedPath.isEmpty()) {
-                vaultPathInput.setText(savedPath);
-                portInput.setText(String.valueOf(savedPort));
-                startVault(savedPath, savedPort);
-            }
-        }
     }
 
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        outState.putBoolean("serving", serverProcess != null);
-        outState.putString("vault", activeVaultPath != null
-                ? activeVaultPath
-                : vaultPathInput.getText().toString().trim());
-        outState.putInt("port", activePort);
+    private void setLauncherVisible(boolean visible) {
+        if (launcherPanel != null) {
+            launcherPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
     }
 
     private int dp(int value) {
@@ -320,8 +319,6 @@ public class MainActivity extends Activity {
     }
 
     private void startVault(String path, int port) {
-        activeVaultPath = path;
-        activePort = port;
         preferences.edit()
                 .putString("vault", path)
                 .putString("port", String.valueOf(port))
@@ -425,6 +422,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 statusView.setText("Unable to start VaultLite: " + message);
                 setControlsEnabled(true);
+                setLauncherVisible(true);
             });
             return;
         }
@@ -458,6 +456,8 @@ public class MainActivity extends Activity {
                             lastLocalUrl = url;
                             browserButton.setEnabled(true);
                             statusView.setText("Serving " + vaultPath);
+                            setLauncherVisible(false);
+                            webView.setVisibility(View.VISIBLE);
                             webView.loadUrl(url);
                             setControlsEnabled(true);
                         }
@@ -477,6 +477,7 @@ public class MainActivity extends Activity {
                     shareButton.setVisibility(View.GONE);
                     statusView.setText("VaultLite server stopped (" + detail + ")");
                     setControlsEnabled(true);
+                    setLauncherVisible(true);
                 });
             }
         } catch (Exception error) {
@@ -488,6 +489,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     statusView.setText("VaultLite server error: " + message);
                     setControlsEnabled(true);
+                    setLauncherVisible(true);
                 });
             }
         }

@@ -30,7 +30,9 @@ const configDir = path.join(base, 'config');
 const backupsDir = path.join(base, 'backups');
 await mkdir(vault, { recursive: true });
 await mkdir(path.join(vault, 'Folder'), { recursive: true });
+await mkdir(path.join(vault, '.obsidian'), { recursive: true });
 await mkdir(configDir, { recursive: true });
+await writeFile(path.join(vault, '.obsidian', 'app.json'), '{"theme":"obsidian"}');
 const homePath = path.join(vault, 'Home.md');
 const targetPath = path.join(vault, 'Target.md');
 await writeFile(homePath, '# Home\n\nWelcome to the **vault** with token xylophone.\n\n[[Target]]\n');
@@ -38,6 +40,7 @@ await writeFile(targetPath, '# Target\n\n## Part\n\nTarget body with [[Home]].\n
 await writeFile(path.join(vault, 'Other.md'), '# Other\n\nAnother note here.\n');
 await writeFile(path.join(vault, 'Folder', 'Deep.md'), '# Deep\n\nNested folder note.\n');
 await writeFile(path.join(vault, 'Media.md'), '# Media\n\n![[photo.png]]\n');
+await writeFile(path.join(vault, 'excluded.pdf'), 'PDFSENTINEL-EXCLUDED');
 await writeFile(
   path.join(vault, 'photo.png'),
   Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nG0AAAAASUVORK5CYII=', 'base64'),
@@ -89,6 +92,7 @@ try {
     .filter(button => button.offsetParent !== null && !(button.getAttribute('aria-label') || button.title || button.textContent.trim()))
     .map(button => button.outerHTML.slice(0, 120)));
   assert.deepEqual(unnamedButtons, [], 'all visible buttons need an accessible name');
+  assert.equal(await page.locator('#android-launcher-toggle').isVisible(), false);
 
   // Full-text search returns snippets, highlights, and navigates.
   await page.fill('#vault-search', 'xylophone');
@@ -174,6 +178,59 @@ try {
   // Image view hydrates backlinks.
   await page.goto(serverUrl + 'image/photo%2Epng');
   await page.waitForFunction(() => document.getElementById('backlinks')?.textContent.includes('Media'));
+
+  // Archive vault command: custom extensions, progress, and download.
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'archive');
+  await page.waitForSelector('.command-option');
+  assert((await page.locator('.command-option').first().innerText()).includes('Archive and download vault'));
+  await page.locator('.command-option').first().click();
+  await page.waitForSelector('#archive-dialog:not([hidden])');
+  assert.equal(await page.locator('input[name="archive-mode"]').count(), 4);
+  assert.equal(await page.locator('#archive-custom-options').isVisible(), false);
+  await page.check('input[name="archive-mode"][value="custom"]');
+  await page.waitForSelector('#archive-custom-options:not([hidden])');
+  await page.fill('#archive-include', 'md pdf');
+  await page.fill('#archive-exclude', 'pdf');
+  const downloadPromise = page.waitForEvent('download', { timeout: 15000 });
+  await page.click('#archive-start');
+  await page.waitForSelector('#archive-progress:not([hidden])');
+  const download = await downloadPromise;
+  await page.waitForFunction(() => document.getElementById('archive-stage')?.textContent === 'Archive downloaded');
+  assert(download.suggestedFilename().endsWith('.zip'));
+  const archiveBytes = await readFile(await download.path());
+  assert(archiveBytes.includes(Buffer.from('Home.md')));
+  assert(archiveBytes.includes(Buffer.from('Target.md')));
+  assert(!archiveBytes.includes(Buffer.from('excluded.pdf')));
+  assert(!archiveBytes.includes(Buffer.from('PDFSENTINEL-EXCLUDED')));
+  assert(!archiveBytes.includes(Buffer.from('.obsidian/app.json')));
+  await page.click('#archive-cancel');
+  await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
+
+  // Android-only vault selector button and command require the WebView bridge.
+  const androidContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await androidContext.addInitScript(() => {
+    window.__androidToggles = 0;
+    window.vaultliteAndroid = {
+      toggleLauncher() { window.__androidToggles += 1; }
+    };
+  });
+  const androidPage = await androidContext.newPage();
+  androidPage.on('pageerror', error => errors.push(String(error)));
+  await androidPage.goto(serverUrl + 'note/Home%2Emd');
+  await androidPage.waitForSelector('#android-launcher-toggle:not([hidden])');
+  assert(await androidPage.locator('#android-launcher-toggle').isVisible());
+  await androidPage.click('#android-launcher-toggle');
+  assert.equal(await androidPage.evaluate(() => window.__androidToggles), 1);
+  await androidPage.click('#open-command-palette');
+  await androidPage.waitForSelector('#command-palette:not([hidden])');
+  await androidPage.fill('#command-input', 'vault selector');
+  await androidPage.waitForSelector('.command-option');
+  assert((await androidPage.locator('.command-option').first().innerText()).includes('Show or hide vault selector'));
+  await androidPage.locator('.command-option').first().click();
+  await androidPage.waitForFunction(() => window.__androidToggles === 2);
+  await androidContext.close();
 
   // Mobile drawers and backdrops.
   const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
