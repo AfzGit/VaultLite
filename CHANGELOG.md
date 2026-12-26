@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.1.2] - 2026-12-27
+
 - **Agent-facing audit and executable safeguards:** shrink `AGENTS.md` (~62%) and `ARCHITECTURE.md` (~61%) by moving checklists and policies into `scripts/check.sh`, `scripts/verify-docs.mjs` (command IDs, env vars, routes, invariant test names, toolchain pins, workflow constraints, context budgets), `tests/browser.mjs` (stale-binary and listener-leak guards), and `src/property_tests.rs`; add `docs/agent-context-audit.md` and point README command tables at their command IDs.
 - **Property tests for historical bugs and invariants:** deterministic property suites cover URL encoding/escaping, spaced/dotted targets, heading/block/PDF fragments, Obsidian code/comment/highlight handling, callout/embed ordering, search ranking/truncation, snapshot/save rebuild equivalence, cache invalidation/bounds, range/download headers, archive filters/ZIP integrity, preferences/ports/backups/atomic writes, shortcut config, and API guards.
 - **Fixes found by the invariant audit:** `safe_join` now rejects decoded absolute paths; the rendered-note cache is cleared when the vault file set changes so links/embeds cannot go stale; TOC window/document/ResizeObserver listeners are removed on fragment navigation; backup filenames use nanosecond timestamps with a collision suffix; embed placeholders use a per-render nonce checked against source text; the launcher drops an invalid saved `last_vault`.
