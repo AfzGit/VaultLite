@@ -158,9 +158,9 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ## Benchmarks
 
-Measured on 2026-12-21 with release builds (`cargo build --release --locked`, Rust 1.87.0) on Linux x86_64, comparing the previous `v1.0.2` binary with this branch. The main synthetic vault has 762 files: 600 Markdown notes, 100 project notes, 10 embed-heavy notes, 50 small PNGs, one 200-row `.base` table, and one canvas. Requests used one persistent HTTP/1.1 connection to `127.0.0.1` from a Python standard-library client; timings vary with machine load.
+Measured on 2026-12-21 with release builds (`cargo build --release --locked`, Rust 1.87.0) on Linux x86_64, comparing the previous `v1.0.2` binary with the current release. The main synthetic vault has 762 files: 600 Markdown notes, 100 project notes, 10 embed-heavy notes, 50 small PNGs, one 200-row `.base` table, and one canvas. Requests used one persistent HTTP/1.1 connection to `127.0.0.1` from a Python standard-library client; timings vary with machine load.
 
-| Operation | v1.0.2 | This branch |
+| Operation | v1.0.2 | Current release |
 | --- | ---: | ---: |
 | Startup to serving | 68–71 ms | 13 ms (≈5× faster) |
 | Backlink index ready | 93–96 ms | 47–50 ms (≈2× faster) |
@@ -184,7 +184,7 @@ A literal “100× faster everywhere” is not physically achievable for the int
 
 ### Search follow-up (2026-12-26)
 
-Measured with release builds on a synthetic 2,001-note / 3.2 MB Markdown vault, alternating the `v1.1.1` binary with this branch on the same host (machine load varied, so ratios are the useful comparison). The change caches lowercased bodies, scans each body once per token (first match plus count capped at 25), and builds snippets/JSON only for the top 60 ranked results.
+Measured with release builds on a synthetic 2,001-note / 3.2 MB Markdown vault, alternating the `v1.1.1` binary with `v1.1.2` on the same host (machine load varied, so ratios are the useful comparison). The change caches lowercased bodies, scans each body once per token (first match plus count capped at 25), and builds snippets/JSON only for the top 60 ranked results.
 
 | Query shape | `v1.1.1` median | Current median | Speedup |
 | --- | ---: | ---: | ---: |

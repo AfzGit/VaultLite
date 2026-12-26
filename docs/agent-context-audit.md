@@ -4,7 +4,7 @@ This records the audit of instruction/prose files that agents load. Machine-chec
 
 ## Inventory and measured context cost
 
-Token estimate = `ceil(bytes / 4)`; before values are from `main` at `2c3a7f9`, after values are from this branch.
+Token estimate = `ceil(bytes / 4)`; before values are from `v1.1.1` (`2c3a7f9`), after values are from `v1.1.2`.
 
 | File | Before (bytes / est. tokens) | After (bytes / est. tokens) | Disposition |
 | --- | ---: | ---: | --- |
