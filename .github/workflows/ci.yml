@@ -35,27 +35,8 @@ jobs:
         with:
           node-version: 20
 
-      - name: Format check
-        run: cargo fmt --all -- --check
-
-      - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --all-targets --locked
-
-      - name: Build
-        run: cargo build --locked
-
-      - name: Check browser assets
-        run: node --check src/assets/app.js
-
-      - name: Check release scripts
-        run: |
-          node --check scripts/prepare-release.mjs
-          node --check scripts/changelog-section.mjs
-          node --check scripts/verify-release.mjs
-          node --check tests/browser.mjs
+      - name: Repository checks
+        run: bash scripts/check.sh
 
       - name: Install browser test dependencies
         run: |

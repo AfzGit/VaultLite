@@ -2,11 +2,11 @@
 
 ## Testing
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo test --all-targets`
-- [ ] Tested manually on the affected platform (if applicable)
+- [ ] `./scripts/check.sh`
+- [ ] `cargo build --locked && npm test` for UI changes
+- [ ] Noted manual testing on affected platforms (Windows/macOS/Android) where applicable
 
-## Compatibility
+## Safety
 
-- [ ] Changes remain compatible with Rust 1.87.
-- [ ] No private vault content is included.
+- [ ] No private vault content in commits or fixtures
+- [ ] New server-rendered fields are escaped; vault text uses DOM text APIs

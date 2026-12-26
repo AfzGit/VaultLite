@@ -703,9 +703,15 @@
      content can change the document height after a heading is reached, so the
      clicked heading is re-aligned whenever observed layout changes. */
   let scrollToHeading = null;
+  let cleanupToc = null;
 
   const setupToc = () => {
+    if (cleanupToc) {
+      cleanupToc();
+      cleanupToc = null;
+    }
     scrollToHeading = null;
+    applyTocLevelOneState = null;
     const toc = document.querySelector('.toc');
     const article = document.querySelector('.layout > main > article');
     if (!toc || !article) return;
@@ -802,36 +808,39 @@
       stabilizingUntil = performance.now() + 1800;
     };
     const stopStabilizing = () => { stabilizing = null; };
+    let resizeObserver = null;
     if ('ResizeObserver' in window) {
-      const observer = new ResizeObserver(() => {
+      resizeObserver = new ResizeObserver(() => {
         if (stabilizing && performance.now() < stabilizingUntil) align(stabilizing);
       });
-      observer.observe(article);
+      resizeObserver.observe(article);
     }
-    document.addEventListener('load', event => {
+    const handleDocumentLoad = event => {
       if (!stabilizing || !(event.target instanceof HTMLImageElement)) return;
       // A late image can shift the target even after the initial window; keep
       // the lock alive while images are still arriving.
       align(stabilizing);
       stabilizingUntil = performance.now() + 1200;
-    }, true);
-    window.addEventListener('wheel', stopStabilizing, { passive: true });
-    window.addEventListener('touchstart', stopStabilizing, { passive: true });
-    window.addEventListener('keydown', event => {
+    };
+    const handleKeydown = event => {
       if (['PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Home', 'End', ' '].includes(event.key)) {
         stopStabilizing();
       }
-    });
-
+    };
     let scrollQueued = false;
-    window.addEventListener('scroll', () => {
+    const handleScroll = () => {
       if (scrollQueued) return;
       scrollQueued = true;
       requestAnimationFrame(() => {
         scrollQueued = false;
         updateActiveFromScroll();
       });
-    }, { passive: true });
+    };
+    document.addEventListener('load', handleDocumentLoad, true);
+    window.addEventListener('wheel', stopStabilizing, { passive: true });
+    window.addEventListener('touchstart', stopStabilizing, { passive: true });
+    window.addEventListener('keydown', handleKeydown);
+    window.addEventListener('scroll', handleScroll, { passive: true });
 
     // Bind each arrow directly instead of relying on delegation. Clicks can
     // land on the SVG/Use child inside the button, and direct bindings keep the
@@ -907,10 +916,20 @@
     };
 
     applyTocLevelOneState();
-    window.addEventListener('load', () => {
+    const handleWindowLoad = () => {
       if (stabilizing) align(stabilizing);
       else updateActiveFromScroll();
-    }, { once: true });
+    };
+    window.addEventListener('load', handleWindowLoad, { once: true });
+    cleanupToc = () => {
+      if (resizeObserver) resizeObserver.disconnect();
+      document.removeEventListener('load', handleDocumentLoad, true);
+      window.removeEventListener('wheel', stopStabilizing);
+      window.removeEventListener('touchstart', stopStabilizing);
+      window.removeEventListener('keydown', handleKeydown);
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('load', handleWindowLoad);
+    };
   };
   setupToc();
 

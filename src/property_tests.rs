@@ -1,0 +1,1522 @@
+use super::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.0;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        self.0 = value;
+        value
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        if limit == 0 {
+            0
+        } else {
+            (self.next_u64() % limit as u64) as usize
+        }
+    }
+
+    fn pick<'a, T>(&mut self, values: &'a [T]) -> &'a T {
+        &values[self.below(values.len())]
+    }
+
+    fn text(&mut self, alphabet: &[char], max_len: usize) -> String {
+        let length = self.below(max_len + 1);
+        (0..length)
+            .map(|_| *self.pick(alphabet))
+            .collect::<String>()
+    }
+}
+
+fn temp_vault(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "vaultlite-prop-{}-{}-{}",
+        name,
+        process::id(),
+        session_token()
+    ));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path.canonicalize().unwrap()
+}
+
+fn ready_state(root: &Path) -> Arc<AppState> {
+    let token = "test-token".to_string();
+    let config_json = UiConfig::default().to_json_with("Test", &token);
+    let state = empty_app_state(root.to_path_buf(), None, token, config_json);
+    assert!(rebuild_snapshot(&state, false, true));
+    state
+}
+
+fn parse_json(value: &str) -> serde_yaml::Value {
+    serde_yaml::from_str(value).expect("response should be valid JSON/YAML")
+}
+
+fn html_unescape(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut index = 0usize;
+    'outer: while index < value.len() {
+        let rest = &value[index..];
+        for (entity, character) in [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+        ] {
+            if rest.starts_with(entity) {
+                output.push(character);
+                index += entity.len();
+                continue 'outer;
+            }
+        }
+        let character = rest.chars().next().unwrap();
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn create_file(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn property_encoded_paths_round_trip_and_safe_join_confines_paths() {
+    let alphabet: Vec<char> = "abcXYZ019 ._-/\u{00e9}\u{4e2d}\u{1f600}?%#\\"
+        .chars()
+        .collect();
+    let mut rng = Rng::new(0x51A7_E011);
+    for _ in 0..256 {
+        let raw = rng.text(&alphabet, 24);
+        let encoded = url_path(&raw);
+        assert!(encoded
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '%'));
+        let decoded = percent_decode_str(&encoded).decode_utf8().unwrap();
+        assert_eq!(decoded.as_ref(), raw);
+    }
+
+    let root = temp_vault("prop-safejoin");
+    let names = [
+        "Note.md",
+        "Folder/Deep Note.md",
+        "Café 中.md",
+        "dotted.name.md",
+        "UPPER.PNG",
+    ];
+    for name in names {
+        create_file(&root, name, b"content");
+    }
+    for name in names {
+        let encoded = url_path(&normalized_rel(Path::new(name)));
+        let joined = safe_join(&root, &encoded).unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(joined, root.join(name).canonicalize().unwrap());
+    }
+
+    for _ in 0..128 {
+        let name = rng.text(&alphabet, 16);
+        for raw in [
+            format!("/{name}"),
+            format!("%2F{name}"),
+            format!("\\{name}"),
+            format!("%5C{name}"),
+            format!("../{name}"),
+            format!("%2e%2e%2f{name}"),
+            format!("{name}%00"),
+        ] {
+            if let Some(joined) = safe_join(&root, &raw) {
+                assert!(joined.starts_with(&root), "escaped root via {raw:?}");
+            }
+        }
+    }
+    for absolute in [
+        "/Note.md",
+        "%2FNote.md",
+        "\\Note.md",
+        "%5CNote.md",
+        "../outside",
+        "%2e%2e%2foutside",
+        "Folder/%2e%2e/Note.md",
+        "%FF",
+        "Note%00.md",
+    ] {
+        assert!(safe_join(&root, absolute).is_none(), "accepted {absolute}");
+    }
+
+    let outside = temp_vault("prop-outside");
+    create_file(&outside, "secret.txt", b"secret");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape.txt")).unwrap();
+        assert!(safe_join(&root, "escape.txt").is_none());
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn property_html_and_json_escaping_round_trip_without_raw_markup() {
+    let alphabet: Vec<char> = "ab<>&\"'\\\n\r\t\u{0000}\u{001f}\u{007f}é中😀"
+        .chars()
+        .collect();
+    let mut rng = Rng::new(0xE5C4_9E12);
+    for _ in 0..256 {
+        let raw = rng.text(&alphabet, 32);
+        let escaped = esc(&raw);
+        assert!(!escaped.contains(['<', '>', '"']));
+        assert_eq!(html_unescape(&escaped), raw);
+
+        let json = config::json_escape(&raw);
+        assert!(!json
+            .chars()
+            .any(|character| matches!(character, '<' | '>' | '&') || character.is_control()));
+        let decoded: String = serde_yaml::from_str(&format!("\"{json}\"")).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    let config = UiConfig::default().to_json_with("Vault <\"&>", "token<>&");
+    let parsed = parse_json(&config);
+    assert_eq!(
+        parsed.get("vaultName").and_then(serde_yaml::Value::as_str),
+        Some("Vault <\"&>")
+    );
+    assert_eq!(
+        parsed.get("token").and_then(serde_yaml::Value::as_str),
+        Some("token<>&")
+    );
+    assert!(!config.contains("</script"));
+}
+
+#[test]
+fn property_markdown_destinations_and_rewriting_preserve_spaced_paths() {
+    let alphabet: Vec<char> = "abcXYZ019 .-_\u{00e9}".chars().collect();
+    let markdown_alphabet: Vec<char> = "ab[]()<>\"'\\\n \u{00e9}".chars().collect();
+    let mut rng = Rng::new(0x3D35_7711);
+    for _ in 0..256 {
+        let name = rng.text(&alphabet, 18).trim().to_string();
+        let name = if name.is_empty() {
+            "Note".to_string()
+        } else {
+            name
+        };
+        assert_eq!(markdown_destination(&name), name);
+        assert_eq!(markdown_destination(&format!("<{name}>")), name);
+        assert_eq!(markdown_destination(&format!("{name} \"title\"")), name);
+        assert_eq!(markdown_destination(&format!("{name} 'title'")), name);
+        assert_eq!(markdown_destination(&format!("{name} (title)")), name);
+        assert_eq!(
+            markdown_destination(&format!("<{} (1)>", name)),
+            format!("{name} (1)")
+        );
+        let random = rng.text(&markdown_alphabet, 32);
+        let _ = render_markdown_fragment(&random);
+    }
+
+    let root = temp_vault("prop-markdown");
+    create_file(&root, "My Note.md", b"# Spaced\n");
+    create_file(&root, "Folder Name/Child.md", b"# Child\n");
+    let index = VaultIndex::build(&root);
+    let source = "[plain](My Note.md)\n\n[title](My Note.md \"Title\")\n\n[angle](<My Note.md>)\n\n[child](Folder Name/Child.md)\n";
+    let html = render_note(&root, &index, Path::new("Ref.md"), "Ref", source);
+    assert!(html.contains("href=\"/note/My%20Note%2Emd\""));
+    assert!(html.contains("href=\"/note/Folder%20Name%2FChild%2Emd\""));
+    assert!(html.contains(">plain</a>"));
+    assert!(html.contains(">title</a>"));
+    assert!(html.contains(">angle</a>"));
+    assert!(html.contains(">child</a>"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_dotted_and_spaced_targets_resolve_case_insensitively() {
+    let root = temp_vault("prop-resolve");
+    let fixed = [
+        "Project.v2.md",
+        "Release Notes.md",
+        "1.04) Wudu (Ablution).md",
+        "Café Note.md",
+        "Mixed.Case.File.md",
+    ];
+    for name in fixed {
+        create_file(&root, name, b"# note\n");
+    }
+    create_file(&root, "Folder Name/Diagram.v1.png", b"png");
+    let mut rng = Rng::new(0x7317_A11E);
+    let name_alphabet: Vec<char> = "abcXYZ019 .-".chars().collect();
+    let mut generated = Vec::new();
+    for index in 0..16 {
+        let stem = format!(
+            "Prop{index} {}",
+            rng.text(&name_alphabet, 12).trim().trim_matches('.')
+        );
+        let file = format!("{}.md", stem.trim());
+        create_file(&root, &file, b"# generated\n");
+        generated.push(file);
+    }
+    let index = VaultIndex::build(&root);
+    for file in fixed
+        .iter()
+        .copied()
+        .chain(generated.iter().map(String::as_str))
+    {
+        let path = Path::new(file);
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        let expected = root.join(file).canonicalize().unwrap();
+        for target in [
+            stem.clone(),
+            format!("{stem}.md"),
+            stem.to_uppercase(),
+            format!("{}.MD", stem.to_uppercase()),
+            format!("../{file}"),
+        ] {
+            assert_eq!(
+                resolve_markdown_target(&root, Path::new("Sub/From.md"), &target, &index),
+                Some(expected.clone()),
+                "target {target:?} for {file}"
+            );
+        }
+    }
+    assert_eq!(
+        resolve_embed_target(
+            &root,
+            Path::new("Folder Name/From.md"),
+            "Diagram.v1",
+            &index
+        ),
+        Some(
+            root.join("Folder Name/Diagram.v1.png")
+                .canonicalize()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        resolve_markdown_target(&root, Path::new("From.md"), "Missing.v2", &index),
+        None
+    );
+
+    let source = "[[Project.v2]]\n\n![[Diagram.v1]]\n";
+    let html = render_note(
+        &root,
+        &index,
+        Path::new("Folder Name/Ref.md"),
+        "Ref",
+        source,
+    );
+    assert!(html.contains("href=\"/note/Project%2Ev2%2Emd\""));
+    assert!(html.contains("src=\"/asset/Folder%20Name%2FDiagram%2Ev1%2Epng\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_embed_depth_cycles_budget_and_token_text_are_bounded() {
+    let root = temp_vault("prop-embed");
+    for (case, length) in [3usize, 5, 9, 12, 16].into_iter().enumerate() {
+        for index in 0..length {
+            let mut source = format!("# Chain {case}-{index}\n\nCHAINBODY{case}-{index}\n",);
+            if index + 1 < length {
+                source.push_str(&format!("\n![[Chain{case}-{}.md]]\n", index + 1));
+            }
+            create_file(&root, &format!("Chain{case}-{index}.md"), source.as_bytes());
+        }
+        let index = VaultIndex::build(&root);
+        let source = fs::read_to_string(root.join(format!("Chain{case}-0.md"))).unwrap();
+        let html = render_note(
+            &root,
+            &index,
+            &PathBuf::from(format!("Chain{case}-0.md")),
+            "Chain",
+            &source,
+        );
+        let visible = length.min(9);
+        for body_index in 0..visible {
+            assert!(
+                html.contains(&format!("CHAINBODY{case}-{body_index}")),
+                "missing body {body_index} for chain length {length}"
+            );
+        }
+        if length > 9 {
+            assert!(html.contains("Embed depth limit reached"));
+            assert!(!html.contains(&format!("CHAINBODY{case}-9")));
+        } else {
+            assert!(!html.contains("Embed depth limit reached"));
+        }
+        assert!(html.matches("class=\"note-embed\"").count() <= MAX_EMBED_DEPTH);
+        assert!(html.len() < 256 * 1024);
+    }
+
+    create_file(&root, "Self.md", b"# Self\n\nSELFBODY\n\n![[Self.md]]\n");
+    create_file(&root, "CycleA.md", b"# A\n\nCYCLEA\n\n![[CycleB.md]]\n");
+    create_file(&root, "CycleB.md", b"# B\n\nCYCLEB\n\n![[CycleC.md]]\n");
+    create_file(&root, "CycleC.md", b"# C\n\nCYCLEC\n\n![[CycleA.md]]\n");
+    let index = VaultIndex::build(&root);
+    for (file, marker) in [("Self.md", "SELFBODY"), ("CycleA.md", "CYCLEA")] {
+        let source = fs::read_to_string(root.join(file)).unwrap();
+        let html = render_note(&root, &index, Path::new(file), file, &source);
+        assert!(html.contains(marker));
+        assert!(html.contains("Recursive embed stopped"));
+        assert!(html.len() < 64 * 1024);
+        assert!(html.matches("class=\"note-embed\"").count() <= MAX_EMBED_DEPTH);
+    }
+
+    for index in 1..=5 {
+        let content = format!("BIG{index}").repeat(225_000);
+        create_file(&root, &format!("Big{index}.md"), content.as_bytes());
+    }
+    let index = VaultIndex::build(&root);
+    let source = "![[Big1.md]]\n\n![[Big2.md]]\n\n![[Big3.md]]\n\n![[Big4.md]]\n\n![[Big5.md]]\n";
+    let html = render_note(&root, &index, Path::new("Budget.md"), "Budget", source);
+    assert!(html.contains("Embed size limit reached"));
+    assert_eq!(html.matches("class=\"note-embed\"").count(), 4);
+    assert!(html.len() < 8 * 1024 * 1024);
+
+    create_file(&root, "Other.md", b"# Other\n\nOTHERBODY\n");
+    let index = VaultIndex::build(&root);
+    let collision_source =
+        "Literal patterns: VLXEMBEDX1X and VLXEMBEDX2X and VLXEMBEDdeadbeefX1X\n\n![[Other.md]]\n";
+    let html = render_note(
+        &root,
+        &index,
+        Path::new("Collision.md"),
+        "Collision",
+        collision_source,
+    );
+    for literal in ["VLXEMBEDX1X", "VLXEMBEDX2X", "VLXEMBEDdeadbeefX1X"] {
+        assert!(
+            html.contains(literal),
+            "literal token text {literal} was lost"
+        );
+    }
+    assert!(html.contains("OTHERBODY"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_heading_sections_slugs_and_toc_ids_are_consistent() {
+    let mut rng = Rng::new(0x4507_1234);
+    let slug_alphabet: Vec<char> = "abcXYZ019 -_.,!?\u{00e9}\u{4e2d}".chars().collect();
+    for _ in 0..256 {
+        let raw = rng.text(&slug_alphabet, 32);
+        let value = slug(&raw);
+        assert!(value
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '-'));
+        assert!(!value.starts_with('-'));
+        assert!(!value.ends_with('-'));
+        assert!(!value.contains("--"));
+        assert_eq!(heading_anchor(&format!("Note#{raw}")), format!("#{value}"));
+    }
+
+    let root = temp_vault("prop-heading");
+    let tree = [
+        (1, "Intro", "MARK0"),
+        (2, "Part One", "MARK1"),
+        (3, "Child", "MARK2"),
+        (2, "Part Two", "MARK3"),
+        (1, "Café 中文", "MARK4"),
+        (2, "Part One", "MARK5"),
+    ];
+    let mut source = String::new();
+    for (level, title, marker) in tree {
+        source.push_str(&format!(
+            "{} {}\n\n{} body text.\n\n",
+            "#".repeat(level),
+            title,
+            marker
+        ));
+    }
+    let index = VaultIndex::build(&root);
+    let html = render_note(&root, &index, Path::new("Head.md"), "Head", &source);
+    let mut heading_ids = Vec::new();
+    for piece in html.split("<h").skip(1) {
+        if let Some((_, rest)) = piece.split_once(" id=\"") {
+            if let Some((id, _)) = rest.split_once('"') {
+                heading_ids.push(id.to_string());
+            }
+        }
+    }
+    assert_eq!(
+        heading_ids,
+        vec![
+            "intro".to_string(),
+            "part-one".to_string(),
+            "child".to_string(),
+            "part-two".to_string(),
+            "café-中文".to_string(),
+            "part-one-2".to_string(),
+        ]
+    );
+    let mut toc_ids = Vec::new();
+    for piece in html.split("data-id=\"").skip(1) {
+        if let Some((id, _)) = piece.split_once('"') {
+            toc_ids.push(id.to_string());
+        }
+    }
+    assert_eq!(toc_ids, heading_ids);
+    for (position, id) in heading_ids.iter().enumerate() {
+        assert!(html.contains(&format!("href=\"#{id}\"")));
+        if position > 0 {
+            assert_ne!(heading_ids[position - 1], *id);
+        }
+    }
+
+    for section in [
+        ("Intro", "MARK0", true, "MARK1", true, "MARK4", false),
+        (
+            "Intro#Part One",
+            "MARK1",
+            true,
+            "MARK2",
+            true,
+            "MARK3",
+            false,
+        ),
+        (
+            "Intro#Part One#Child",
+            "MARK2",
+            true,
+            "MARK3",
+            false,
+            "MARK4",
+            false,
+        ),
+        (
+            "Intro#Part Two",
+            "MARK3",
+            true,
+            "MARK4",
+            false,
+            "MARK5",
+            false,
+        ),
+        (
+            "Café 中文#Part One",
+            "MARK5",
+            true,
+            "MARK4",
+            false,
+            "MARK3",
+            false,
+        ),
+    ] {
+        let (path, expected, present, second, second_present, third, third_present) = section;
+        let extracted = extract_heading_section(&source, path)
+            .unwrap_or_else(|| panic!("missing heading path {path}"));
+        assert_eq!(extracted.contains(expected), present, "{path}");
+        assert_eq!(extracted.contains(second), second_present, "{path}");
+        assert_eq!(extracted.contains(third), third_present, "{path}");
+    }
+
+    let setext = "Setext One\n===========\n\nBody one.\n\nSetext Two\n===========\n\nBody two.\n";
+    let one = extract_heading_section(setext, "Setext One").unwrap();
+    assert!(one.contains("Body one.") && !one.contains("Body two."));
+    let two = extract_heading_section(setext, "Setext Two").unwrap();
+    assert!(two.contains("Body two.") && !two.contains("Body one."));
+
+    for case in 0..6 {
+        let mut markdown = String::new();
+        let mut headings: Vec<(usize, String, String)> = Vec::new();
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        let count = 5 + rng.below(6);
+        for index in 0..count {
+            let max_level = stack.last().map(|(level, _)| level + 1).unwrap_or(1);
+            let level = if stack.is_empty() {
+                1
+            } else {
+                1 + rng.below(max_level)
+            };
+            while stack.last().is_some_and(|(open, _)| *open >= level) {
+                stack.pop();
+            }
+            let title = format!("Case{case} Heading{index}");
+            stack.push((level, title.clone()));
+            headings.push((level, title, format!("CASE{case}MARK{index}")));
+        }
+        for (level, title, marker) in &headings {
+            markdown.push_str(&format!(
+                "{} {}\n\n{} text.\n\n",
+                "#".repeat(*level),
+                title,
+                marker
+            ));
+        }
+        let mut paths: Vec<Vec<String>> = Vec::new();
+        let mut path_stack: Vec<(usize, String)> = Vec::new();
+        for (level, title, _) in &headings {
+            while path_stack.last().is_some_and(|(open, _)| open >= level) {
+                path_stack.pop();
+            }
+            path_stack.push((*level, title.clone()));
+            paths.push(path_stack.iter().map(|(_, value)| value.clone()).collect());
+        }
+        for (index, (level, _, _marker)) in headings.iter().enumerate() {
+            let end = headings[index + 1..]
+                .iter()
+                .position(|(next_level, _, _)| *next_level <= *level)
+                .map(|offset| index + 1 + offset)
+                .unwrap_or(headings.len());
+            let path = paths[index].join("#");
+            let extracted = extract_heading_section(&markdown, &path)
+                .unwrap_or_else(|| panic!("missing generated path {path}"));
+            for (other, (_, _, other_marker)) in headings.iter().enumerate() {
+                assert_eq!(
+                    extracted.contains(other_marker),
+                    other >= index && other < end,
+                    "case {case} path {path} marker {other_marker}"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_block_references_and_pdf_fragments_render() {
+    let root = temp_vault("prop-block");
+    let mut blocks = String::new();
+    for index in 0..6 {
+        blocks.push_str(&format!("BLOCKMARK{index} content. ^blk-{index}\n\n"));
+    }
+    create_file(&root, "Blocks.md", blocks.as_bytes());
+    create_file(&root, "doc.pdf", b"%PDF-1.4");
+    for index in 0..6 {
+        let id = format!("^blk-{index}");
+        let section = extract_block_section(&blocks, &id).unwrap();
+        assert!(section.contains(&format!("BLOCKMARK{index}")));
+        for other in 0..6 {
+            if other != index {
+                assert!(!section.contains(&format!("BLOCKMARK{other}")));
+            }
+        }
+    }
+    assert_eq!(extract_block_section(&blocks, ""), Some(blocks.as_str()));
+    assert_eq!(extract_block_section(&blocks, "^missing"), None);
+    assert_eq!(extract_block_section("No marker here\n", "^blk"), None);
+
+    let mut refs = String::new();
+    for page in [1u32, 2, 7, 42] {
+        refs.push_str(&format!(
+            "[[Blocks#^blk-{page_o}]]\n\n![[Blocks#^blk-{page_o}]]\n\n![[doc.pdf#page={page}]]\n\n[[doc.pdf#page={page}|Page {page}]]\n\n",
+            page_o = page % 6
+        ));
+    }
+    create_file(&root, "Ref.md", refs.as_bytes());
+    let index = VaultIndex::build(&root);
+    let blocks_source = fs::read_to_string(root.join("Blocks.md")).unwrap();
+    let blocks_html = render_note(
+        &root,
+        &index,
+        Path::new("Blocks.md"),
+        "Blocks",
+        &blocks_source,
+    );
+    for index in 0..6 {
+        assert!(blocks_html.contains(&format!("id=\"^blk-{index}\"")));
+    }
+    let refs_html = render_note(&root, &index, Path::new("Ref.md"), "Ref", &refs);
+    for page in [1u32, 2, 7, 42] {
+        let block = page % 6;
+        assert!(refs_html.contains(&format!("href=\"/note/Blocks%2Emd#^blk-{block}\"")));
+        assert!(refs_html.contains(&format!("src=\"/media/doc%2Epdf#page={page}\"")));
+        assert!(refs_html.contains(&format!("href=\"/file/doc%2Epdf#page={page}\"")));
+        assert!(refs_html.contains(&format!(">Page {page}</a>")));
+    }
+    assert!(!refs_html.contains("BLOCKMARK4"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_obsidian_preprocess_never_rewrites_code_or_panics() {
+    let content_alphabet: Vec<char> = "ab=%~^! *._-\u{00e9}".chars().collect();
+    let random_alphabet: Vec<char> = "ab=%~^`![]()<>_* \n\r\t\u{00e9}".chars().collect();
+    let mut rng = Rng::new(0x0B51_D1A4);
+    for index in 0..200 {
+        let content = rng.text(&content_alphabet, 28);
+        let content = if content.is_empty() {
+            "x".to_string()
+        } else {
+            content
+        };
+        let source = format!("Before `{content}` after ==Visible{index}== %%hidden{index}%%\n");
+        let processed = preprocess_obsidian(&source);
+        assert!(
+            processed.contains(&format!("`{content}`")),
+            "code span was modified: {content:?}"
+        );
+        assert!(
+            processed.contains(&format!("<mark>Visible{index}</mark>")),
+            "source: {source:?}\nprocessed: {processed:?}"
+        );
+        assert!(!processed.contains(&format!("hidden{index}")));
+        let random = rng.text(&random_alphabet, 48);
+        let _ = preprocess_obsidian(&random);
+        let _ = render_markdown_fragment(&random);
+    }
+
+    for fence in ["```", "~~~"] {
+        let body = "==notmark== %%notcomment%%\ncode line ^codeid\n";
+        let source = format!("{fence}lang\n{body}{fence}\n\n==mark== %%gone%%\n");
+        let processed = preprocess_obsidian(&source);
+        assert!(processed.contains(body));
+        assert!(processed.contains("<mark>mark</mark>"));
+        assert!(!processed.contains("gone"));
+        assert!(!processed.contains("id=\"^codeid\""));
+        assert!(!processed.contains("id=\"^blk\""));
+    }
+
+    let source = "first %%comment-start\nCOMMENTMIDDLE\ncomment-end%% last\n\nNormal line ^ok-id\n";
+    let processed = preprocess_obsidian(source);
+    assert!(processed.contains("first"));
+    assert!(processed.contains(" last"));
+    assert!(!processed.contains("COMMENTMIDDLE"));
+    assert!(!processed.contains("comment-start"));
+    assert!(!processed.contains("comment-end"));
+    assert!(processed.contains("Normal line<span id=\"^ok-id\"></span>"));
+
+    for source in [
+        "unclosed %%comment",
+        "==open highlight",
+        "text ^",
+        "`unclosed ==x==",
+        "```\nunclosed fence ==x==",
+    ] {
+        let _ = preprocess_obsidian(source);
+        let _ = render_markdown_fragment(source);
+    }
+}
+
+#[test]
+fn property_callouts_and_embeds_keep_following_markdown() {
+    let root = temp_vault("prop-callout");
+    create_file(&root, "Target.md", b"# Target\n\nTARGETBODY\n");
+    create_file(&root, "Embed.md", b"# Embedded Heading\n\nEMBEDBODY\n");
+    create_file(&root, "pic.png", b"png");
+    let index = VaultIndex::build(&root);
+    let kinds = [
+        "note", "warning", "tip", "faq", "success", "danger", "quote",
+    ];
+    for (index_number, kind) in kinds.iter().enumerate() {
+        let lazy = format!("LAZYLINE{index_number}");
+        let after = format!("AFTERLINE{index_number}");
+        let source = format!("> [!{kind}] Title {index_number}\n{lazy}\n\n{after}\n\n[[Target]]\n");
+        let html = render_note(&root, &index, Path::new("Note.md"), "Note", &source);
+        let callout_start = html.find("class=\"callout").unwrap();
+        let after_position = html.find(&after).unwrap();
+        let between = &html[callout_start..after_position];
+        assert!(
+            between.contains(&lazy),
+            "lazy line escaped callout for {kind}"
+        );
+        assert!(between.contains("callout-content"));
+        assert!(!between.contains(&after));
+        assert!(html.contains(&format!("class=\"callout callout-{kind}\"")));
+        assert!(html.contains("href=\"/note/Target%2Emd\""));
+    }
+
+    let source = "> [!note]\n> ![[Embed]]\n> [After embed](https://example.com/after)\n\n> [!tip]\n> ![[pic.png]]\n> [After image](https://example.com/image)\n\nAfter callouts.\n";
+    let html = render_note(&root, &index, Path::new("Callout.md"), "Callout", source);
+    assert!(html.contains("<section class=\"note-embed\">"));
+    assert!(html.contains("EMBEDBODY"));
+    assert!(html.contains("class=\"vault-image\""));
+    assert!(html.contains("href=\"https://example.com/after\""));
+    assert!(html.contains("href=\"https://example.com/image\""));
+    assert!(!html.contains("![[Embed"));
+    assert!(!html.contains("![[pic.png"));
+    assert!(!html.contains("href=\"#embedded-heading\""));
+    assert!(!html.contains("href=\"#embedded-heading-2\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_search_ranking_casefold_snippets_and_limits_hold() {
+    let root = temp_vault("prop-search");
+    create_file(&root, "rankingword.md", b"Body without query term.\n");
+    create_file(
+        &root,
+        "OtherBody.md",
+        b"rankingword appears only in this body.\n",
+    );
+    create_file(&root, "Café.md", "CAFÉ culture and more.\n".as_bytes());
+    let boundary_body = format!("{}boundaryword{}", "é".repeat(80), "中".repeat(80));
+    create_file(&root, "Unicode.md", boundary_body.as_bytes());
+    create_file(
+        &root,
+        "Script.md",
+        b"<script>alert(\"x\")</script> script body\n",
+    );
+    for index in 0..70 {
+        create_file(
+            &root,
+            &format!("Common{index:02}.md"),
+            format!("# Common {index}\n\ncommonword marker{index}\n").as_bytes(),
+        );
+    }
+    let state = ready_state(&root);
+    let snapshot = state.snapshot();
+
+    let title_json = search_snapshot_json(&root, &snapshot, "rankingword");
+    let parsed = parse_json(&title_json);
+    let results = parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    assert_eq!(
+        results[0].get("path").and_then(serde_yaml::Value::as_str),
+        Some("rankingword.md")
+    );
+    assert!(results.iter().any(|item| {
+        item.get("path").and_then(serde_yaml::Value::as_str) == Some("OtherBody.md")
+    }));
+
+    for query in ["CAFÉ", "café", "CAFé"] {
+        let json = search_snapshot_json(&root, &snapshot, query);
+        let parsed = parse_json(&json);
+        let results = parsed
+            .get("results")
+            .and_then(serde_yaml::Value::as_sequence)
+            .unwrap();
+        assert!(results.iter().any(|item| {
+            item.get("path").and_then(serde_yaml::Value::as_str) == Some("Café.md")
+        }));
+    }
+
+    let boundary_json = search_snapshot_json(&root, &snapshot, "BOUNDARYWORD");
+    let parsed = parse_json(&boundary_json);
+    let results = parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    let snippet = results[0]
+        .get("snippet")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap();
+    assert!(snippet.contains("boundaryword"));
+    assert!(snippet.starts_with('…') || snippet.ends_with('…'));
+
+    let script_json = search_snapshot_json(&root, &snapshot, "script");
+    assert!(!script_json.contains("\"<script"));
+    let parsed = parse_json(&script_json);
+    let results = parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    assert!(results.iter().any(|item| {
+        item.get("snippet")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|snippet| snippet.contains("<script>"))
+    }));
+
+    let broad_json = search_snapshot_json(&root, &snapshot, "commonword");
+    let parsed = parse_json(&broad_json);
+    let results = parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    assert_eq!(results.len(), 60);
+    for item in results {
+        let path = item
+            .get("path")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap();
+        assert!(path.starts_with("Common"));
+        let title = item
+            .get("title")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap();
+        let route = item
+            .get("route")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap();
+        assert!(route.starts_with("/note/"));
+        let text = fs::read_to_string(root.join(path)).unwrap().to_lowercase();
+        assert!(
+            path.to_lowercase().contains("commonword")
+                || title.to_lowercase().contains("commonword")
+                || text.contains("commonword")
+        );
+    }
+
+    create_file(&root, "Common00.md", b"# Common 0\n\nuniquenewtoken body\n");
+    assert!(rebuild_snapshot(&state, true, false));
+    let updated = state.snapshot();
+    let old_json = search_snapshot_json(&root, &updated, "commonword");
+    let old_parsed = parse_json(&old_json);
+    let old_results = old_parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    assert!(old_results.iter().all(|item| {
+        item.get("path").and_then(serde_yaml::Value::as_str) != Some("Common00.md")
+    }));
+    let new_json = search_snapshot_json(&root, &updated, "uniquenewtoken");
+    let new_parsed = parse_json(&new_json);
+    let new_results = new_parsed
+        .get("results")
+        .and_then(serde_yaml::Value::as_sequence)
+        .unwrap();
+    assert!(new_results.iter().any(|item| {
+        item.get("path").and_then(serde_yaml::Value::as_str) == Some("Common00.md")
+    }));
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn assert_snapshot_invariants(root: &Path, snapshot: &VaultSnapshot) {
+    let file_count = snapshot.index.files.len();
+    assert_eq!(snapshot.stamps.len(), file_count);
+    for (&source, targets) in &snapshot.by_source {
+        assert!(source < file_count);
+        assert!(is_markdown(&snapshot.index.files[source]));
+        assert!(targets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!targets.contains(&source));
+        for &target in targets {
+            assert!(target < file_count);
+            let reverse = snapshot.by_target.get(&target).expect("reverse edge");
+            assert!(reverse.contains(&source));
+        }
+    }
+    for (&target, sources) in &snapshot.by_target {
+        assert!(target < file_count);
+        assert!(sources.windows(2).all(|pair| pair[0] < pair[1]));
+        for &source in sources {
+            assert!(source < file_count);
+            assert!(snapshot
+                .by_source
+                .get(&source)
+                .is_some_and(|targets| targets.contains(&target)));
+        }
+    }
+    let markdown_count = snapshot
+        .index
+        .files
+        .iter()
+        .filter(|path| is_markdown(path))
+        .count();
+    assert_eq!(snapshot.search.len(), markdown_count);
+    for entry in &snapshot.search {
+        let path = &snapshot.index.files[entry.file_index];
+        assert!(is_markdown(path));
+        assert_eq!(entry.body_lower.as_ref(), entry.body.to_lowercase());
+        assert_eq!(entry.title_lower.as_ref(), stem_title(path).to_lowercase());
+        let relative = path.strip_prefix(root).unwrap();
+        assert_eq!(
+            entry.path_lower.as_ref(),
+            normalized_rel(relative).to_lowercase()
+        );
+    }
+}
+
+fn assert_snapshots_equivalent(left: &VaultSnapshot, right: &VaultSnapshot) {
+    assert_eq!(left.index.files, right.index.files);
+    assert_eq!(left.by_target, right.by_target);
+    assert_eq!(left.by_source, right.by_source);
+    assert_eq!(left.search.len(), right.search.len());
+    for (a, b) in left.search.iter().zip(&right.search) {
+        assert_eq!(a.file_index, b.file_index);
+        assert_eq!(a.title_lower, b.title_lower);
+        assert_eq!(a.path_lower, b.path_lower);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.body_lower, b.body_lower);
+    }
+}
+
+#[test]
+fn property_snapshot_and_save_refresh_match_full_rebuild() {
+    let root = temp_vault("prop-snapshot");
+    create_file(
+        &root,
+        "A.md",
+        b"[[B]] [[C]] [[Missing]] [[A]] [[B]]\n\n[markdown](D.md)\n",
+    );
+    create_file(&root, "B.md", b"[[D]]\n");
+    create_file(&root, "C.md", b"[[B]]\n");
+    create_file(&root, "D.md", b"# D\n");
+    let state = ready_state(&root);
+    let initial = state.snapshot();
+    assert_snapshot_invariants(&root, &initial);
+    assert_eq!(initial.revision, 0);
+
+    create_file(&root, "A.md", b"[[D]] [[C]] [[Missing]] [[A]] [[D]]\n");
+    refresh_after_save(&state, &root.join("A.md"));
+    let saved = state.snapshot();
+    assert_eq!(saved.revision, 1);
+    assert_snapshot_invariants(&root, &saved);
+    assert_snapshots_equivalent(&saved, &ready_state(&root).snapshot());
+
+    create_file(&root, "E.md", b"[[A]] [[E]]\n");
+    assert!(rebuild_snapshot(&state, true, false));
+    let added = state.snapshot();
+    assert_eq!(added.revision, 2);
+    assert_snapshot_invariants(&root, &added);
+    assert_snapshots_equivalent(&added, &ready_state(&root).snapshot());
+
+    fs::remove_file(root.join("C.md")).unwrap();
+    assert!(rebuild_snapshot(&state, true, false));
+    let removed = state.snapshot();
+    assert_eq!(removed.revision, 3);
+    assert_snapshot_invariants(&root, &removed);
+    assert_snapshots_equivalent(&removed, &ready_state(&root).snapshot());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_note_and_frontmatter_caches_invalidate_and_stay_bounded() {
+    let root = temp_vault("prop-cache");
+    create_file(&root, "Probe.md", b"# Probe\n\n[[Later]]\n");
+    let mut state = ready_state(&root);
+    let probe = root.join("Probe.md");
+    let (_, before) = cached_note(&state, &probe).unwrap();
+    assert!(before.contains("class=\"missing\""));
+    create_file(&root, "Later.md", b"# Later\n");
+    assert!(rebuild_snapshot(&state, true, false));
+    let (_, after_add) = cached_note(&state, &probe).unwrap();
+    assert!(after_add.contains("href=\"/note/Later%2Emd\""));
+    assert!(!after_add.contains("class=\"missing\""));
+    fs::remove_file(root.join("Later.md")).unwrap();
+    assert!(rebuild_snapshot(&state, true, false));
+    let (_, after_remove) = cached_note(&state, &probe).unwrap();
+    assert!(after_remove.contains("class=\"missing\""));
+
+    for index in 0..8 {
+        create_file(
+            &root,
+            &format!("Cached{index}.md"),
+            format!("# Cached {index}\n\n{}", "word ".repeat(30)).as_bytes(),
+        );
+    }
+    assert!(rebuild_snapshot(&state, true, false));
+    let sample_path = root.join("Cached0.md");
+    let (_, sample_html) = cached_note(&state, &sample_path).unwrap();
+    let cache_limit = sample_html.len() * 2 + 64;
+    {
+        let mut cache = state.note_cache.lock().unwrap();
+        cache.entries.clear();
+        cache.oldest.clear();
+        cache.bytes = 0;
+    }
+    Arc::get_mut(&mut state).unwrap().note_cache_limit = cache_limit;
+    for index in 0..8 {
+        let path = root.join(format!("Cached{index}.md"));
+        let (_, html) = cached_note(&state, &path).unwrap();
+        assert!(!html.is_empty());
+    }
+    {
+        let cache = state.note_cache.lock().unwrap();
+        assert!(cache.bytes <= cache_limit);
+        let sum: usize = cache.entries.values().map(|entry| entry.html.len()).sum();
+        assert_eq!(cache.bytes, sum);
+        assert!(!cache.entries.is_empty());
+        assert!(cache.entries.len() < 8);
+    }
+
+    for index in 0..5 {
+        create_file(
+            &root,
+            &format!("Front{index}.md"),
+            format!("---\ntitle: Value {index}\n---\nBody\n").as_bytes(),
+        );
+    }
+    let cache = Mutex::new(FrontmatterCache {
+        limit: 700,
+        ..FrontmatterCache::default()
+    });
+    for index in 0..5 {
+        let path = root.join(format!("Front{index}.md"));
+        let metadata = fs::metadata(&path).unwrap();
+        let properties =
+            cached_frontmatter(&path, &cache, metadata.len(), metadata.modified().ok());
+        assert_eq!(properties[0].1, format!("Value {index}"));
+    }
+    {
+        let guard = cache.lock().unwrap();
+        assert!(guard.bytes <= guard.limit);
+        assert!(guard.entries.len() < 5);
+    }
+    let changed = root.join("Front4.md");
+    thread::sleep(Duration::from_millis(20));
+    create_file(&root, "Front4.md", b"---\ntitle: Changed\n---\nBody\n");
+    let metadata = fs::metadata(&changed).unwrap();
+    let properties = cached_frontmatter(&changed, &cache, metadata.len(), metadata.modified().ok());
+    assert_eq!(properties[0].1, "Changed");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_range_parser_and_disposition_headers_are_safe() {
+    let mut rng = Rng::new(0x0A11_A9E1);
+    for _ in 0..256 {
+        let total = 1 + rng.below(1000) as u64;
+        let start = rng.below(total as usize) as u64;
+        let end = start + rng.below((total - start) as usize) as u64;
+        assert_eq!(
+            parse_range_header(&format!("bytes={start}-{end}"), total),
+            Some((start, end))
+        );
+        assert_eq!(
+            parse_range_header(&format!("bytes={start}-"), total),
+            Some((start, total - 1))
+        );
+        let suffix = 1 + rng.below(total as usize) as u64;
+        assert_eq!(
+            parse_range_header(&format!("bytes=-{suffix}"), total),
+            Some((total.saturating_sub(suffix), total - 1))
+        );
+        assert_eq!(
+            parse_range_header(&format!("bytes={start}-{}", total + 50), total),
+            Some((start, total - 1))
+        );
+        for invalid in [
+            "bytes=-0".to_string(),
+            format!("bytes={total}-{}", total + 1),
+            format!("bytes={}-{}", total + 1, total + 2),
+            format!("bytes={start}-x"),
+            format!("items={start}-{end}"),
+            format!("bytes={start}-{end}-1"),
+        ] {
+            if let Some((first, last)) = parse_range_header(&invalid, total) {
+                assert!(first <= last && last < total, "bad range {invalid}");
+            }
+        }
+    }
+    assert_eq!(parse_range_header("bytes=0-0", 0), None);
+    assert_eq!(parse_range_header("bytes=-1", 0), None);
+    assert_eq!(parse_range_header("bytes=5-1", 10), None);
+
+    let alphabet: Vec<char> = "ab.\"'();=%\r\n\t \u{00e9}中😀".chars().collect();
+    for _ in 0..256 {
+        let mut name = rng.text(&alphabet, 24);
+        if name.is_empty() || name == "." || name == ".." {
+            name = "download".into();
+        }
+        let path = Path::new(&name);
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let header = attachment_disposition(path);
+        assert!(!header.contains('\r'));
+        assert!(!header.contains('\n'));
+        let rest = header
+            .strip_prefix("attachment; filename=\"")
+            .expect("fallback filename");
+        let (fallback, encoded) = rest.split_once("\"; filename*=UTF-8''").unwrap();
+        assert!(!fallback.is_empty());
+        assert!(fallback
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric()
+                || matches!(character, '.' | '-' | '_')));
+        let decoded = percent_decode_str(encoded).decode_utf8().unwrap();
+        assert_eq!(decoded.as_ref(), file_name);
+    }
+}
+
+#[test]
+fn property_archive_filters_and_stored_zip_round_trip() {
+    assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+    let mut rng = Rng::new(0xA4C1_1E55);
+    let alphabet: Vec<char> = "abcXYZ019 .-_".chars().collect();
+    let mut sample = Vec::new();
+    for _ in 0..20 {
+        let length = rng.below(512);
+        sample.extend((0..length).map(|_| rng.below(256) as u8));
+    }
+    let mut one_shot = 0u32;
+    let mut chunked = 0u32;
+    for chunk in sample.chunks(17) {
+        one_shot = crc32_update(one_shot, chunk);
+    }
+    let mut cursor = 0usize;
+    while cursor < sample.len() {
+        let length = 1 + rng.below(31).min(sample.len() - cursor - 1);
+        chunked = crc32_update(chunked, &sample[cursor..cursor + length]);
+        cursor += length;
+    }
+    assert_eq!(one_shot, chunked);
+
+    let root = temp_vault("prop-archive");
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let extensions = ["md", "markdown", "png", "pdf", "txt", "JSON", ""];
+    for index in 0..18 {
+        let directory = if index % 3 == 0 { "Folder A/" } else { "" };
+        let extension = extensions[index % extensions.len()];
+        let stem = rng.text(&alphabet, 12);
+        let stem = if stem.trim().is_empty() {
+            format!("file{index}")
+        } else {
+            stem.trim().replace(' ', "_")
+        };
+        let name = if extension.is_empty() {
+            format!("{directory}{stem}-{index}")
+        } else {
+            format!("{directory}{stem}-{index}.{extension}")
+        };
+        let content: Vec<u8> = (0..rng.below(700)).map(|_| rng.below(256) as u8).collect();
+        create_file(&root, &name, &content);
+        files.push((name, content));
+    }
+    for (name, content) in [
+        (".obsidian/app.json", b"{}".to_vec()),
+        (".hidden/secret.txt", b"secret".to_vec()),
+        ("unicode-é中.txt", "unicode content".as_bytes().to_vec()),
+        (".vaultlite-tmp-abc", b"temporary".to_vec()),
+    ] {
+        create_file(&root, name, &content);
+        files.push((name.to_string(), content));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let parse_extensions = |raw: &str| -> HashSet<String> {
+        raw.split(|character: char| character == ',' || character.is_whitespace())
+            .filter_map(|part| {
+                let value = part
+                    .trim()
+                    .trim_start_matches('*')
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                (!value.is_empty()).then_some(value)
+            })
+            .collect()
+    };
+    let expected = |mode: &str, include: &str, exclude: &str| -> BTreeMap<String, Vec<u8>> {
+        let include = parse_extensions(include);
+        let exclude = parse_extensions(exclude);
+        let include_hidden = mode == "whole" || (mode == "custom" && include.is_empty());
+        files
+            .iter()
+            .filter(|(name, _)| {
+                if name.contains(".vaultlite-tmp-") {
+                    return false;
+                }
+                let hidden = name.split('/').any(|part| part.starts_with('.'));
+                if hidden && !include_hidden {
+                    return false;
+                }
+                let extension = Path::new(name)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match mode {
+                    "notes" => matches!(extension.as_str(), "md" | "markdown"),
+                    "media" => {
+                        !extension.is_empty() && !matches!(extension.as_str(), "md" | "markdown")
+                    }
+                    "whole" => true,
+                    "custom" => {
+                        (include.is_empty() || include.contains(&extension))
+                            && !exclude.contains(&extension)
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .map(|(name, content)| (name.clone(), content.clone()))
+            .collect()
+    };
+
+    for (mode, include, exclude) in [
+        ("notes", "", ""),
+        ("media", "", ""),
+        ("whole", "", ""),
+        ("custom", "", ""),
+        ("custom", "md, png", "png"),
+        ("custom", ".JSON, PDF", "json"),
+        ("custom", "*.txt", "TXT"),
+        ("custom", "", "md markdown"),
+    ] {
+        let filter = ArchiveFilter::from_request(mode, include, exclude).unwrap();
+        let out_dir = temp_vault("prop-archive-out");
+        let output = out_dir.join("out.zip");
+        let job = Arc::new(Mutex::new(ArchiveJob {
+            filename: "out.zip".into(),
+            path: output.clone(),
+            stage: "scanning".into(),
+            files_done: 0,
+            files_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            archive_bytes: 0,
+            error: None,
+            created: SystemTime::now(),
+        }));
+        build_archive(&root, &filter, &output, &job).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        let entries = read_stored_zip(&bytes);
+        let expected_entries = expected(mode, include, exclude);
+        assert_eq!(
+            entries.len(),
+            expected_entries.len(),
+            "mode {mode} include {include:?} exclude {exclude:?}"
+        );
+        for (name, (content, crc)) in &entries {
+            let expected_content = expected_entries
+                .get(name)
+                .unwrap_or_else(|| panic!("unexpected archive entry {name}"));
+            assert_eq!(content, expected_content, "content for {name}");
+            assert_eq!(*crc, crc32_update(0, content));
+        }
+        let progress = job.lock().unwrap();
+        assert_eq!(progress.stage, "ready");
+        assert_eq!(progress.files_done, entries.len() as u64);
+        assert_eq!(progress.bytes_done, progress.bytes_total);
+        assert_eq!(progress.error, None);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn read_stored_zip(bytes: &[u8]) -> BTreeMap<String, (Vec<u8>, u32)> {
+    let eocd = (0..=bytes.len().saturating_sub(4))
+        .rev()
+        .find(|&index| bytes[index..index + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .expect("ZIP EOCD");
+    let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let central_offset =
+        u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut position = central_offset;
+    let mut entries = BTreeMap::new();
+    for _ in 0..count {
+        assert_eq!(&bytes[position..position + 4], &[0x50, 0x4b, 0x01, 0x02]);
+        let flags = u16::from_le_bytes([bytes[position + 8], bytes[position + 9]]);
+        assert_ne!(flags & 0x0800, 0, "UTF-8 name flag");
+        let crc = u32::from_le_bytes(bytes[position + 16..position + 20].try_into().unwrap());
+        let size =
+            u32::from_le_bytes(bytes[position + 24..position + 28].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes([bytes[position + 28], bytes[position + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[position + 30], bytes[position + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[position + 32], bytes[position + 33]]) as usize;
+        let local_offset =
+            u32::from_le_bytes(bytes[position + 42..position + 46].try_into().unwrap()) as usize;
+        let name =
+            String::from_utf8(bytes[position + 46..position + 46 + name_len].to_vec()).unwrap();
+        assert_eq!(
+            &bytes[local_offset..local_offset + 4],
+            &[0x50, 0x4b, 0x03, 0x04]
+        );
+        let local_name_len =
+            u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
+        let local_extra_len =
+            u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        entries.insert(name, (bytes[data_start..data_start + size].to_vec(), crc));
+        position += 46 + name_len + extra_len + comment_len;
+    }
+    entries
+}
+
+#[test]
+fn property_preferences_ports_backups_and_atomic_writes() {
+    let root = temp_vault("prop-prefs");
+    let mut vaults = Vec::new();
+    for index in 0..10 {
+        let path = root.join(format!("Vault {index}"));
+        fs::create_dir_all(&path).unwrap();
+        vaults.push(path.canonicalize().unwrap());
+    }
+    let mut preferences = LauncherPreferences::default();
+    for path in vaults.iter().take(10) {
+        preferences.recent_vaults.retain(|value| value != path);
+        preferences.recent_vaults.insert(0, path.clone());
+        preferences.recent_vaults.truncate(8);
+    }
+    preferences.last_vault = preferences.recent_vaults.first().cloned();
+    preferences.last_homepage = "Home page.md".into();
+    for index in 0..10 {
+        let page = format!("Page {index} ü.md");
+        preferences.recent_homepages.retain(|value| value != &page);
+        preferences.recent_homepages.insert(0, page);
+        preferences.recent_homepages.truncate(8);
+    }
+    assert!(preferences.recent_vaults.len() <= 8);
+    assert!(preferences.recent_homepages.len() <= 8);
+    let rendered = preferences.render();
+    assert!(!rendered.contains("\\n"));
+    assert!(rendered.contains('\n'));
+    assert!(!rendered.contains('\r'));
+    let parsed = LauncherPreferences::from_text(&rendered);
+    assert_eq!(parsed.last_vault, preferences.last_vault);
+    assert_eq!(parsed.last_homepage, preferences.last_homepage);
+    assert_eq!(parsed.recent_vaults, preferences.recent_vaults);
+    assert_eq!(parsed.recent_homepages.len(), 8);
+    assert_eq!(parsed.recent_homepages[0], preferences.last_homepage);
+    assert_eq!(
+        parsed.render(),
+        LauncherPreferences::from_text(&parsed.render()).render()
+    );
+
+    let invalid = LauncherPreferences::from_text(&format!(
+        "vault={}\nrecent_vault={}\nhomepage=Home.md\nrecent_homepage=Home.md\nrecent_homepage=\n",
+        root.join("missing").display(),
+        root.join("also-missing").display()
+    ));
+    assert_eq!(invalid.last_vault, None);
+    assert!(invalid.recent_vaults.is_empty());
+    assert_eq!(invalid.last_homepage, "Home.md");
+    assert_eq!(invalid.recent_homepages, vec!["Home.md".to_string()]);
+    assert!(is_valid_vault(&vaults[0]));
+    assert!(!is_valid_vault(&root.join("missing")));
+    assert!(!is_obsidian_vault(&vaults[0]));
+    fs::create_dir_all(vaults[0].join(".obsidian")).unwrap();
+    assert!(is_obsidian_vault(&vaults[0]));
+    let _ = fs::remove_dir_all(&root);
+
+    let mut rng = Rng::new(0x9017_55AA);
+    for _ in 0..256 {
+        let port = rng.below(65536);
+        assert_eq!(parse_port(&port.to_string()).unwrap(), port as u16);
+        assert_eq!(parse_port(&format!("  {port}  ")).unwrap(), port as u16);
+    }
+    assert_eq!(parse_port("").unwrap(), 0);
+    assert_eq!(parse_port("   ").unwrap(), 0);
+    for invalid in ["-1", "65536", "http", "1.5", "1 2"] {
+        assert!(parse_port(invalid).is_err(), "{invalid}");
+    }
+
+    let backup_root = temp_vault("prop-backups-root");
+    let backup_dir = temp_vault("prop-backups-dir");
+    let note = backup_root.join("Folder/Note.md");
+    for index in 0..60 {
+        backup_note_to(
+            &backup_dir,
+            &backup_root,
+            &note,
+            format!("backup content {index}").as_bytes(),
+        );
+    }
+    let mut backups: Vec<PathBuf> = fs::read_dir(&backup_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    backups.sort();
+    assert_eq!(backups.len(), 50);
+    assert!(backups
+        .iter()
+        .all(|path| path.extension().and_then(|value| value.to_str()) == Some("md")));
+    assert!(backups.iter().any(|path| {
+        fs::read_to_string(path)
+            .map(|content| content == "backup content 59")
+            .unwrap_or(false)
+    }));
+    let _ = fs::remove_dir_all(&backup_root);
+    let _ = fs::remove_dir_all(&backup_dir);
+
+    let atomic_root = temp_vault("prop-atomic");
+    let atomic_note = atomic_root.join("Note.md");
+    fs::write(&atomic_note, "old").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&atomic_note, fs::Permissions::from_mode(0o640)).unwrap();
+        let content = format!("new content é中😀\n{}", "line\n".repeat(1000));
+        write_note_atomic(&atomic_note, &content).unwrap();
+        assert_eq!(fs::read_to_string(&atomic_note).unwrap(), content);
+        let mode = fs::metadata(&atomic_note).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+    assert!(fs::read_dir(&atomic_root).unwrap().flatten().all(|entry| {
+        !entry
+            .file_name()
+            .to_string_lossy()
+            .contains(".vaultlite-tmp-")
+    }));
+    let _ = fs::remove_dir_all(&atomic_root);
+}
+
+fn http_request_for_property(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, HashMap<String, String>, String) {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() || method == "POST" || method == "PUT" {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response_bytes = Vec::new();
+    stream.read_to_end(&mut response_bytes).unwrap();
+    let response = String::from_utf8_lossy(&response_bytes);
+    let (head, response_body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut parsed_headers = HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            parsed_headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    (status, parsed_headers, response_body.to_string())
+}
+
+#[test]
+fn property_api_routes_reject_non_post_and_missing_tokens() {
+    let root = temp_vault("prop-api");
+    create_file(&root, "Note.md", b"# Note\n\nbody\n");
+    let server = start_server_for_vault(&root, None, false, 0).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let routes = [
+        "/api/quit",
+        "/api/open-config-folder",
+        "/api/note/Note%2Emd",
+        "/api/archive",
+        "/api/archive/status",
+        "/api/archive/download",
+        "/api/commands",
+    ];
+    for route in routes {
+        let (status, _, _) = http_request_for_property(port, "GET", route, &[], "");
+        assert_eq!(status, 405, "GET {route}");
+        let (status, _, _) = http_request_for_property(port, "PUT", route, &[], "");
+        assert_eq!(status, 405, "PUT {route}");
+        let (status, _, _) = http_request_for_property(port, "POST", route, &[], "");
+        assert_eq!(status, 403, "unauthenticated POST {route}");
+        let (status, _, _) = http_request_for_property(
+            port,
+            "POST",
+            route,
+            &[("X-VaultLite-Token", "wrong-token")],
+            "",
+        );
+        assert_eq!(status, 403, "wrong token POST {route}");
+    }
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}

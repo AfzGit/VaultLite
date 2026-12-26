@@ -182,44 +182,57 @@ Startup and memory were measured from the printed URL and Linux `/proc/<pid>/sta
 
 A literal “100× faster everywhere” is not physically achievable for the interactive paths: localhost responses are already 0.4–2 ms, and a 100× reduction would be a few microseconds, below HTTP and filesystem syscall overhead. The work focused on the operations that actually scaled badly: startup/indexing (5–8× faster via one-pass scanning and cached parsing), save-to-index round trips (incremental single-file refresh), full-text search (new, about 1 ms via an in-memory index), and large-vault graph layout (moved off the main thread into a Web Worker). Hot note rendering, embeds, Bases, and assets remain in the same sub-millisecond-to-few-millisecond range.
 
+### Search follow-up (2026-12-26)
+
+Measured with release builds on a synthetic 2,001-note / 3.2 MB Markdown vault, alternating the `v1.1.1` binary with this branch on the same host (machine load varied, so ratios are the useful comparison). The change caches lowercased bodies, scans each body once per token (first match plus count capped at 25), and builds snippets/JSON only for the top 60 ranked results.
+
+| Query shape | `v1.1.1` median | Current median | Speedup |
+| --- | ---: | ---: | ---: |
+| One unique term | 4.3–15 ms | 4.0–8.8 ms | ~1.1–1.8× |
+| Repeated terms matching many notes | 25–74 ms | 11–27 ms | ~2.3–3× |
+| Common term matching every note | 17–65 ms | 4.2–9.5 ms | ~4–7× |
+| Term matching every note title | 19–56 ms | 6.7–17.5 ms | ~2.8–3.4× |
+
+CLI RSS on this vault rose from ~14–15 MB to ~17–18 MB because lowercased note bodies are retained for search. Interactive note/navigation endpoints stayed within run-to-run noise (roughly 0.4–4 ms).
+
 ## Command palette and keyboard shortcuts
 
 Press `Ctrl+P` (`Cmd+P` on macOS) to open the command palette. Type to filter commands, use `↑` and `↓` to navigate, press `Enter` to run a command, and press `Escape` to close the palette.
 
 Press `Ctrl+O` to open file search.
 
-| Command | Default shortcut |
-| --- | --- |
-| Open command palette | `Ctrl+P` (`Cmd+P` on macOS) |
-| Search files | `Ctrl+O` |
-| Toggle left sidebar | `Alt+Z` |
-| Toggle right sidebar | `Alt+X` |
-| Toggle dark mode | `Alt+T` |
-| Collapse all folders | `Alt+C` |
-| Expand all folders | `Alt+Shift+C` |
-| Increase note text size | `Alt+=` |
-| Decrease note text size | `Alt+-` |
-| Reset note text size | `Alt+0` |
-| Toggle file-name wrapping | `Alt+W` |
-| Toggle TOC wrapping | `Alt+Shift+W` |
-| Choose colour palette | `Alt+P` |
-| Go to vault home | `Alt+H` |
-| Open graph view | `Alt+G` |
-| Toggle local graph | `Alt+Shift+G` |
-| Toggle edit mode | `Alt+E` |
+| Command | ID | Default shortcut |
+| --- | --- | --- |
+| Open command palette | `open-command-palette` | `Ctrl+P` (`Cmd+P` on macOS) |
+| Search files | `open-search` | `Ctrl+O` |
+| Toggle left sidebar | `toggle-left-sidebar` | `Alt+Z` |
+| Toggle right sidebar | `toggle-right-sidebar` | `Alt+X` |
+| Toggle dark mode | `toggle-theme` | `Alt+T` |
+| Collapse all folders | `collapse-folders` | `Alt+C` |
+| Expand all folders | `expand-folders` | `Alt+Shift+C` |
+| Increase note text size | `font-increase` | `Alt+=` |
+| Decrease note text size | `font-decrease` | `Alt+-` |
+| Reset note text size | `reset-font-size` | `Alt+0` |
+| Toggle file-name wrapping | `toggle-left-wrap` | `Alt+W` |
+| Toggle TOC wrapping | `toggle-right-wrap` | `Alt+Shift+W` |
+| Choose colour palette | `choose-palette` | `Alt+P` |
+| Go to vault home | `go-home` | `Alt+H` |
+| Open graph view | `open-graph` | `Alt+G` |
+| Toggle local graph | `toggle-local-graph` | `Alt+Shift+G` |
+| Toggle edit mode | `toggle-edit-mode` | `Alt+E` |
 
 The following commands are available from the palette and have no default shortcut:
 
-- Collapse all headings to level 1
-- Toggle justified text
-- Copy the current note
-- Download current note or file
-- Open the current note in Obsidian
-- Archive and download vault
-- Edit keyboard shortcuts
-- Show or hide vault selector (Android app only)
-- Open the VaultLite configuration folder
-- Exit VaultLite and stop the server
+- Collapse all headings to level 1 — `toggle-toc-level-one`
+- Toggle justified text — `toggle-justify`
+- Copy the current note — `copy-note`
+- Download current note or file — `download-current`
+- Open the current note in Obsidian — `open-in-obsidian`
+- Archive and download vault — `archive-vault`
+- Edit keyboard shortcuts — `edit-shortcuts`
+- Show or hide vault selector (Android app only) — `toggle-android-launcher`
+- Open the VaultLite configuration folder — `open-config-folder`
+- Exit VaultLite and stop the server — `exit-app`
 
 You can assign shortcuts to these commands in `commands.conf`. This also lets you change or disable existing bindings.
 
@@ -313,7 +326,7 @@ sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
 
 ### Browser tests
 
-The repository includes a Playwright regression suite (`tests/browser.mjs`) covering full-text search, editing (toolbar, save, conflict confirmation, `Ctrl+S`, dirty-navigation guard), live refresh, graph filters, local graph depth, media backlinks, mobile drawers, and accessibility names. It is run by CI against the debug binary:
+Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search, editing, live refresh, graph controls, media viewers, archive downloads, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
 
 ```sh
 cargo build --locked

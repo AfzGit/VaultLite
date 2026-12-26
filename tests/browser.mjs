@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,6 +24,25 @@ function resolveBinary() {
   throw new Error('VaultLite binary not found; run cargo build first');
 }
 
+const binaryPath = resolveBinary();
+const watchedSources = [
+  'src/main.rs',
+  'src/config.rs',
+  'src/assets/page.html',
+  'src/assets/app.js',
+  'src/assets/app.css',
+  'Cargo.toml',
+];
+const binaryMtime = (await stat(binaryPath)).mtimeMs;
+const latestSourceMtime = Math.max(
+  ...(await Promise.all(watchedSources.map(async file => (await stat(path.resolve(file))).mtimeMs))),
+);
+if (binaryMtime + 2000 < latestSourceMtime) {
+  throw new Error(
+    'VaultLite binary is older than the embedded assets/source; run cargo build --locked before browser tests',
+  );
+}
+
 const base = await mkdtemp(path.join(tmpdir(), 'vaultlite-browser-'));
 const vault = path.join(base, 'vault');
 const configDir = path.join(base, 'config');
@@ -40,6 +59,8 @@ await writeFile(targetPath, '# Target\n\n## Part\n\nTarget body with [[Home]].\n
 await writeFile(path.join(vault, 'Other.md'), '# Other\n\nAnother note here.\n');
 await writeFile(path.join(vault, 'Folder', 'Deep.md'), '# Deep\n\nNested folder note.\n');
 await writeFile(path.join(vault, 'Media.md'), '# Media\n\n![[photo.png]]\n');
+await writeFile(path.join(vault, 'OutlineA.md'), '# Outline A\n\nIntro.\n\n## Child A\n\nBody A.\n\n### Grandchild A\n\nDeep A.\n');
+await writeFile(path.join(vault, 'OutlineB.md'), '# Outline B\n\nIntro B.\n\n## Child B\n\nBody B.\n');
 await writeFile(path.join(vault, 'excluded.pdf'), 'PDFSENTINEL-EXCLUDED');
 const scriptContent = '# greeting module\ndef greet(name):\n    """Say hello."""\n    return "Hello, " + name\n';
 await writeFile(path.join(vault, 'script.py'), scriptContent);
@@ -51,7 +72,7 @@ await writeFile(
   Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nG0AAAAASUVORK5CYII=', 'base64'),
 );
 
-const server = spawn(resolveBinary(), ['--vault', vault, '--port', '0', '--no-open'], {
+const server = spawn(binaryPath, ['--vault', vault, '--port', '0', '--no-open'], {
   env: {
     ...process.env,
     VAULTLITE_COMMANDS_FILE: path.join(configDir, 'commands.conf'),
@@ -84,6 +105,20 @@ try {
   if (!serverUrl) throw new Error('server did not print its URL: ' + serverLog);
 
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await context.addInitScript(() => {
+    let balance = 0;
+    const add = EventTarget.prototype.addEventListener;
+    const remove = EventTarget.prototype.removeEventListener;
+    EventTarget.prototype.addEventListener = function (...args) {
+      if (this === window || this === document) balance += 1;
+      return add.apply(this, args);
+    };
+    EventTarget.prototype.removeEventListener = function (...args) {
+      if (this === window || this === document) balance -= 1;
+      return remove.apply(this, args);
+    };
+    window.__listenerBalance = () => balance;
+  });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(String(error)));
@@ -98,6 +133,7 @@ try {
     .map(button => button.outerHTML.slice(0, 120)));
   assert.deepEqual(unnamedButtons, [], 'all visible buttons need an accessible name');
   assert.equal(await page.locator('#android-launcher-toggle').isVisible(), false);
+  assert.equal(await page.locator('#vault-tree details.folder').first().evaluate(node => node.open), false);
 
   // Full-text search returns snippets, highlights, and navigates.
   await page.fill('#vault-search', 'xylophone');
@@ -269,6 +305,30 @@ try {
   await page.click('#archive-cancel');
   await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
 
+  // TOC arrows work from clicks on the SVG child and fragment navigation does not leak listeners.
+  await page.goto(serverUrl + 'note/OutlineA%2Emd');
+  await page.waitForSelector('.toc-entry[data-id="outline-a"] [data-toc-toggle]');
+  const tocToggle = page.locator('.toc-entry[data-id="outline-a"] [data-toc-toggle]');
+  assert.equal(await tocToggle.getAttribute('aria-expanded'), 'true');
+  await tocToggle.locator('use').dispatchEvent('click');
+  await page.waitForFunction(() => document.querySelector('.toc-entry[data-id="child-a"]')?.classList.contains('toc-hidden'));
+  assert.equal(await tocToggle.getAttribute('aria-expanded'), 'false');
+  await tocToggle.locator('use').dispatchEvent('click');
+  await page.waitForFunction(() => !document.querySelector('.toc-entry[data-id="child-a"]')?.classList.contains('toc-hidden'));
+  assert.equal(await tocToggle.getAttribute('aria-expanded'), 'true');
+  const navigateTo = async (label, title) => {
+    await page.locator(`#vault-tree a.file[href*="${label}"]`).click();
+    await page.waitForFunction(expected => document.querySelector('.note-title')?.textContent === expected, title);
+  };
+  await navigateTo('OutlineB', 'OutlineB');
+  await navigateTo('OutlineA', 'OutlineA');
+  const listenerBalance = await page.evaluate(() => window.__listenerBalance());
+  for (let round = 0; round < 4; round++) {
+    await navigateTo('OutlineB', 'OutlineB');
+    await navigateTo('OutlineA', 'OutlineA');
+  }
+  assert.equal(await page.evaluate(() => window.__listenerBalance()), listenerBalance, 'TOC navigation leaked window/document listeners');
+
   // Android-only vault selector button and command require the WebView bridge.
   const androidContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   await androidContext.addInitScript(() => {
@@ -307,6 +367,13 @@ try {
   await mobile.waitForFunction(() => !document.body.classList.contains('nav-drawer-open'));
   await mobile.click('#show-right-sidebar');
   await mobile.waitForSelector('body.toc-drawer-open');
+  await mobile.mouse.click(10, 400);
+  await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
+  await mobile.click('#show-sidebar');
+  await mobile.waitForSelector('body.nav-drawer-open');
+  await mobile.keyboard.press('Alt+x');
+  await mobile.waitForSelector('body.toc-drawer-open');
+  assert.equal(await mobile.evaluate(() => document.body.classList.contains('nav-drawer-open')), false);
   await mobile.mouse.click(10, 400);
   await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
   await mobileContext.close();

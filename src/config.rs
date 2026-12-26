@@ -280,18 +280,24 @@ fn render_template(bindings: &BTreeMap<String, String>) -> String {
          # Modifiers: Ctrl, Alt, Shift, Meta. Use `=` for the plus key.\n\
          # Set a command to `off` to disable its shortcut.\n\
          #\n\
-         # Available commands:\n\
-         #   open-command-palette, open-search, toggle-left-sidebar,\n\
-         #   toggle-right-sidebar, toggle-theme, collapse-folders,\n\
-         #   expand-folders, font-increase, font-decrease, reset-font-size,\n\
-         #   toggle-left-wrap, toggle-right-wrap, choose-palette, go-home,\n\
-         #   open-graph, toggle-local-graph, toggle-edit-mode, toggle-toc-level-one,\n\
-         #   toggle-justify, copy-note, open-in-obsidian, archive-vault, download-current,\n\
-         #   edit-shortcuts, toggle-android-launcher (Android app only), exit-app,\n\
-         #   open-config-folder\n\
-         \n\
-         [commands]\n",
+         # Available commands:\n",
     );
+    let mut line = String::from("#  ");
+    for (id, _) in DEFAULT_BINDINGS {
+        let addition = format!(" {id},");
+        if line.len() + addition.len() > 78 {
+            output.push_str(line.trim_end_matches(','));
+            output.push('\n');
+            line.clear();
+            line.push_str("#  ");
+        }
+        line.push_str(&addition);
+    }
+    if line.len() > 3 {
+        output.push_str(line.trim_end_matches(','));
+        output.push('\n');
+    }
+    output.push_str("\n[commands]\n");
     for (id, keys) in DEFAULT_BINDINGS {
         let value = bindings.get(*id).map(String::as_str).unwrap_or(keys);
         output.push_str(id);
@@ -465,5 +471,133 @@ mod tests {
         assert!(!json.contains("</script>"));
         assert!(json.contains("\\u003c/script\\u003e\\u003cscript\\u003e"));
         assert!(json.contains("a\\u0026b"));
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            self.0 = value;
+            value
+        }
+
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    #[test]
+    fn property_shortcuts_and_template_round_trip() {
+        let mut rng = Rng::new(0x5A07_1234);
+        let modifiers = [
+            "Ctrl", "Control", "Alt", "Option", "Shift", "Meta", "Cmd", "Command", "Super",
+        ];
+        let keys = ["A", "F", "=", "-", "0", "Space", "ArrowLeft", "K"];
+        for _ in 0..256 {
+            let mut parts = Vec::new();
+            let count = 1 + rng.below(3);
+            for _ in 0..count {
+                parts.push(modifiers[rng.below(modifiers.len())].to_string());
+            }
+            parts.push(keys[rng.below(keys.len())].to_string());
+            let shortcut = parts.join("+");
+            let normalized = normalized_shortcut(&shortcut).expect("valid shortcut");
+            assert_eq!(normalized, shortcut);
+            let mut raw = BTreeMap::new();
+            raw.insert("open-search".into(), shortcut);
+            let validated = UiConfig::validate_bindings(&raw).unwrap();
+            assert_eq!(
+                validated.get("open-search").map(String::as_str),
+                Some(normalized.as_str())
+            );
+            assert_eq!(
+                validated.len(),
+                DEFAULT_BINDINGS.len(),
+                "missing defaults after validation"
+            );
+        }
+        for disabled in ["", "off", "OFF", "none", "disabled", "  off  "] {
+            assert_eq!(normalized_shortcut(disabled), Some(String::new()));
+        }
+        for invalid in [
+            "T",
+            "Hyper+T",
+            "Ctrl+",
+            "Ctrl+NotAReal+T",
+            "Ctrl+T+",
+            "+",
+            "Ctrl++",
+        ] {
+            assert_eq!(normalized_shortcut(invalid), None, "{invalid:?}");
+        }
+        let mut rng = Rng::new(0xC0DE_1234);
+        let alphabet: Vec<char> = "abcXYZ019+-_=/\\\"' \t\n#;é中".chars().collect();
+        for _ in 0..256 {
+            let length = rng.below(40);
+            let random: String = (0..length)
+                .map(|_| alphabet[rng.below(alphabet.len())])
+                .collect();
+            if let Some(value) = normalized_shortcut(&random) {
+                assert!(!value.is_empty() || is_disabled(random.trim()));
+            }
+            let _ = UiConfig::from_text(&random);
+        }
+
+        let defaults = UiConfig::default();
+        let template = render_template(&defaults.bindings);
+        assert_eq!(DEFAULT_BINDINGS.len(), defaults.bindings.len());
+        for (id, keys) in DEFAULT_BINDINGS {
+            assert!(template.contains(id), "template missing command id {id}");
+            let expected = if keys.is_empty() {
+                format!("{id} = off")
+            } else {
+                format!("{id} = {keys}")
+            };
+            assert!(template.contains(&expected), "template line {expected:?}");
+        }
+        assert_eq!(UiConfig::from_text(&template).bindings, defaults.bindings);
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("open-search".into(), "Ctrl+Shift+F".into());
+        overrides.insert("copy-note".into(), "off".into());
+        let validated = UiConfig::validate_bindings(&overrides).unwrap();
+        let rendered = render_template(&validated);
+        let loaded = UiConfig::from_text(&rendered);
+        assert_eq!(loaded.bindings, validated);
+        assert_eq!(
+            loaded.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            loaded.bindings.get("copy-note").map(String::as_str),
+            Some("")
+        );
+
+        let mut raw = BTreeMap::new();
+        raw.insert("open-search".into(), "Ctrl+Q".into());
+        let json = UiConfig::from_bindings(UiConfig::validate_bindings(&raw).unwrap())
+            .to_json_with("Vault <x>", "token&y");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&json).unwrap();
+        assert_eq!(
+            parsed
+                .get("bindings")
+                .and_then(|value| value.get("open-search"))
+                .and_then(serde_yaml::Value::as_str),
+            Some("Ctrl+Q")
+        );
+        assert!(!json.contains("</script"));
     }
 }

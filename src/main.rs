@@ -2,6 +2,8 @@
 #![cfg_attr(target_os = "android", allow(dead_code))]
 
 mod config;
+#[cfg(test)]
+mod property_tests;
 
 use config::UiConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -111,7 +113,12 @@ fn normalized_rel(path: &Path) -> String {
 
 fn safe_join(root: &Path, encoded_rel: &str) -> Option<PathBuf> {
     let decoded = percent_decode_str(encoded_rel).decode_utf8().ok()?;
-    let relative = Path::new(decoded.trim_start_matches('/'));
+    // Reject absolute paths before joining so encoded leading slashes cannot
+    // silently turn into vault-relative paths.
+    if decoded.starts_with('/') || decoded.starts_with('\\') {
+        return None;
+    }
+    let relative = Path::new(decoded.as_ref());
     if relative.components().any(|component| {
         matches!(
             component,
@@ -295,6 +302,7 @@ struct ParsedNote {
     stamp: FileStamp,
     links: Vec<RawLink>,
     body: Arc<str>,
+    body_lower: Arc<str>,
     title_lower: Arc<str>,
     path_lower: Arc<str>,
 }
@@ -304,6 +312,7 @@ struct SearchEntry {
     title_lower: Arc<str>,
     path_lower: Arc<str>,
     body: Arc<str>,
+    body_lower: Arc<str>,
 }
 
 struct VaultSnapshot {
@@ -695,10 +704,12 @@ fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> Parse
         .strip_prefix(root)
         .map(normalized_rel)
         .unwrap_or_default();
+    let body_lower = body.to_lowercase();
     ParsedNote {
         stamp,
         links: parse_raw_links(&cleaned),
         body: Arc::from(body),
+        body_lower: Arc::from(body_lower),
         title_lower: Arc::from(title.to_lowercase()),
         path_lower: Arc::from(relative.to_lowercase()),
     }
@@ -728,6 +739,7 @@ fn build_snapshot_links(
             title_lower: note.title_lower.clone(),
             path_lower: note.path_lower.clone(),
             body: note.body.clone(),
+            body_lower: note.body_lower.clone(),
         });
 
         let mut targets: Vec<usize> = Vec::with_capacity(note.links.len());
@@ -892,17 +904,27 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
         .map(str::to_lowercase)
         .filter(|token| !token.is_empty())
         .collect();
-    let mut results: Vec<(i64, usize, String)> = Vec::new();
+    let mut ranked: Vec<(i64, usize, Option<usize>, usize)> = Vec::new();
     if !tokens.is_empty() {
-        for entry in &snapshot.search {
-            let lower = entry.body.to_lowercase();
+        for (entry_index, entry) in snapshot.search.iter().enumerate() {
+            let lower = entry.body_lower.as_ref();
             let mut score = 0i64;
             let mut matched = true;
             let mut earliest_body: Option<usize> = None;
             for token in &tokens {
                 let title_pos = entry.title_lower.find(token.as_str());
                 let path_pos = entry.path_lower.find(token.as_str());
-                let body_pos = lower.find(token.as_str());
+                let mut body_pos = None;
+                let mut body_count = 0i64;
+                for (position, _) in lower.match_indices(token.as_str()) {
+                    if body_pos.is_none() {
+                        body_pos = Some(position);
+                    }
+                    body_count += 1;
+                    if body_count >= 25 {
+                        break;
+                    }
+                }
                 if title_pos.is_none() && path_pos.is_none() && body_pos.is_none() {
                     matched = false;
                     break;
@@ -914,42 +936,48 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
                     score += 45;
                 }
                 if let Some(position) = body_pos {
-                    let count = lower.match_indices(token.as_str()).count().min(25) as i64;
-                    score += 12 + count * 4;
+                    score += 12 + body_count * 4;
                     earliest_body = Some(earliest_body.map_or(position, |old| old.min(position)));
                 }
             }
-            if !matched {
-                continue;
+            if matched {
+                ranked.push((score, entry.file_index, earliest_body, entry_index));
             }
-            let Some(path) = snapshot.index.files.get(entry.file_index) else {
-                continue;
-            };
-            let relative = path
-                .strip_prefix(root)
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let title = stem_title(path);
-            let mut snippet = snippet_around(&entry.body, &lower, earliest_body);
-            if snippet.is_empty() {
-                snippet = relative.clone();
-            }
-            let item = format!(
-                "{{\"title\":{},\"path\":{},\"route\":{},\"snippet\":{}}}",
-                json_string(&title),
-                json_string(&relative),
-                json_string(&format!("/note/{}", url_path(&relative))),
-                json_string(&snippet)
-            );
-            results.push((score, entry.file_index, item));
         }
-        results.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        results.truncate(60);
+    }
+    // Rank before formatting snippets/JSON so broad queries only build the
+    // 60 result objects that are actually returned.
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    ranked.truncate(60);
+    let mut results = Vec::with_capacity(ranked.len());
+    for &(_, file_index, earliest_body, entry_index) in &ranked {
+        let Some(entry) = snapshot.search.get(entry_index) else {
+            continue;
+        };
+        let Some(path) = snapshot.index.files.get(file_index) else {
+            continue;
+        };
+        let relative = path
+            .strip_prefix(root)
+            .map(normalized_rel)
+            .unwrap_or_default();
+        let title = stem_title(path);
+        let mut snippet = snippet_around(&entry.body, &entry.body_lower, earliest_body);
+        if snippet.is_empty() {
+            snippet = relative.clone();
+        }
+        results.push(format!(
+            "{{\"title\":{},\"path\":{},\"route\":{},\"snippet\":{}}}",
+            json_string(&title),
+            json_string(&relative),
+            json_string(&format!("/note/{}", url_path(&relative))),
+            json_string(&snippet)
+        ));
     }
     let mut output = String::from("{\"query\":");
     output.push_str(&json_string(query));
     output.push_str(",\"results\":[");
-    for (index, (_, _, item)) in results.iter().enumerate() {
+    for (index, item) in results.iter().enumerate() {
         if index > 0 {
             output.push(',');
         }
@@ -958,7 +986,6 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
     output.push_str("]}");
     output
 }
-
 fn parse_query_parameter(query: &str, wanted: &str) -> Option<String> {
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -982,6 +1009,16 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         return false;
     }
     let file_set_same = previous.index.files == files;
+    if !file_set_same {
+        // Rendered notes can contain resolved wikilinks/embeds whose targets
+        // depend on the file set, so adding/removing files must invalidate the
+        // note cache even when the cached note itself is unchanged.
+        if let Ok(mut cache) = state.note_cache.lock() {
+            cache.entries.clear();
+            cache.oldest.clear();
+            cache.bytes = 0;
+        }
+    }
     let index = if file_set_same {
         Arc::clone(&previous.index)
     } else {
@@ -1528,6 +1565,7 @@ fn human_file_size(bytes: u64) -> String {
 /// form very large diamond-shaped embed graphs.
 const MAX_EMBED_DEPTH: usize = 8;
 const MAX_EMBED_BYTES: usize = 4 * 1024 * 1024;
+static EMBED_RENDER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct EmbedScope {
     /// Canonical paths that are currently being rendered, used to stop direct
@@ -1537,6 +1575,7 @@ struct EmbedScope {
     /// Total embedded source bytes allowed for one top-level note.
     budget: usize,
     next_token: usize,
+    token_nonce: u64,
 }
 
 impl EmbedScope {
@@ -1545,17 +1584,31 @@ impl EmbedScope {
         if let Ok(canonical) = root.join(relative_note).canonicalize() {
             stack.push(canonical);
         }
+        let sequence = EMBED_RENDER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
         Self {
             stack,
             depth: 0,
             budget: MAX_EMBED_BYTES,
             next_token: 0,
+            token_nonce: nanos.rotate_left(17) ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }
 
-    fn token(&mut self) -> String {
-        self.next_token += 1;
-        format!("VLXEMBEDX{}X", self.next_token)
+    /// Tokens are per-render, checked against the current source, and include
+    /// a nonce so ordinary note text that happens to start with `VLXEMBED`
+    /// cannot be mistaken for an embed placeholder during substitution.
+    fn token(&mut self, source: &str) -> String {
+        loop {
+            self.next_token += 1;
+            let token = format!("VLXEMBED{:016x}X{}X", self.token_nonce, self.next_token);
+            if !source.contains(&token) {
+                return token;
+            }
+        }
     }
 }
 
@@ -2110,7 +2163,7 @@ fn rewrite_wikilinks<'a>(
                             )
                         }
                     };
-                    let token = scope.token();
+                    let token = scope.token(source);
                     embeds.push((token.clone(), html));
                     return token;
                 }
@@ -2259,22 +2312,7 @@ fn rewrite_markdown_paths<'a>(
                     } else {
                         link_fragment(&local_path)
                     };
-                    let is_md = path
-                        .extension()
-                        .and_then(|v| v.to_str())
-                        .map(|v| v.eq_ignore_ascii_case("md"))
-                        .unwrap_or(false);
-                    let route = if is_md {
-                        "note/"
-                    } else if is_base(&path) {
-                        "base/"
-                    } else if is_canvas(&path) {
-                        "canvas/"
-                    } else if is_image(&path) {
-                        "image/"
-                    } else {
-                        "file/"
-                    };
+                    let route = format!("{}/", content_route(&path));
                     let display = if label == target {
                         path.file_stem()
                             .or_else(|| path.file_name())
@@ -2855,20 +2893,9 @@ impl<'a> BaseFile<'a> {
             .or_else(|| path.file_name())
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_default();
-        let route = if is_markdown(path) {
-            "note"
-        } else if is_image(path) {
-            "image"
-        } else if is_base(path) {
-            "base"
-        } else if is_canvas(path) {
-            "canvas"
-        } else {
-            "file"
-        };
         Self {
             path,
-            href: format!("/{}/{}", route, encoded),
+            href: format!("/{}/{}", content_route(path), encoded),
             relative,
             folder,
             label,
@@ -3322,17 +3349,8 @@ fn nav(root: &Path, current: &Path) -> String {
                     let markdown_file = is_markdown(&path);
                     let canvas_file = is_canvas(&path);
                     let is_current = (markdown_file || canvas_file) && relative == current;
-                    let destination = if markdown_file {
-                        format!("/note/{}", url_path(&relative_text))
-                    } else if is_image(&path) {
-                        format!("/image/{}", url_path(&relative_text))
-                    } else if is_base(&path) {
-                        format!("/base/{}", url_path(&relative_text))
-                    } else if canvas_file {
-                        format!("/canvas/{}", url_path(&relative_text))
-                    } else {
-                        format!("/file/{}", url_path(&relative_text))
-                    };
+                    let destination =
+                        format!("/{}/{}", content_route(&path), url_path(&relative_text));
                     let target_attr = if is_pdf(&path) {
                         " target=\"_blank\" rel=\"noopener\""
                     } else {
@@ -3814,14 +3832,8 @@ fn request_header<'a>(request: &'a tiny_http::Request, wanted: &str) -> Option<&
     })
 }
 
-fn backup_note(root: &Path, path: &Path, content: &[u8]) {
-    if cfg!(test) && env::var_os("VAULTLITE_BACKUP_DIR").is_none() {
-        return;
-    }
-    let directory = env::var_os("VAULTLITE_BACKUP_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| config::config_dir().join("backups"));
-    if fs::create_dir_all(&directory).is_err() {
+fn backup_note_to(directory: &Path, root: &Path, path: &Path, content: &[u8]) {
+    if fs::create_dir_all(directory).is_err() {
         return;
     }
     let relative = path
@@ -3834,25 +3846,34 @@ fn backup_note(root: &Path, path: &Path, content: &[u8]) {
         .filter(|character| !character.is_control())
         .take(120)
         .collect();
+    let safe_name = if safe_name.is_empty() {
+        "note"
+    } else {
+        safe_name.as_str()
+    };
     let stamp = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let target = directory.join(format!(
-        "{}-{}.md",
-        stamp,
-        if safe_name.is_empty() {
-            "note"
+    let mut sequence = 0u64;
+    let target = loop {
+        let name = if sequence == 0 {
+            format!("{stamp:020}-{safe_name}.md")
         } else {
-            safe_name.as_str()
+            format!("{stamp:020}-{sequence:06}-{safe_name}.md")
+        };
+        let candidate = directory.join(name);
+        if !candidate.exists() {
+            break candidate;
         }
-    ));
+        sequence += 1;
+    };
     if fs::write(&target, content).is_err() {
         return;
     }
     // Keep the newest 50 backups; timestamps prefix each filename so lexical
-    // order is chronological enough for rotation.
-    if let Ok(entries) = fs::read_dir(&directory) {
+    // order is chronological.
+    if let Ok(entries) = fs::read_dir(directory) {
         let mut names: Vec<PathBuf> = entries
             .flatten()
             .filter_map(|entry| {
@@ -3872,6 +3893,16 @@ fn backup_note(root: &Path, path: &Path, content: &[u8]) {
             }
         }
     }
+}
+
+fn backup_note(root: &Path, path: &Path, content: &[u8]) {
+    if cfg!(test) && env::var_os("VAULTLITE_BACKUP_DIR").is_none() {
+        return;
+    }
+    let directory = env::var_os("VAULTLITE_BACKUP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config::config_dir().join("backups"));
+    backup_note_to(&directory, root, path, content);
 }
 
 fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
@@ -5667,11 +5698,8 @@ struct LauncherPreferences {
     last_homepage: String,
 }
 impl LauncherPreferences {
-    fn load() -> Self {
+    fn from_text(text: &str) -> Self {
         let mut p = Self::default();
-        let Ok(text) = fs::read_to_string(preferences_path()) else {
-            return p;
-        };
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("vault=") {
                 p.last_vault = Some(PathBuf::from(v));
@@ -5692,6 +5720,8 @@ impl LauncherPreferences {
             if is_valid_vault(&v) {
                 p.recent_vaults.retain(|x| x != &v);
                 p.recent_vaults.insert(0, v);
+            } else {
+                p.last_vault = None;
             }
         }
         if !p.last_homepage.is_empty() {
@@ -5703,11 +5733,7 @@ impl LauncherPreferences {
         p.recent_homepages.truncate(8);
         p
     }
-    fn save(&self) {
-        let path = preferences_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+    fn render(&self) -> String {
         let mut out = String::new();
         if let Some(v) = &self.last_vault {
             out.push_str(&format!("vault={}\n", v.display()));
@@ -5719,7 +5745,19 @@ impl LauncherPreferences {
         for v in &self.recent_homepages {
             out.push_str(&format!("recent_homepage={}\n", v));
         }
-        let _ = fs::write(path, out);
+        out
+    }
+    fn load() -> Self {
+        fs::read_to_string(preferences_path())
+            .map(|text| Self::from_text(&text))
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        let path = preferences_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, self.render());
     }
     fn remember_vault(&mut self, path: PathBuf) {
         self.recent_vaults.retain(|v| v != &path);

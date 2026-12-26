@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "check": "bash scripts/check.sh",
+    "check:docs": "node scripts/verify-docs.mjs",
     "test": "node tests/browser.mjs"
   },
   "devDependencies": {
