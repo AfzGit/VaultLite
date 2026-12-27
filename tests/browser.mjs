@@ -33,11 +33,13 @@ function resolveBinary() {
 const binaryPath = resolveBinary();
 const watchedSources = [
   'src/main.rs',
+  'src/bases.rs',
   'src/config.rs',
   'src/assets/page.html',
   'src/assets/app.js',
   'src/assets/app.css',
   'Cargo.toml',
+  'Cargo.lock',
 ];
 const binaryMtime = (await stat(binaryPath)).mtimeMs;
 const latestSourceMtime = Math.max(
@@ -70,6 +72,16 @@ await writeFile(path.join(vault, 'OutlineB.md'), '# Outline B\n\nIntro B.\n\n## 
 await writeFile(path.join(vault, 'Tags.md'), '---\ntags: [Project, Alpha]\nstatus: active\npriority: 2\n---\n# Tags\n\nOperator phrase lives here. #inline-tag\n\n- [ ] Open task alpha\n- [x] Done task beta\n');
 await writeFile(path.join(vault, 'Project.md'), '---\ntags: [project]\nstatus: done\npriority: 1\ntitle: Project One\n---\n# Project\n\nAnother operator phrase note.\n');
 await writeFile(path.join(vault, 'Work.base'), 'filters:\n  and:\n    - file.ext == "md"\nformulas:\n  score: priority * 10\nviews:\n  - type: table\n    name: All notes\n    filters: status == "active"\n    order: [file.name, note.status, formula.score]\n    sort:\n      - property: formula.score\n        direction: DESC\n  - type: list\n    name: Grouped\n    filters: file.hasTag("project")\n    order: [file.name, note.status]\n    sort: file.name\n    groupBy: status\n');
+await writeFile(path.join(vault, 'Links.canvas'), JSON.stringify({
+  nodes: [
+    { id: 't1', type: 'text', text: 'Canvas text', x: 0, y: 0, width: 200, height: 80 },
+    { id: 'l1', type: 'link', url: 'javascript:alert(1)', x: 0, y: 100, width: 200, height: 60 },
+    { id: 'l2', type: 'link', url: 'JaVaScRiPt:alert(2)', x: 0, y: 180, width: 200, height: 60 },
+    { id: 'l3', type: 'link', url: 'data:text/html,<script>alert(3)</script>', x: 0, y: 260, width: 200, height: 60 },
+    { id: 'l4', type: 'link', url: 'https://example.com/safe', x: 0, y: 340, width: 200, height: 60 },
+  ],
+  edges: [],
+}));
 await writeFile(path.join(vault, 'excluded.pdf'), 'PDFSENTINEL-EXCLUDED');
 const scriptContent = '# greeting module\ndef greet(name):\n    """Say hello."""\n    return "Hello, " + name\n';
 await writeFile(path.join(vault, 'script.py'), scriptContent);
@@ -244,6 +256,23 @@ try {
   await page.waitForSelector('.base-list');
   assert((await page.locator('.base-view').innerText()).includes('Project'));
   assert((await page.locator('.base-view').innerText()).includes('Grouped'));
+
+  // Canvas link safety and malformed hash navigation.
+  await page.goto(serverUrl + 'canvas/Links%2Ecanvas');
+  await page.waitForSelector('.canvas-link');
+  const linkState = await page.evaluate(() => Array.from(document.querySelectorAll('.canvas-link')).map(node => ({
+    href: node.getAttribute('href'),
+    text: node.textContent,
+  })));
+  assert.equal(linkState.length, 4);
+  assert.equal(linkState[0].href, null);
+  assert.equal(linkState[1].href, null);
+  assert.equal(linkState[2].href, null);
+  assert(linkState[3].href.startsWith('https://example.com/safe'));
+  assert(linkState[0].text.includes('javascript:alert(1)'));
+  await page.goto(serverUrl + 'note/Tags%2Emd#%E0%A4%A');
+  await page.waitForSelector('.note-title');
+  assert.equal(await page.locator('.note-title').innerText(), 'Tags');
 
   // File management via commands and context menu: create, rename, delete to trash.
   const runPromptDialogs = async (answers, action) => {
@@ -534,6 +563,21 @@ try {
   await mobile.locator('.toc-link').first().click();
   await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
   await mobileContext.close();
+
+  // Blocked localStorage must not break boot.
+  const blockedStorageContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await blockedStorageContext.addInitScript(() => {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() { throw new Error('storage blocked'); },
+    });
+  });
+  const blockedStoragePage = await blockedStorageContext.newPage();
+  blockedStoragePage.on('pageerror', error => errors.push(String(error)));
+  await blockedStoragePage.goto(serverUrl + 'note/Tags%2Emd');
+  await blockedStoragePage.waitForSelector('.note-title');
+  assert.equal(await blockedStoragePage.locator('.note-title').innerText(), 'Tags');
+  await blockedStorageContext.close();
 
   // Read-only mode disables editing and file tools and rejects guarded actions.
   const readOnlyServer = spawn(binaryPath, ['--vault', vault, '--port', '0', '--no-open', '--read-only'], {

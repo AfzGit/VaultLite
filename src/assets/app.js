@@ -678,7 +678,6 @@
     syncActiveFile();
     if (search.value.trim()) applySearch();
   };
-  const tagPanel = document.getElementById('tag-panel');
   const tagList = document.getElementById('tag-list');
   const loadTags = async () => {
     if (!tagList) return;

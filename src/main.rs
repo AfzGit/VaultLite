@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
 };
 use std::{
     env, fs,
@@ -146,7 +146,12 @@ fn safe_join(root: &Path, encoded_rel: &str) -> Option<PathBuf> {
     }
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_vault_entries(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let Ok(file_type) = entry.file_type() else {
@@ -165,9 +170,12 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                collect_files(root, &path, out);
+                if path.strip_prefix(root).is_ok() {
+                    dirs.push(path.clone());
+                }
+                collect_vault_entries(root, &path, files, dirs);
             } else if file_type.is_file() && path.strip_prefix(root).is_ok() {
-                out.push(path);
+                files.push(path);
             }
         }
     }
@@ -229,6 +237,7 @@ impl VaultIndex {
         index
     }
 
+    #[cfg(test)]
     fn build_with_stamps(root: &Path) -> (Self, Vec<FileStamp>) {
         let (files, stamps) = scan_vault_files(root);
         let index = Self::from_files(root, &files);
@@ -239,10 +248,12 @@ impl VaultIndex {
 /// Walk the vault once and collect sorted file paths plus parallel metadata
 /// stamps. `collect_files` skips symlinks/hidden entries and callers canonicalize
 /// `root`, so no per-file canonicalize syscall is needed on the hot path.
-fn scan_vault_files(root: &Path) -> (Vec<PathBuf>, Vec<FileStamp>) {
+fn scan_vault_tree(root: &Path) -> (Vec<PathBuf>, Vec<FileStamp>, Vec<PathBuf>) {
     let mut discovered = Vec::new();
-    collect_files(root, root, &mut discovered);
+    let mut dirs = Vec::new();
+    collect_vault_entries(root, root, &mut discovered, &mut dirs);
     discovered.sort();
+    dirs.sort();
     let mut files = Vec::with_capacity(discovered.len());
     let mut stamps = Vec::with_capacity(discovered.len());
     for candidate in discovered {
@@ -255,6 +266,12 @@ fn scan_vault_files(root: &Path) -> (Vec<PathBuf>, Vec<FileStamp>) {
         stamps.push(FileStamp::from_metadata(&metadata));
         files.push(candidate);
     }
+    (files, stamps, dirs)
+}
+
+#[cfg(test)]
+fn scan_vault_files(root: &Path) -> (Vec<PathBuf>, Vec<FileStamp>) {
+    let (files, stamps, _) = scan_vault_tree(root);
     (files, stamps)
 }
 
@@ -325,6 +342,7 @@ struct ParsedNote {
     path_lower: Arc<str>,
     tags: Arc<Vec<String>>,
     tasks: Arc<Vec<TaskItem>>,
+    frontmatter: Arc<serde_yaml::Mapping>,
 }
 
 struct SearchEntry {
@@ -343,25 +361,40 @@ struct VaultSnapshot {
     index: Arc<VaultIndex>,
     nav_html: Arc<str>,
     stamps: Vec<FileStamp>,
+    dirs: Vec<PathBuf>,
     by_target: HashMap<usize, Vec<usize>>,
     by_source: HashMap<usize, Vec<usize>>,
     search: Vec<SearchEntry>,
     tags: Vec<(String, usize)>,
+    frontmatter: Vec<Option<Arc<serde_yaml::Mapping>>>,
+    file_tags: Vec<Arc<Vec<String>>>,
     graph_json: OnceLock<Arc<str>>,
     ready: bool,
     revision: u64,
 }
 
 impl VaultSnapshot {
-    fn empty(index: VaultIndex, nav_html: String, stamps: Vec<FileStamp>) -> Self {
+    fn empty(
+        index: VaultIndex,
+        nav_html: String,
+        stamps: Vec<FileStamp>,
+        dirs: Vec<PathBuf>,
+    ) -> Self {
+        let file_count = index.files.len();
         Self {
             index: Arc::new(index),
             nav_html: Arc::from(nav_html),
             stamps,
+            dirs,
             by_target: HashMap::new(),
             by_source: HashMap::new(),
             search: Vec::new(),
             tags: Vec::new(),
+            frontmatter: vec![None; file_count],
+            file_tags: {
+                let empty = Arc::new(Vec::new());
+                vec![empty; file_count]
+            },
             graph_json: OnceLock::new(),
             ready: false,
             revision: 0,
@@ -379,6 +412,7 @@ struct AppState {
     frontmatter_cache: Mutex<FrontmatterCache>,
     parsed_notes: Mutex<HashMap<PathBuf, ParsedNote>>,
     archive_jobs: Mutex<HashMap<String, Arc<Mutex<ArchiveJob>>>>,
+    search_cache: Mutex<HashMap<(u64, String), String>>,
     refresh_lock: Mutex<()>,
     save_lock: Mutex<()>,
     revision: AtomicU64,
@@ -450,12 +484,11 @@ fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)
     let cache_limit = state.note_cache_limit;
     // Keep the most recently inserted rendered notes up to a configurable cap.
     // Oversized notes still render normally but do not displace useful cache entries.
-    if !has_embeds
-        && cache_limit > 0
-        && html.len() <= cache_limit
-        && Arc::ptr_eq(&state.snapshot(), &snapshot)
-    {
+    if !has_embeds && cache_limit > 0 && html.len() <= cache_limit {
         if let Ok(mut cache) = state.note_cache.lock() {
+            if !Arc::ptr_eq(&state.snapshot(), &snapshot) {
+                return Ok((title, html));
+            }
             if let Some(previous) = cache.entries.remove(path) {
                 cache.bytes = cache.bytes.saturating_sub(previous.html.len());
                 cache.oldest.retain(|candidate| candidate != path);
@@ -705,8 +738,57 @@ fn index_of_path(root: &Path, index: &VaultIndex, path: &Path) -> Option<usize> 
         .copied()
 }
 
+fn strip_quote_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches(' ');
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest.strip_prefix(' ').unwrap_or(rest);
+        } else {
+            return line;
+        }
+    }
+}
+
+fn strip_list_marker(line: &str) -> Option<&str> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return Some(rest);
+        }
+    }
+    let digits = line
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits > 0 && digits <= 9 {
+        let rest = &line[digits..];
+        if let Some(stripped) = rest.strip_prefix(". ") {
+            return Some(stripped);
+        }
+        if let Some(stripped) = rest.strip_prefix(") ") {
+            return Some(stripped);
+        }
+    }
+    None
+}
+
+fn fence_candidate(line: &str) -> &str {
+    let mut candidate = line;
+    loop {
+        let stripped = strip_quote_prefix(candidate);
+        if stripped.len() != candidate.len() {
+            candidate = stripped;
+            continue;
+        }
+        if let Some(rest) = strip_list_marker(candidate.trim_start_matches(' ')) {
+            candidate = rest;
+            continue;
+        }
+        return candidate;
+    }
+}
+
 fn fence_opening(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let trimmed = fence_candidate(line).trim_end_matches(['\r', '\n']);
     let spaces = trimmed.bytes().take_while(|byte| *byte == b' ').count();
     if spaces > 3 {
         return None;
@@ -727,7 +809,7 @@ fn fence_opening(line: &str) -> Option<(char, usize)> {
 }
 
 fn fence_closing(line: &str, character: char, length: usize) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let trimmed = fence_candidate(line).trim_end_matches(['\r', '\n']);
     let spaces = trimmed.bytes().take_while(|byte| *byte == b' ').count();
     if spaces > 3 {
         return false;
@@ -735,6 +817,38 @@ fn fence_closing(line: &str, character: char, length: usize) -> bool {
     let rest = &trimmed[spaces..];
     let run = rest.chars().take_while(|value| *value == character).count();
     run >= length && rest[run..].trim().is_empty()
+}
+
+fn line_is_blank(line: &str) -> bool {
+    line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+}
+
+fn is_escaped_at(bytes: &[u8], index: usize) -> bool {
+    let mut cursor = index;
+    let mut backslashes = 0usize;
+    while cursor > 0 && bytes[cursor - 1] == b'\\' {
+        backslashes += 1;
+        cursor -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn has_paragraph_break(bytes: &[u8], from: usize, to: usize) -> bool {
+    let end = to.min(bytes.len());
+    let mut index = from;
+    while index < end {
+        if bytes[index] == b'\n' {
+            let mut next = index + 1;
+            while next < bytes.len() && matches!(bytes[next], b' ' | b'\t' | b'\r') {
+                next += 1;
+            }
+            if next >= end || bytes[next] == b'\n' {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 fn next_mask_token(
@@ -752,95 +866,157 @@ fn next_mask_token(
     }
 }
 
-/// Replace fenced and inline code spans with nonce placeholders so regex-based
-/// link rewriting and link indexing cannot see or modify code.
-fn mask_markdown_code(source: &str) -> (Cow<'_, str>, Vec<(String, String)>) {
-    if !source.contains('`') && !source.contains("~~~") {
-        return (Cow::Borrowed(source), Vec::new());
-    }
-    let sequence = EMBED_RENDER_SEQUENCE.fetch_add(1, Ordering::Relaxed) ^ 0xC0DE_5A17_0000_0000;
-    let mut counter = 0u64;
-    let mut segments: Vec<(bool, usize, usize)> = Vec::new();
-    let mut non_code_start = 0usize;
-    let mut fence: Option<(char, usize)> = None;
-    let mut fence_start = 0usize;
-    let mut offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        let line_start = offset;
-        offset += line.len();
-        if let Some((character, length)) = fence {
-            if fence_closing(line, character, length) {
-                segments.push((true, fence_start, offset));
-                fence = None;
-                non_code_start = offset;
-            }
+fn mask_inline_code(
+    segment: &str,
+    source: &str,
+    sequence: u64,
+    counter: &mut u64,
+    tokens: &mut Vec<(String, String)>,
+    output: &mut String,
+) {
+    let bytes = segment.as_bytes();
+    let mut index = 0usize;
+    let mut copied = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'`' || is_escaped_at(bytes, index) {
+            index += 1;
             continue;
         }
-        if let Some((character, length)) = fence_opening(line) {
-            if line_start > non_code_start {
-                segments.push((false, non_code_start, line_start));
-            }
-            fence = Some((character, length));
-            fence_start = line_start;
+        let mut run = 1usize;
+        while index + run < bytes.len() && bytes[index + run] == b'`' {
+            run += 1;
         }
-    }
-    if fence.is_some() {
-        segments.push((true, fence_start, source.len()));
-    } else if non_code_start < source.len() {
-        segments.push((false, non_code_start, source.len()));
-    }
-
-    let mut output = String::with_capacity(source.len());
-    let mut tokens: Vec<(String, String)> = Vec::new();
-    for (is_code, start, end) in segments {
-        let segment = &source[start..end];
-        if is_code {
-            let token = next_mask_token(source, &tokens, sequence, &mut counter);
-            output.push_str(&token);
-            tokens.push((token, segment.to_string()));
-            continue;
-        }
-        let bytes = segment.as_bytes();
-        let mut index = 0usize;
-        let mut copied = 0usize;
-        while index < bytes.len() {
-            if bytes[index] != b'`' {
-                index += 1;
+        let mut cursor = index + run;
+        let mut close = None;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+                cursor += 2;
                 continue;
             }
-            let mut run = 1usize;
-            while index + run < bytes.len() && bytes[index + run] == b'`' {
-                run += 1;
-            }
-            let mut cursor = index + run;
-            let mut close = None;
-            while cursor < bytes.len() {
-                if bytes[cursor] == b'`' {
-                    let mut other_run = 1usize;
-                    while cursor + other_run < bytes.len() && bytes[cursor + other_run] == b'`' {
-                        other_run += 1;
-                    }
-                    if other_run == run {
-                        close = Some(cursor + other_run);
-                        break;
-                    }
-                    cursor += other_run;
-                } else {
-                    cursor += 1;
+            if bytes[cursor] == b'`' && !is_escaped_at(bytes, cursor) {
+                let mut other_run = 1usize;
+                while cursor + other_run < bytes.len() && bytes[cursor + other_run] == b'`' {
+                    other_run += 1;
                 }
+                if other_run == run {
+                    close = Some(cursor + other_run);
+                    break;
+                }
+                cursor += other_run;
+            } else {
+                cursor += 1;
             }
-            if let Some(close) = close {
+        }
+        if let Some(close) = close {
+            if !has_paragraph_break(bytes, index + run, close) {
                 output.push_str(&segment[copied..index]);
-                let token = next_mask_token(source, &tokens, sequence, &mut counter);
+                let token = next_mask_token(source, tokens, sequence, counter);
                 output.push_str(&token);
                 tokens.push((token, segment[index..close].to_string()));
                 index = close;
                 copied = close;
-            } else {
-                index += run;
+                continue;
             }
         }
-        output.push_str(&segment[copied..]);
+        index += run;
+    }
+    output.push_str(&segment[copied..]);
+}
+
+/// Replace fenced, indented, and inline code spans with nonce placeholders so
+/// regex-based link rewriting and link indexing cannot see or modify code.
+fn mask_markdown_code(source: &str) -> (Cow<'_, str>, Vec<(String, String)>) {
+    if !source.contains('`')
+        && !source.contains("~~~")
+        && !source.contains("    ")
+        && !source.contains('\t')
+    {
+        return (Cow::Borrowed(source), Vec::new());
+    }
+    let sequence = EMBED_RENDER_SEQUENCE.fetch_add(1, Ordering::Relaxed) ^ 0xC0DE_5A17_0000_0000;
+    let mut counter = 0u64;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut fence: Option<(char, usize, usize)> = None;
+    let mut indented = false;
+    let mut previous_blank = true;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let content = line.trim_end_matches(['\r', '\n']);
+        if let Some((character, length, start)) = fence {
+            previous_blank = line_is_blank(content);
+            if fence_closing(line, character, length) {
+                ranges.push((start, offset));
+                fence = None;
+                indented = false;
+            }
+            continue;
+        }
+        if let Some((character, length)) = fence_opening(line) {
+            fence = Some((character, length, line_start));
+            indented = false;
+            previous_blank = false;
+            continue;
+        }
+        let blank = line_is_blank(content);
+        let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+        let indented_line =
+            content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4;
+        if !blank && indented_line && (indented || previous_blank) {
+            indented = true;
+            ranges.push((line_start, offset));
+        } else if !blank {
+            indented = false;
+        }
+        previous_blank = blank;
+    }
+    if let Some((_, _, start)) = fence {
+        ranges.push((start, source.len()));
+    }
+    ranges.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    if merged.is_empty() && !source.contains('`') {
+        return (Cow::Borrowed(source), Vec::new());
+    }
+
+    let mut output = String::with_capacity(source.len());
+    let mut tokens: Vec<(String, String)> = Vec::new();
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        if start > cursor {
+            mask_inline_code(
+                &source[cursor..start],
+                source,
+                sequence,
+                &mut counter,
+                &mut tokens,
+                &mut output,
+            );
+        }
+        let token = next_mask_token(source, &tokens, sequence, &mut counter);
+        output.push_str(&token);
+        tokens.push((token, source[start..end].to_string()));
+        cursor = end;
+    }
+    if cursor < source.len() {
+        mask_inline_code(
+            &source[cursor..],
+            source,
+            sequence,
+            &mut counter,
+            &mut tokens,
+            &mut output,
+        );
     }
     if tokens.is_empty() {
         (Cow::Borrowed(source), Vec::new())
@@ -1003,11 +1179,13 @@ fn frontmatter_tags(mapping: Option<&serde_yaml::Mapping>) -> Vec<String> {
     output.into_iter().collect()
 }
 
-fn extract_note_tags(source: &str, body: &str) -> Vec<String> {
-    let mapping = parse_frontmatter_mapping(source);
-    let mut tags: BTreeSet<String> = frontmatter_tags(mapping.as_ref()).into_iter().collect();
+fn extract_note_tags(body: &str, mapping: Option<&serde_yaml::Mapping>) -> Vec<String> {
+    let mut tags: BTreeSet<String> = frontmatter_tags(mapping).into_iter().collect();
     let cleaned = preprocess_obsidian(body);
     let (masked, _) = mask_markdown_code(&cleaned);
+    if !masked.contains('#') {
+        return tags.into_iter().collect();
+    }
     let chars: Vec<(usize, char)> = masked.char_indices().collect();
     let mut index = 0usize;
     while index < chars.len() {
@@ -1017,7 +1195,8 @@ fn extract_note_tags(source: &str, body: &str) -> Vec<String> {
         }
         let previous = index.checked_sub(1).map(|value| chars[value].1);
         let allowed_previous = previous.is_none_or(|character| {
-            !character.is_alphanumeric() && !matches!(character, '#' | '/' | '\\' | '&' | ':' | '$')
+            !character.is_alphanumeric()
+                && !matches!(character, '#' | '/' | '\\' | '&' | ':' | '$' | '"' | '\'')
         });
         let markdown_target = index >= 2 && chars[index - 1].1 == '(' && chars[index - 2].1 == ']';
         if !allowed_previous || markdown_target {
@@ -1057,15 +1236,19 @@ fn task_from_line(line: &str) -> Option<(bool, &str)> {
     {
         value
     } else {
-        let dot = trimmed.find(". ")?;
-        if dot == 0
-            || !trimmed[..dot]
+        let delimiter = trimmed.find(['.', ')'])?;
+        if delimiter == 0
+            || !trimmed[..delimiter]
                 .chars()
                 .all(|character| character.is_ascii_digit())
         {
             return None;
         }
-        &trimmed[dot + 2..]
+        let after = &trimmed[delimiter + 1..];
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        after.trim_start()
     };
     let bytes = rest.as_bytes();
     if bytes.len() < 4 || bytes[0] != b'[' || bytes[2] != b']' || !bytes[3].is_ascii_whitespace() {
@@ -1079,13 +1262,86 @@ fn task_from_line(line: &str) -> Option<(bool, &str)> {
     Some((done, rest[4..].trim()))
 }
 
+fn ordered_list_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let digits = trimmed
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 || digits > 9 {
+        return false;
+    }
+    let rest = &trimmed[digits..];
+    rest.starts_with(". ") || rest.starts_with(") ")
+}
+
+fn list_item_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || ordered_list_line(trimmed)
+}
+
+fn starts_block_interrupt(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('>') || list_item_line(line) {
+        return true;
+    }
+    if trimmed.chars().all(|character| character == '-') && trimmed.len() >= 3 {
+        return true;
+    }
+    if trimmed.chars().all(|character| character == '*') && trimmed.len() >= 3 {
+        return true;
+    }
+    if trimmed.chars().all(|character| character == '_') && trimmed.len() >= 3 {
+        return true;
+    }
+    false
+}
+
 fn extract_note_tasks(body: &str) -> Vec<TaskItem> {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
-    let flags = code_line_flags(body);
     let mut tasks = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if flags.get(index).copied().unwrap_or(false) {
+    let mut fence: Option<(char, usize)> = None;
+    let mut previous_nonblank: Option<&str> = None;
+    for line in lines {
+        if let Some((character, length)) = fence {
+            if fence_closing(line, character, length) {
+                fence = None;
+            }
+            if !line_is_blank(line) {
+                previous_nonblank = Some(line);
+            }
             continue;
+        }
+        if let Some((character, length)) = fence_opening(line) {
+            fence = Some((character, length));
+            previous_nonblank = Some(line);
+            continue;
+        }
+        let content = line.trim_end_matches(['\r', '\n']);
+        if line_is_blank(line) {
+            previous_nonblank = None;
+            continue;
+        }
+        let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+        let indented =
+            content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4;
+        if indented {
+            let indent = spaces;
+            let previous_indent = previous_nonblank
+                .map(|previous| previous.bytes().take_while(|byte| *byte == b' ').count())
+                .unwrap_or(0);
+            let nested_list_task = task_from_line(line).is_some()
+                && previous_nonblank.is_some_and(list_item_line)
+                && indent > previous_indent;
+            if !nested_list_task {
+                if !line_is_blank(line) {
+                    previous_nonblank = Some(line);
+                }
+                continue;
+            }
         }
         if let Some((done, text)) = task_from_line(line) {
             tasks.push(TaskItem {
@@ -1093,6 +1349,9 @@ fn extract_note_tasks(body: &str) -> Vec<TaskItem> {
                 text: text.to_string(),
                 text_lower: text.to_lowercase(),
             });
+        }
+        if !line_is_blank(line) {
+            previous_nonblank = Some(line);
         }
     }
     tasks
@@ -1112,6 +1371,7 @@ fn build_tag_index(search: &[SearchEntry]) -> Vec<(String, usize)> {
 
 fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> ParsedNote {
     let (_properties, body) = split_frontmatter(source);
+    let frontmatter = Arc::new(parse_frontmatter_mapping(source).unwrap_or_default());
     let cleaned = preprocess_obsidian(body);
     let title = stem_title(path);
     let relative = path
@@ -1119,7 +1379,7 @@ fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> Parse
         .map(normalized_rel)
         .unwrap_or_default();
     let body_lower = body.to_lowercase();
-    let tags = Arc::new(extract_note_tags(source, body));
+    let tags = Arc::new(extract_note_tags(body, Some(frontmatter.as_ref())));
     let tasks = Arc::new(extract_note_tasks(body));
     ParsedNote {
         stamp,
@@ -1130,11 +1390,18 @@ fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> Parse
         path_lower: Arc::from(relative.to_lowercase()),
         tags,
         tasks,
+        frontmatter,
     }
 }
 
 type LinkMap = HashMap<usize, Vec<usize>>;
-type SnapshotLinkData = (LinkMap, LinkMap, Vec<SearchEntry>);
+type SnapshotLinkData = (
+    LinkMap,
+    LinkMap,
+    Vec<SearchEntry>,
+    Vec<Option<Arc<serde_yaml::Mapping>>>,
+    Vec<Arc<Vec<String>>>,
+);
 
 fn build_snapshot_links(
     root: &Path,
@@ -1144,6 +1411,11 @@ fn build_snapshot_links(
     let mut by_target: HashMap<usize, Vec<usize>> = HashMap::with_capacity(parsed.len());
     let mut by_source: HashMap<usize, Vec<usize>> = HashMap::with_capacity(parsed.len());
     let mut search = Vec::with_capacity(parsed.len());
+    let mut frontmatter: Vec<Option<Arc<serde_yaml::Mapping>>> = vec![None; index.files.len()];
+    let mut file_tags: Vec<Arc<Vec<String>>> = {
+        let empty = Arc::new(Vec::new());
+        vec![empty; index.files.len()]
+    };
     for (source_index, source_path) in index.files.iter().enumerate() {
         if !is_markdown(source_path) {
             continue;
@@ -1154,6 +1426,8 @@ fn build_snapshot_links(
         let relative_source = source_path.strip_prefix(root).unwrap_or(source_path);
         let title = stem_title(source_path);
         let relative_text = normalized_rel(relative_source);
+        frontmatter[source_index] = Some(note.frontmatter.clone());
+        file_tags[source_index] = note.tags.clone();
         search.push(SearchEntry {
             file_index: source_index,
             title: Arc::from(title.as_str()),
@@ -1198,7 +1472,7 @@ fn build_snapshot_links(
         sources.sort_unstable();
         sources.dedup();
     }
-    (by_target, by_source, search)
+    (by_target, by_source, search, frontmatter, file_tags)
 }
 
 #[cfg(test)]
@@ -1222,7 +1496,7 @@ fn build_backlink_index(
             parse_note(root, path, FileStamp::from_metadata(&metadata), &source),
         );
     }
-    let (by_target, by_source, _) = build_snapshot_links(root, index, &parsed);
+    let (by_target, by_source, _, _, _) = build_snapshot_links(root, index, &parsed);
     (by_target, by_source)
 }
 
@@ -1369,6 +1643,7 @@ enum SearchExpr {
 enum SearchTokenKind {
     LParen,
     RParen,
+    Not,
     Word {
         text: String,
         quoted: bool,
@@ -1412,6 +1687,13 @@ fn tokenize_search_query(query: &str) -> Vec<SearchToken> {
             continue;
         }
         let mut negated = false;
+        if chars[index] == '-' && index + 1 < chars.len() && chars[index + 1] == '(' {
+            tokens.push(SearchToken {
+                kind: SearchTokenKind::Not,
+            });
+            index += 1;
+            continue;
+        }
         if chars[index] == '-'
             && index + 1 < chars.len()
             && !chars[index + 1].is_whitespace()
@@ -1555,6 +1837,7 @@ impl SearchParser {
                 }
             }
             SearchTokenKind::RParen => None,
+            SearchTokenKind::Not => Some(SearchExpr::Not(Box::new(self.parse_unary(depth + 1)?))),
             SearchTokenKind::Word {
                 text,
                 quoted,
@@ -1624,15 +1907,17 @@ fn parse_search_query(query: &str) -> ParsedSearch {
     let tokens = tokenize_search_query(query);
     let mut filtered = Vec::new();
     let mut match_case = false;
+    let mut had_mode = false;
     for token in tokens {
         if let SearchTokenKind::Word {
             text,
-            quoted: false,
+            quoted,
             negated: false,
         } = &token.kind
         {
             let lower = text.to_ascii_lowercase();
-            if lower == "match-case" || lower == "ignore-case" {
+            if !*quoted && (lower == "match-case" || lower == "ignore-case") {
+                had_mode = true;
                 match_case = lower == "match-case";
                 continue;
             }
@@ -1645,22 +1930,25 @@ fn parse_search_query(query: &str) -> ParsedSearch {
                         _ => None,
                     };
                     if let Some(truth) = truth {
-                        match_case = if name == "match-case" { truth } else { !truth };
+                        if !*quoted {
+                            had_mode = true;
+                            match_case = if name == "match-case" { truth } else { !truth };
+                            continue;
+                        }
+                    } else {
+                        had_mode = true;
+                        match_case = name == "match-case";
+                        if !raw_value.is_empty() {
+                            filtered.push(SearchToken {
+                                kind: SearchTokenKind::Word {
+                                    text: raw_value.to_string(),
+                                    quoted: false,
+                                    negated: false,
+                                },
+                            });
+                        }
                         continue;
                     }
-                    // Prefix form such as `match-case:Needle`: set the mode and
-                    // search for the remaining text as its own term.
-                    match_case = name == "match-case";
-                    if !raw_value.is_empty() {
-                        filtered.push(SearchToken {
-                            kind: SearchTokenKind::Word {
-                                text: raw_value.to_string(),
-                                quoted: false,
-                                negated: false,
-                            },
-                        });
-                    }
-                    continue;
                 }
             }
         }
@@ -1674,7 +1962,7 @@ fn parse_search_query(query: &str) -> ParsedSearch {
     if parser.index < parser.tokens.len() {
         expr = None;
     }
-    if expr.is_none() && !query.trim().is_empty() {
+    if expr.is_none() && !query.trim().is_empty() && !had_mode {
         expr = Some(SearchExpr::Term(SearchField::Any, query.trim().to_string()));
     }
     let mut terms = Vec::new();
@@ -1687,8 +1975,7 @@ fn parse_search_query(query: &str) -> ParsedSearch {
         terms,
     }
 }
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+fn wildcard_match(pattern: &str, text: &str, match_case: bool) -> bool {
     if !pattern.contains(['*', '?']) {
         return text.contains(pattern);
     }
@@ -1706,7 +1993,12 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         } else {
             for index in 1..=text.len() {
                 current[index] = previous[index - 1]
-                    && (token == '?' || token.eq_ignore_ascii_case(&text[index - 1]));
+                    && (token == '?'
+                        || if match_case {
+                            token == text[index - 1]
+                        } else {
+                            token.eq_ignore_ascii_case(&text[index - 1])
+                        });
             }
         }
         previous = current;
@@ -1714,14 +2006,19 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     previous[text.len()]
 }
 
+fn wildcard_contains(pattern: &str, text: &str, match_case: bool) -> bool {
+    let wrapped = format!("*{}*", pattern);
+    wildcard_match(&wrapped, text, match_case)
+}
+
 fn find_term_hits(haystack: &str, needle: &str, limit: usize) -> Option<(Option<usize>, i64)> {
-    if needle.is_empty() {
+    if needle.is_empty() || limit == 0 {
         return None;
     }
-    let first = haystack.find(needle);
-    let first = first?;
-    let mut count = 0i64;
-    for _ in haystack.match_indices(needle).take(limit) {
+    let mut matches = haystack.match_indices(needle);
+    let (first, _) = matches.next()?;
+    let mut count = 1i64;
+    for _ in matches.take(limit.saturating_sub(1)) {
         count += 1;
     }
     Some((Some(first), count))
@@ -1766,7 +2063,7 @@ fn evaluate_search_term(
         SearchField::Any | SearchField::Content | SearchField::File | SearchField::Path => {
             let wildcard = needle.contains(['*', '?']);
             if (field == SearchField::Any || field == SearchField::File)
-                && ((wildcard && wildcard_match(&needle, title))
+                && ((wildcard && wildcard_match(&needle, title, match_case))
                     || (!wildcard && !needle.is_empty() && title.contains(&needle)))
             {
                 score += 140;
@@ -1775,14 +2072,19 @@ fn evaluate_search_term(
             if (field == SearchField::Any
                 || field == SearchField::Path
                 || field == SearchField::File)
-                && ((wildcard && wildcard_match(&needle, path))
+                && ((wildcard && wildcard_match(&needle, path, match_case))
                     || (!wildcard && !needle.is_empty() && path.contains(&needle)))
             {
                 score += 45;
                 matched = true;
             }
             if field == SearchField::Any || field == SearchField::Content {
-                if let Some((position, count)) = find_term_hits(body, &needle, 25) {
+                if wildcard {
+                    if wildcard_contains(&needle, body, match_case) {
+                        score += 16;
+                        matched = true;
+                    }
+                } else if let Some((position, count)) = find_term_hits(body, &needle, 25) {
                     score += 12 + count * 4;
                     earliest_body = position;
                     matched = true;
@@ -1800,7 +2102,7 @@ fn evaluate_search_term(
                 let mut hits = 0i64;
                 for tag in entry.tags.iter() {
                     let hit = if needle.contains(['*', '?']) {
-                        wildcard_match(&needle, tag)
+                        wildcard_match(&needle, tag, match_case)
                     } else {
                         tag == &needle || tag.starts_with(&format!("{}/", needle))
                     };
@@ -1833,7 +2135,14 @@ fn evaluate_search_term(
                 } else {
                     task.text_lower.as_str()
                 };
-                if needle.is_empty() || task_text.contains(&needle) {
+                let hit = if needle.is_empty() {
+                    true
+                } else if needle.contains(['*', '?']) {
+                    wildcard_contains(&needle, task_text, match_case)
+                } else {
+                    task_text.contains(&needle)
+                };
+                if hit {
                     hits += 1;
                 }
             }
@@ -2075,11 +2384,17 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let previous = state.snapshot();
-    let (files, stamps) = scan_vault_files(&state.root);
-    if !force && previous.ready && previous.stamps == stamps && previous.index.files == files {
+    let (files, stamps, dirs) = scan_vault_tree(&state.root);
+    if !force
+        && previous.ready
+        && previous.stamps == stamps
+        && previous.index.files == files
+        && previous.dirs == dirs
+    {
         return false;
     }
     let file_set_same = previous.index.files == files;
+    let tree_same = file_set_same && previous.dirs == dirs;
     if !file_set_same {
         // Rendered notes can contain resolved wikilinks/embeds whose targets
         // depend on the file set, so adding/removing files must invalidate the
@@ -2091,12 +2406,12 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
     } else {
         Arc::new(VaultIndex::from_files(&state.root, &files))
     };
-    let nav_html = if file_set_same {
+    let nav_html = if tree_same {
         Arc::clone(&previous.nav_html)
     } else {
         Arc::from(nav(&state.root, Path::new("")))
     };
-    let (by_target, by_source, search) = {
+    let (by_target, by_source, search, frontmatter, file_tags) = {
         let mut cache = state
             .parsed_notes
             .lock()
@@ -2130,10 +2445,13 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         index,
         nav_html,
         stamps,
+        dirs,
         by_target,
         by_source,
         search,
         tags,
+        frontmatter,
+        file_tags,
         graph_json: OnceLock::new(),
         ready: true,
         revision,
@@ -2195,7 +2513,7 @@ fn refresh_after_save(state: &AppState, path: &Path) {
     if let Some(slot) = stamps.get_mut(file_index) {
         *slot = stamp;
     }
-    let (by_target, by_source, search) = {
+    let (by_target, by_source, search, frontmatter, file_tags) = {
         let cache = state
             .parsed_notes
             .lock()
@@ -2208,10 +2526,13 @@ fn refresh_after_save(state: &AppState, path: &Path) {
         index: Arc::clone(&previous.index),
         nav_html: Arc::clone(&previous.nav_html),
         stamps,
+        dirs: previous.dirs.clone(),
         by_target,
         by_source,
         search,
         tags,
+        frontmatter,
+        file_tags,
         graph_json: OnceLock::new(),
         ready: true,
         revision,
@@ -2223,13 +2544,16 @@ fn refresh_after_save(state: &AppState, path: &Path) {
     state.revision.store(revision, Ordering::Release);
 }
 
+fn parse_watch_interval(value: Option<&str>) -> u64 {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|milliseconds| milliseconds.max(100))
+        .unwrap_or(1000)
+}
+
 fn spawn_vault_watcher(state: &Arc<AppState>) {
     let weak = Arc::downgrade(state);
-    let interval = env::var("VAULTLITE_WATCH_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|milliseconds| milliseconds.max(100))
-        .unwrap_or(1000);
+    let interval = parse_watch_interval(env::var("VAULTLITE_WATCH_MS").ok().as_deref());
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(interval));
         let Some(state) = weak.upgrade() else {
@@ -2268,9 +2592,10 @@ fn empty_app_state_with_options(
     config_json: String,
     read_only: bool,
 ) -> Arc<AppState> {
-    let (index, stamps) = VaultIndex::build_with_stamps(&root);
+    let (files, stamps, dirs) = scan_vault_tree(&root);
+    let index = VaultIndex::from_files(&root, &files);
     let nav_html = nav(&root, Path::new(""));
-    let snapshot = Arc::new(VaultSnapshot::empty(index, nav_html, stamps));
+    let snapshot = Arc::new(VaultSnapshot::empty(index, nav_html, stamps, dirs));
     let frontmatter_cache = FrontmatterCache {
         limit: env_cache_limit("VAULTLITE_FRONTMATTER_CACHE_MB", FRONTMATTER_CACHE_LIMIT),
         ..FrontmatterCache::default()
@@ -2285,6 +2610,7 @@ fn empty_app_state_with_options(
         frontmatter_cache: Mutex::new(frontmatter_cache),
         parsed_notes: Mutex::new(HashMap::new()),
         archive_jobs: Mutex::new(HashMap::new()),
+        search_cache: Mutex::new(HashMap::new()),
         refresh_lock: Mutex::new(()),
         save_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
@@ -2897,17 +3223,22 @@ fn preprocess_obsidian(source: &str) -> Cow<'_, str> {
     let mut changed = false;
     let mut in_fence: Option<(char, usize)> = None;
     let mut in_comment = false;
+    let mut inline_code_ticks = 0usize;
     for line in source.split_inclusive('\n') {
         let content = line.trim_end_matches(&['\r', '\n'][..]);
         let ending = &line[content.len()..];
+        if content.trim().is_empty() {
+            inline_code_ticks = 0;
+        }
         if let Some((open_char, open_len)) = in_fence {
+            inline_code_ticks = 0;
             if fence_closing(line, open_char, open_len) {
                 in_fence = None;
             }
             output.push_str(line);
             continue;
         }
-        if !in_comment {
+        if !in_comment && inline_code_ticks == 0 {
             let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
             if content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4 {
                 output.push_str(line);
@@ -2923,7 +3254,6 @@ fn preprocess_obsidian(source: &str) -> Cow<'_, str> {
         let chars: Vec<char> = content.chars().collect();
         let mut processed = String::with_capacity(content.len());
         let mut index = 0usize;
-        let mut inline_code_ticks = 0usize;
         while index < chars.len() {
             if in_comment {
                 if chars[index] == '%' && index + 1 < chars.len() && chars[index + 1] == '%' {
@@ -3922,10 +4252,17 @@ fn render_markdown_fragment_scoped(source: &str, budget: &mut CalloutBudget) -> 
             // after the header until a blank line. Treat those lazy
             // continuation lines as quoted content so they stay inside the
             // callout instead of becoming separate paragraphs.
-            while i < lines.len() {
+            let quoted_ends_blank = quoted.last().is_some_and(|line| line.trim().is_empty());
+            while !quoted_ends_blank && i < lines.len() {
                 let raw_line = lines[i];
                 let current = raw_line.trim_start();
                 if current.trim().is_empty() {
+                    break;
+                }
+                if heading_line(raw_line).is_some()
+                    || fence_opening(raw_line).is_some()
+                    || starts_block_interrupt(raw_line)
+                {
                     break;
                 }
                 let content = if let Some(rest) = current.strip_prefix('>') {
@@ -4175,31 +4512,34 @@ fn frontmatter_properties(path: &Path) -> Vec<(String, String)> {
 }
 
 fn frontmatter_values_from_file(path: &Path) -> serde_yaml::Mapping {
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(source) = fs::read_to_string(path) else {
         return serde_yaml::Mapping::new();
     };
-    let mut reader = BufReader::new(file);
-    let mut first = String::new();
-    if reader.read_line(&mut first).is_err() || first.trim() != "---" {
-        return serde_yaml::Mapping::new();
+    parse_frontmatter_mapping(&source).unwrap_or_default()
+}
+
+fn yaml_value_size(value: &serde_yaml::Value) -> usize {
+    match value {
+        serde_yaml::Value::Null => 4,
+        serde_yaml::Value::Bool(_) => 5,
+        serde_yaml::Value::Number(_) => 8,
+        serde_yaml::Value::String(text) => text.len().saturating_add(8),
+        serde_yaml::Value::Sequence(items) => items
+            .iter()
+            .map(yaml_value_size)
+            .sum::<usize>()
+            .saturating_add(items.len().saturating_mul(8)),
+        serde_yaml::Value::Mapping(map) => map
+            .iter()
+            .map(|(key, value)| {
+                key.as_str()
+                    .map_or(16, |text| text.len().saturating_add(16))
+                    .saturating_add(yaml_value_size(value))
+            })
+            .sum::<usize>()
+            .saturating_add(map.len().saturating_mul(16)),
+        serde_yaml::Value::Tagged(_) => 24,
     }
-    let mut raw = String::new();
-    let mut total = first.len();
-    for line in reader.lines().map_while(Result::ok) {
-        total += line.len() + 1;
-        if total > 512 * 1024 {
-            return serde_yaml::Mapping::new();
-        }
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            let value: serde_yaml::Value =
-                serde_yaml::from_str(&raw).unwrap_or(serde_yaml::Value::Null);
-            return value.as_mapping().cloned().unwrap_or_default();
-        }
-        raw.push_str(&line);
-        raw.push('\n');
-    }
-    serde_yaml::Mapping::new()
 }
 
 fn cached_frontmatter_data(
@@ -4226,7 +4566,14 @@ fn cached_frontmatter_data(
             .iter()
             .map(|(key, value)| key.len() + value.len() + 32)
             .sum::<usize>()
-        + values.len() * 64
+        + values
+            .iter()
+            .map(|(key, value)| {
+                key.as_str()
+                    .map_or(16, |text| text.len().saturating_add(16))
+                    .saturating_add(yaml_value_size(value))
+            })
+            .sum::<usize>()
         + 64;
     if limit > 0 && size <= limit {
         if let Ok(mut cache) = cache.lock() {
@@ -5198,9 +5545,12 @@ fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         .unwrap_or(0);
     let temporary = parent.join(format!(".vaultlite-tmp-{}-{}", process::id(), stamp));
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(&temporary)?;
         file.write_all(content.as_bytes())?;
-        if env::var_os("VAULTLITE_FSYNC_SAVES").is_some() {
+        let fsync = env::var_os("VAULTLITE_FSYNC_SAVES").is_some();
+        if fsync {
             file.sync_all()?;
         }
         if let Ok(metadata) = fs::metadata(path) {
@@ -5208,6 +5558,11 @@ fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         }
         drop(file);
         fs::rename(&temporary, path)?;
+        if fsync {
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -6055,10 +6410,9 @@ fn archive_cancel_request(mut request: tiny_http::Request, state: &Arc<AppState>
 
 fn is_protected_relative(relative: &Path) -> bool {
     relative.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some(".obsidian") | Some(".git")
-        )
+        component.as_os_str().to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case(".obsidian") || name.eq_ignore_ascii_case(".git")
+        })
     })
 }
 
@@ -6157,7 +6511,10 @@ fn vault_folder_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
 
 fn ensure_destination_free(source: &Path, destination: &Path) -> Result<(), String> {
     match fs::symlink_metadata(destination) {
-        Ok(_) => {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err("Destination cannot be a symlink".into());
+            }
             let same = source
                 .canonicalize()
                 .ok()
@@ -7048,12 +7405,26 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             return;
         }
         let query_text = parse_query_parameter(&query, "q").unwrap_or_default();
-        send_text(
-            request,
-            200,
-            search_snapshot_json(&state.root, &snapshot, &query_text),
-            "application/json; charset=utf-8",
-        );
+        let cache_key = (snapshot.revision, query_text.clone());
+        if let Ok(cache) = state.search_cache.lock() {
+            if let Some(cached) = cache.get(&cache_key) {
+                send_text(
+                    request,
+                    200,
+                    cached.clone(),
+                    "application/json; charset=utf-8",
+                );
+                return;
+            }
+        }
+        let body = search_snapshot_json(&state.root, &snapshot, &query_text);
+        if let Ok(mut cache) = state.search_cache.lock() {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(cache_key, body.clone());
+        }
+        send_text(request, 200, body, "application/json; charset=utf-8");
         return;
     }
 
@@ -7294,8 +7665,11 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
 
     if url == "/" {
         if let Some(index_path) = &state.index_page {
-            send_note_page(request, state, &state.root.join(index_path));
-            return;
+            let path = state.root.join(index_path);
+            if is_markdown(&path) && path.is_file() {
+                send_note_page(request, state, &path);
+                return;
+            }
         }
         let content = format!(
             "<div class=\"layout\"><main><h1 class=\"note-title\">Vault</h1><p class=\"empty\">Browse folders and files from the navigator, or search above. Press Ctrl+P for commands or Ctrl+O to search.</p></main>{}</div>",
@@ -7421,8 +7795,16 @@ fn lan_url(ip: IpAddr, port: u16) -> String {
     format!("http://{}/", SocketAddr::new(ip, port))
 }
 
+fn bind_host(allow_lan: bool) -> &'static str {
+    if allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
 fn bind_local_server(port: u16, allow_lan: bool) -> Result<(Server, u16, Option<IpAddr>), String> {
-    let bind_address = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let bind_address = bind_host(allow_lan);
     let listener = TcpListener::bind((bind_address, port))
         .map_err(|error| format!("Cannot bind {bind_address}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
@@ -7462,6 +7844,9 @@ fn validate_index_arg(root: &Path, raw: &str) -> Result<PathBuf, String> {
         })
     {
         return Err("Homepage must be a path inside the selected vault".into());
+    }
+    if is_protected_relative(relative) {
+        return Err("Homepage cannot be inside a protected directory".into());
     }
     vault_relative_markdown(root, &root.join(relative))
         .ok_or_else(|| format!("Homepage note not found or not Markdown: {trimmed}"))

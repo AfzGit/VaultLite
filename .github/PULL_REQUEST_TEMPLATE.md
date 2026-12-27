@@ -3,10 +3,10 @@
 ## Testing
 
 - [ ] `./scripts/check.sh`
-- [ ] `cargo build --locked && npm test` for UI changes
-- [ ] Noted manual testing on affected platforms (Windows/macOS/Android) where applicable
+- [ ] `npm test` for UI changes after rebuilding with `cargo build --locked`
+- [ ] Manual platform testing noted where applicable
 
 ## Safety
 
 - [ ] No private vault content in commits or fixtures
-- [ ] New server-rendered fields are escaped; vault text uses DOM text APIs
+- [ ] New server-rendered fields use `esc`; untrusted client text uses DOM text APIs

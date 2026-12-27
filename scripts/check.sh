@@ -13,3 +13,5 @@ for file in scripts/*.mjs tests/browser.mjs; do
   node --check "$file"
 done
 node scripts/verify-docs.mjs
+node scripts/tooling-tests.mjs
+node scripts/agent-context-audit.mjs

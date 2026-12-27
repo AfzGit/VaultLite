@@ -2,12 +2,13 @@
 // Machine-checkable repository contracts. Anything that can drift between
 // docs, workflows, source, and tests is asserted here instead of repeated as
 // agent prose. Run from repo root: node scripts/verify-docs.mjs
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = file => readFileSync(join(root, file), 'utf8');
+const readDir = dir => readdirSync(join(root, dir));
 const errors = [];
 
 function check(condition, message) {
@@ -102,6 +103,7 @@ function checkEnvironmentVariables() {
 function checkRoutes() {
   const source = read('src/main.rs');
   const architecture = read('ARCHITECTURE.md');
+  const surface = documentPathIn('ARCHITECTURE.md', '## HTTP surface', '## Vault snapshots');
   const respondStart = source.indexOf('fn respond(request:');
   const respondEnd = source.indexOf('fn set_listener_nodelay', respondStart);
   const apiStart = source.indexOf('fn respond_api(');
@@ -112,12 +114,12 @@ function checkRoutes() {
   const respond = source.slice(respondStart, respondEnd);
   const api = source.slice(apiStart, apiEnd);
   const routes = unique([
-    ...[...respond.matchAll(/\b(?:strip_prefix|starts_with|==)\s*"(\/[^"{}]*)/g)].map(match => match[1]),
+    ...[...respond.matchAll(/(?:\.(?:strip_prefix|starts_with)|==)\s*"(\/[^"{}]*)/g)].map(match => match[1]),
     ...[...api.matchAll(/"(\/api\/[^"]*)"/g)].map(match => match[1]),
   ]);
   for (const route of routes) {
     if (route === '/api/') continue; // covered by /api/* in the route table
-    check(architecture.includes(route), `ARCHITECTURE.md route section does not mention ${route}`);
+    check(surface.includes(route), `ARCHITECTURE.md HTTP surface does not mention ${route}`);
   }
   for (const route of [
     '/revision',
@@ -151,20 +153,30 @@ function checkRoutes() {
 
 function checkInvariantTable() {
   const source =
-    read('src/main.rs') + read('src/config.rs') + read('src/property_tests.rs');
+    read('src/main.rs') + read('src/config.rs') + read('src/property_tests.rs') + read('src/bases.rs');
   const architecture = read('ARCHITECTURE.md');
   const start = architecture.indexOf('## Enforced invariants');
   const end = architecture.indexOf('\n## ', start + 3);
   check(start >= 0, 'ARCHITECTURE.md: missing "## Enforced invariants" section');
   if (start < 0) return;
   const section = architecture.slice(start, end < 0 ? undefined : end);
-  const testNames = unique([...section.matchAll(/`([a-z][a-z0-9_]+)`/g)].map(match => match[1]))
-    .filter(name => name.includes('_'));
-  for (const name of testNames) {
-    check(
-      new RegExp(`fn ${name}\\s*\\(`).test(source),
-      `ARCHITECTURE.md invariant table references missing test ${name}`,
-    );
+  const actualTests = new Set(
+    [...source.matchAll(/#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+([a-z][a-z0-9_]*)\s*\(/g)].map(
+      match => match[1],
+    ),
+  );
+  const tableTestNames = [];
+  for (const line of section.split('\n')) {
+    if (!line.startsWith('|') || line.startsWith('| ---') || line.includes('Tests |')) continue;
+    const cells = line.split('|').map(cell => cell.trim());
+    const cell = cells[cells.length - 2] || '';
+    for (const match of cell.matchAll(/`([a-z][a-z0-9_]*)`/g)) {
+      tableTestNames.push(match[1]);
+    }
+  }
+  check(tableTestNames.length > 0, 'ARCHITECTURE.md: invariant table has no test names');
+  for (const name of unique(tableTestNames)) {
+    check(actualTests.has(name), `ARCHITECTURE.md: invariant table references missing #[test] ${name}`);
   }
   const required = [
     'property_encoded_paths_round_trip_and_safe_join_confines_paths',
@@ -186,6 +198,7 @@ function checkInvariantTable() {
     'property_api_routes_reject_non_post_and_missing_tokens',
   ];
   for (const name of required) {
+    check(actualTests.has(name), `required property test missing #[test]: ${name}`);
     check(section.includes(`\`${name}\``), `ARCHITECTURE.md invariant table omits ${name}`);
   }
 }
@@ -193,13 +206,18 @@ function checkInvariantTable() {
 function checkToolchainAndWorkflows() {
   const toolchain = read('rust-toolchain.toml');
   check(/channel\s*=\s*"1\.87\.0"/.test(toolchain), 'rust-toolchain.toml must stay pinned to 1.87.0');
-  check(/components\s*=\s*\[[^\]]*"rustfmt"/.test(toolchain), 'rust-toolchain.toml must include rustfmt');
+  check(
+    /components\s*=\s*\[[^\]]*"rustfmt"[^\]]*\]/.test(toolchain)
+      && /components\s*=\s*\[[^\]]*"clippy"[^\]]*\]/.test(toolchain),
+    'rust-toolchain.toml must include rustfmt and clippy',
+  );
   const cargo = read('Cargo.toml');
   check(/rust-version\s*=\s*"1\.87"/.test(cargo), 'Cargo.toml rust-version must stay 1.87');
   for (const pin of [
     ['eframe', '=0.30.0'],
     ['tinyfiledialogs', '=3.9.1'],
     ['windows-sys', '=0.59.0'],
+    ['qrcode', '=0.14.1'],
   ]) {
     const escaped = pin[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const direct = new RegExp(`^${pin[0]}\\s*=\\s*"${escaped}"`, 'm');
@@ -219,6 +237,21 @@ function checkToolchainAndWorkflows() {
   const ci = read('.github/workflows/ci.yml');
   check(ci.includes('bash scripts/check.sh'), '.github/workflows/ci.yml must run scripts/check.sh');
   check(ci.includes('npm test'), '.github/workflows/ci.yml must run the browser suite');
+  check(ci.includes('toolchain: 1.87.0'), '.github/workflows/ci.yml must pin Rust 1.87.0');
+  check(/node-version:\s*20/.test(ci), '.github/workflows/ci.yml must pin Node 20');
+  check(ci.includes('npm ci'), '.github/workflows/ci.yml must use npm ci');
+
+  const android = read('.github/workflows/android.yml');
+  for (const needle of [
+    'toolchain: 1.87.0',
+    "java-version: '17'",
+    'platforms;android-35',
+    'build-tools;35.0.0',
+    'ndk;27.0.12077973',
+    "gradle-version: '8.9'",
+  ]) {
+    check(android.includes(needle), `.github/workflows/android.yml must include ${needle}`);
+  }
 
   const release = read('.github/workflows/release.yml');
   check(
@@ -230,12 +263,51 @@ function checkToolchainAndWorkflows() {
   for (const retired of ['macos-12', 'macos-13', 'macos-14', 'ubuntu-20.04']) {
     check(!release.includes(retired), `release workflow uses retired runner image ${retired}`);
   }
+  for (const needle of [
+    'toolchain: 1.87.0',
+    'node-version: 20',
+    "java-version: '17'",
+    'platforms;android-35',
+    'build-tools;35.0.0',
+    'ndk;27.0.12077973',
+    "gradle-version: '8.9'",
+  ]) {
+    check(release.includes(needle), `.github/workflows/release.yml must include ${needle}`);
+  }
+
+  const packageJson = JSON.parse(read('package.json'));
+  check(
+    /^\d+\.\d+\.\d+$/.test(packageJson.devDependencies?.playwright || ''),
+    'package.json must pin an exact Playwright version',
+  );
+  check(existsSync(join(root, 'package-lock.json')), 'package-lock.json must stay tracked');
+  const browser = read('tests/browser.mjs');
+  check(
+    browser.includes('VAULTLITE_CONFIG_DIR') && browser.includes('VAULTLITE_COMMANDS_FILE'),
+    'tests/browser.mjs must isolate config with VAULTLITE_CONFIG_DIR and VAULTLITE_COMMANDS_FILE',
+  );
+  const watchedMatch = browser.match(/const watchedSources = \[([\s\S]*?)\];/);
+  check(Boolean(watchedMatch), 'tests/browser.mjs: watchedSources array not found');
+  if (watchedMatch) {
+    const watched = new Set([...watchedMatch[1].matchAll(/'([^']+)'/g)].map(match => match[1]));
+    const expected = [
+      ...readDir('src').filter(name => name.endsWith('.rs') && name !== 'property_tests.rs').map(name => `src/${name}`),
+      'src/assets/page.html',
+      'src/assets/app.js',
+      'src/assets/app.css',
+      'Cargo.toml',
+      'Cargo.lock',
+    ];
+    for (const file of expected) {
+      check(watched.has(file), `tests/browser.mjs watchedSources must include ${file}`);
+    }
+  }
 }
 
 function checkContextBudget() {
   for (const [file, maxBytes] of [
-    ['AGENTS.md', 2600],
-    ['ARCHITECTURE.md', 24000],
+    ['AGENTS.md', 1500],
+    ['ARCHITECTURE.md', 14000],
   ]) {
     const text = read(file);
     const bytes = Buffer.byteLength(text);

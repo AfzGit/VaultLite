@@ -65,14 +65,17 @@ public final class SafVault {
         return name;
     }
 
-    private static void deleteRecursively(File file) {
+    private static boolean deleteRecursively(File file) {
+        boolean ok = true;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) {
-                for (File child : children) deleteRecursively(child);
+                for (File child : children) {
+                    ok &= deleteRecursively(child);
+                }
             }
         }
-        file.delete();
+        return file.delete() && ok;
     }
 
     private static void copyUriToFile(
@@ -115,11 +118,45 @@ public final class SafVault {
     public static int importTree(Context context, Uri treeUri, File destination) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         String rootId = DocumentsContract.getTreeDocumentId(treeUri);
-        if (destination.exists()) deleteRecursively(destination);
-        if (!destination.mkdirs() && !destination.isDirectory()) {
-            throw new IOException("Unable to create the local SAF copy folder");
+        File parent = destination.getParentFile();
+        if (parent == null) throw new IOException("Mirror destination has no parent folder");
+        if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("Unable to create the local SAF copy parent");
         }
-        return importDirectory(resolver, treeUri, rootId, destination);
+        long stamp = System.currentTimeMillis();
+        File temporary = new File(parent, destination.getName() + ".import-" + stamp);
+        File backup = new File(parent, destination.getName() + ".old-" + stamp);
+        deleteRecursively(temporary);
+        deleteRecursively(backup);
+        try {
+            if (!temporary.mkdirs() && !temporary.isDirectory()) {
+                throw new IOException("Unable to create the local SAF copy folder");
+            }
+            int files = importDirectory(resolver, treeUri, rootId, temporary);
+            boolean hadPrevious = destination.exists();
+            if (hadPrevious && !destination.renameTo(backup)) {
+                throw new IOException("Unable to stage existing SAF mirror");
+            }
+            if (!temporary.renameTo(destination)) {
+                if (hadPrevious) backup.renameTo(destination);
+                throw new IOException("Unable to install imported SAF mirror");
+            }
+            if (hadPrevious) deleteRecursively(backup);
+            return files;
+        } catch (IOException error) {
+            cleanupFailedImport(destination, temporary, backup);
+            throw error;
+        } catch (RuntimeException error) {
+            cleanupFailedImport(destination, temporary, backup);
+            throw error;
+        }
+    }
+
+    private static void cleanupFailedImport(File destination, File temporary, File backup) {
+        deleteRecursively(temporary);
+        if (!destination.exists() && backup.exists()) {
+            backup.renameTo(destination);
+        }
     }
 
     private static String documentIdOf(Uri documentUri) {
@@ -159,6 +196,14 @@ public final class SafVault {
         }
     }
 
+    private static void deleteRemote(
+            ContentResolver resolver, Uri treeUri, String documentId) throws IOException {
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId);
+        if (!DocumentsContract.deleteDocument(resolver, uri)) {
+            throw new IOException("Unable to delete remote SAF entry");
+        }
+    }
+
     private static int exportDirectory(
             ContentResolver resolver,
             Uri treeUri,
@@ -168,13 +213,18 @@ public final class SafVault {
         int files = 0;
         File[] children = directory.listFiles();
         if (children == null) return 0;
+        Map<String, Boolean> localNames = new HashMap<>();
         for (File child : children) {
-            if (child.isHidden()) continue;
+            localNames.put(child.getName(), child.isDirectory());
             RemoteEntry existing = remote.get(child.getName());
+            if (existing != null
+                    && existing.directory != child.isDirectory()) {
+                deleteRemote(resolver, treeUri, existing.documentId);
+                existing = null;
+            }
             if (child.isDirectory()) {
                 String nextId;
-                String currentParentUri;
-                if (existing != null && existing.directory) {
+                if (existing != null) {
                     nextId = existing.documentId;
                 } else {
                     Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId);
@@ -202,6 +252,11 @@ public final class SafVault {
                 }
                 copyFileToUri(resolver, child, documentUri);
                 files++;
+            }
+        }
+        for (Map.Entry<String, RemoteEntry> entry : remote.entrySet()) {
+            if (!localNames.containsKey(entry.getKey())) {
+                deleteRemote(resolver, treeUri, entry.getValue().documentId);
             }
         }
         return files;

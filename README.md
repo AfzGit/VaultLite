@@ -207,6 +207,19 @@ Measured with release builds on a synthetic 2,001-note / 3.2 MB Markdown vault, 
 
 CLI RSS on this vault rose from ~14–15 MB to ~17–18 MB because lowercased note bodies are retained for search. Interactive note/navigation endpoints stayed within run-to-run noise (roughly 0.4–4 ms).
 
+### Bases/search follow-up (2026-12-27)
+
+Measured on the same host with debug binaries (baseline `c2b7994` vs. current working tree) and a deterministic 5,000-note synthetic vault, 3 measured runs after readiness/warm-up (`python3 scripts/bench_vault.py --vault <fixture> --notes 5000 --runs 3`):
+
+| Path | Baseline median | Current median | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold default Base (`simple.base`) | 1207.1 ms | 4.7 ms | **~256×** |
+| Warm default Base | 1180.7 ms | 4.2 ms | **~284×** |
+| Warm filtered/formula Base (`rich.base`) | 1278.7 ms | 71.2 ms | **~18×** |
+| Repeated 5-term search query | 232.9 ms | 1.1 ms | **~217×** |
+
+The default Base path now uses snapshot frontmatter/tags/stamps and lazy row construction; repeated searches hit a per-revision query cache. Already-sub-millisecond endpoints remain at the HTTP/syscall floor.
+
 ## Command palette and keyboard shortcuts
 
 Press `Ctrl+P` (`Cmd+P` on macOS) to open the command palette. Type to filter commands, use `↑` and `↓` to navigate, press `Enter` to run a command, and press `Escape` to close the palette.
@@ -356,6 +369,8 @@ VAULTLITE_BIN=target/debug/vaultlite npm test
 ```
 
 Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an existing Chromium binary.
+
+For a reproducible synthetic Bases/search microbenchmark, run `python3 scripts/bench_vault.py --binary target/release/vaultlite` (optional `--notes`, `--runs`, `--json`).
 
 ### Android build
 

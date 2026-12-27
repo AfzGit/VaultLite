@@ -16,6 +16,7 @@ import java.io.File;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -43,6 +44,7 @@ public class VaultLiteServerService extends Service {
     private static volatile String lanUrl;
     private static volatile String statusText = "Stopped";
     private static volatile boolean active;
+    private static volatile long generation;
 
     public static boolean isActive() {
         return active;
@@ -89,6 +91,14 @@ public class VaultLiteServerService extends Service {
         serverProcess = null;
         if (running != null) {
             running.destroy();
+            try {
+                if (!running.waitFor(1, TimeUnit.SECONDS)) {
+                    running.destroyForcibly();
+                }
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                running.destroyForcibly();
+            }
         }
     }
 
@@ -155,6 +165,7 @@ public class VaultLiteServerService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             synchronized (LOCK) {
+                generation += 1;
                 stopExistingLocked();
                 active = false;
                 localUrl = null;
@@ -173,8 +184,11 @@ public class VaultLiteServerService extends Service {
         final int port = intent.getIntExtra(EXTRA_PORT, 0);
         final boolean allowLan = intent.getBooleanExtra(EXTRA_LAN, false);
         final boolean readOnly = intent.getBooleanExtra(EXTRA_READ_ONLY, false);
+        final long startGeneration;
         synchronized (LOCK) {
             stopExistingLocked();
+            generation += 1;
+            startGeneration = generation;
             localUrl = null;
             lanUrl = null;
             active = true;
@@ -197,12 +211,17 @@ public class VaultLiteServerService extends Service {
         }
         broadcastState("starting");
         new Thread(
-                () -> runServer(vaultPath, port, allowLan, readOnly),
+                () -> runServer(startGeneration, vaultPath, port, allowLan, readOnly),
                 "vaultlite-server").start();
         return START_NOT_STICKY;
     }
 
-    private void runServer(String vaultPath, int port, boolean allowLan, boolean readOnly) {
+    private void runServer(
+            long startGeneration,
+            String vaultPath,
+            int port,
+            boolean allowLan,
+            boolean readOnly) {
         final Process process;
         try {
             if (vaultPath == null || vaultPath.trim().isEmpty()) {
@@ -230,7 +249,7 @@ public class VaultLiteServerService extends Service {
             builder.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
             process = builder.start();
             synchronized (LOCK) {
-                if (!active) {
+                if (!active || startGeneration != generation) {
                     process.destroy();
                     return;
                 }
@@ -241,6 +260,9 @@ public class VaultLiteServerService extends Service {
                     ? error.getClass().getSimpleName()
                     : error.getMessage();
             synchronized (LOCK) {
+                if (!active || startGeneration != generation) {
+                    return;
+                }
                 active = false;
                 statusText = "Unable to start VaultLite: " + message;
             }
@@ -255,6 +277,10 @@ public class VaultLiteServerService extends Service {
                 new InputStreamReader(process.getInputStream()))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (startGeneration != generation) {
+                    process.destroy();
+                    return;
+                }
                 if (tail.length() < 4000) {
                     tail.append(line).append('\n');
                 }
@@ -277,7 +303,7 @@ public class VaultLiteServerService extends Service {
             }
             int exitCode = process.waitFor();
             synchronized (LOCK) {
-                if (serverProcess == process) {
+                if (serverProcess == process && startGeneration == generation) {
                     serverProcess = null;
                     active = false;
                     localUrl = null;
@@ -293,7 +319,7 @@ public class VaultLiteServerService extends Service {
             }
         } catch (Exception error) {
             synchronized (LOCK) {
-                if (serverProcess == process) {
+                if (serverProcess == process && startGeneration == generation) {
                     serverProcess = null;
                     active = false;
                     localUrl = null;
@@ -313,6 +339,7 @@ public class VaultLiteServerService extends Service {
     @Override
     public void onDestroy() {
         synchronized (LOCK) {
+            generation += 1;
             stopExistingLocked();
             if (active) {
                 active = false;

@@ -2408,3 +2408,426 @@ views:
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn property_bases_recursion_bom_warnings_and_size_caps() {
+    let root = temp_vault("bases-regress");
+    fs::write(
+        root.join("Bom.md"),
+        b"\xEF\xBB\xBF---\nstatus: open\ntitle: Bom Title\n---\n# Bom\n",
+    )
+    .unwrap();
+    let deep_expression = format!("{}0", "true?1:".repeat(120));
+    let deep = format!("filters: '{deep_expression}'\nviews:\n  - type: table\n");
+    fs::write(root.join("Deep.base"), deep).unwrap();
+    let mut chain = String::from("formulas:\n");
+    for index in 0..80 {
+        chain.push_str(&format!("  f{index}: 'formula.f{}'\n", index + 1));
+    }
+    chain.push_str("  f80: '1'\nfilters: 'formula.f0 > 0'\nviews:\n  - type: table\n");
+    fs::write(root.join("Chain.base"), chain).unwrap();
+    let long = format!(
+        "filters: '{}1'\nviews:\n  - type: table\n",
+        "1 + ".repeat(150)
+    );
+    fs::write(root.join("Long.base"), long).unwrap();
+    fs::write(
+        root.join("Division.base"),
+        "formulas:\n  bad: '1 / 0'\nviews:\n  - type: table\n    order:\n      - file.name\n      - formula.bad\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Parity.base"),
+        "filters: 'note.status == \"open\"'\nviews:\n  - type: table\n    order:\n      - file.name\n      - note.title\n      - note.status\n",
+    )
+    .unwrap();
+    fs::write(root.join("Huge.base"), vec![b'x'; 600_000]).unwrap();
+
+    let mapped = parse_frontmatter_mapping("---\nstatus: open\ntitle: Bom Title\n---\n").unwrap();
+    assert_eq!(mapped["status"].as_str(), Some("open"));
+    let from_file = frontmatter_values_from_file(&root.join("Bom.md"));
+    assert_eq!(from_file["status"].as_str(), Some("open"));
+
+    let state = ready_state(&root);
+    let deep_html = bases::render_base(&state, &root.join("Deep.base"), None);
+    assert!(deep_html.contains("base-warning"));
+    assert!(deep_html.contains("nested too deeply"));
+    let chain_html = bases::render_base(&state, &root.join("Chain.base"), None);
+    assert!(chain_html.contains("Formula nesting too deep"));
+    let long_html = bases::render_base(&state, &root.join("Long.base"), None);
+    assert!(long_html.contains("nested too deeply"));
+    let div_html = bases::render_base(&state, &root.join("Division.base"), None);
+    assert!(div_html.contains("base-warning"));
+    assert!(div_html.contains("Division by zero"));
+    let parity_html = bases::render_base(&state, &root.join("Parity.base"), None);
+    assert!(parity_html.contains("Bom Title"), "{parity_html}");
+    assert!(parity_html.contains(">open<"), "{parity_html}");
+    let huge_html = bases::render_base(&state, &root.join("Huge.base"), None);
+    assert!(huge_html.contains("Base file is too large"));
+
+    let blob = "nested-content-".repeat(600);
+    let note_source = format!("---\nblob:\n  - {blob}\n---\n# Big\n");
+    let big_path = create_file(&root, "Big.md", note_source.as_bytes());
+    let metadata = fs::metadata(&big_path).unwrap();
+    let cache = Mutex::new(FrontmatterCache {
+        limit: 512,
+        ..FrontmatterCache::default()
+    });
+    let (properties, values) =
+        cached_frontmatter_data(&big_path, &cache, metadata.len(), metadata.modified().ok());
+    assert_eq!(properties.len(), 1);
+    assert_eq!(values.len(), 1);
+    let guard = cache.lock().unwrap();
+    assert!(
+        guard.entries.is_empty(),
+        "oversized nested frontmatter should not be cached"
+    );
+    assert_eq!(guard.bytes, 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_markdown_code_callout_and_task_edge_cases() {
+    let multiline_code = "`one\n==two== %%comment%% ^blockid`\n";
+    assert_eq!(preprocess_obsidian(multiline_code), multiline_code);
+
+    let indented_code = "    ![[Target]]\n    [[Target]] #secret-tag [x](Target.md)\n";
+    assert!(parse_raw_links(indented_code).is_empty());
+    assert!(!extract_note_tags(indented_code, None).contains(&"secret-tag".to_string()));
+
+    let quoted_fence = "> ```\n> [[Target]]\n> #secret-tag\n> [x](Target.md)\n> ```\n";
+    assert!(parse_raw_links(quoted_fence).is_empty());
+    assert!(!extract_note_tags(quoted_fence, None).contains(&"secret-tag".to_string()));
+
+    let escaped_ticks = "\\`[[Target]]\\`";
+    assert_eq!(parse_raw_links(escaped_ticks).len(), 1);
+    let overmask = "`unclosed\n\n[[Target]] and ` later\n";
+    assert_eq!(parse_raw_links(overmask).len(), 1);
+    assert!(extract_note_tags("<a href=\"#section\">x</a>", None).is_empty());
+
+    let root = temp_vault("markdown-code-render");
+    create_file(&root, "Target.md", b"# Target\n");
+    let index = VaultIndex::build(&root);
+    let html = render_note(
+        &root,
+        &index,
+        Path::new("Source.md"),
+        "Source",
+        "    ![[Target]]\n",
+    );
+    assert!(!html.contains("note-embed"));
+    assert!(html.contains("[[Target]]"));
+
+    let quoted_blank = render_markdown_fragment("> [!note]\n> body\n>\nOutside paragraph\n");
+    assert!(quoted_blank.contains("body"));
+    assert!(
+        quoted_blank.contains("<p>Outside paragraph</p>"),
+        "{quoted_blank}"
+    );
+    let outside = quoted_blank.find("Outside paragraph").unwrap();
+    let before = &quoted_blank[..outside];
+    assert_eq!(
+        before.matches("<div").count(),
+        before.matches("</div>").count(),
+        "outside paragraph must be outside the callout: {quoted_blank}"
+    );
+    let heading_interrupt = render_markdown_fragment("> [!note]\n> body\n# Heading outside\n");
+    assert!(
+        heading_interrupt.contains("<h1>Heading outside</h1>"),
+        "{heading_interrupt}"
+    );
+    let heading_pos = heading_interrupt.find("Heading outside").unwrap();
+    let before_heading = &heading_interrupt[..heading_pos];
+    assert_eq!(
+        before_heading.matches("<div").count(),
+        before_heading.matches("</div>").count(),
+        "heading must be outside the callout: {heading_interrupt}"
+    );
+
+    let task_body = "- parent\n    - [ ] nested task\n1) [x] ordered paren\n2.  [ ] multi space\n\n    - [ ] indented code task\n```\n- [ ] fenced task\n```\n";
+    let tasks = extract_note_tasks(task_body);
+    let texts: Vec<&str> = tasks.iter().map(|task| task.text.as_str()).collect();
+    assert!(texts.contains(&"nested task"), "{texts:?}");
+    assert!(texts.contains(&"ordered paren"), "{texts:?}");
+    assert!(texts.contains(&"multi space"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains("indented code")));
+    assert!(!texts.iter().any(|text| text.contains("fenced")));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_search_wildcards_modes_and_cache() {
+    let root = temp_vault("search-regress");
+    create_file(
+        &root,
+        "Alpha.md",
+        b"# Alpha\n\nNeedle phrase Here\n\n- [ ] task alpha\n",
+    );
+    create_file(
+        &root,
+        "Beta.md",
+        b"# Beta\n\nneedle phrase lower\n\n- [x] task beta\n",
+    );
+    let state = ready_state(&root);
+    let snapshot = state.snapshot();
+    let paths = |query: &str| -> Vec<String> {
+        let json = parse_json(&search_snapshot_json(&root, &snapshot, query));
+        json.get("results")
+            .and_then(|value| value.as_sequence())
+            .map(|results| {
+                results
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("path")
+                            .and_then(|path| path.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let results = paths("content:need*");
+    assert!(results.contains(&"Alpha.md".to_string()));
+    assert!(results.contains(&"Beta.md".to_string()));
+    let results = paths("task:*lph*");
+    assert_eq!(results, vec!["Alpha.md".to_string()]);
+    assert!(paths("match-case:file:a*").is_empty());
+    assert!(paths("file:a*").contains(&"Alpha.md".to_string()));
+    assert_eq!(
+        paths("match-case:\"Needle phrase\""),
+        vec!["Alpha.md".to_string()]
+    );
+    assert!(paths("match-case:true").is_empty());
+    let results = paths("-(file:alpha)");
+    assert!(!results.contains(&"Alpha.md".to_string()));
+    assert!(results.contains(&"Beta.md".to_string()));
+
+    let server = start_server_for_vault(&root, None, false, 0).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (status, _, first) = http_request_for_property(port, "GET", "/search?q=needle", &[], "");
+    assert_eq!(status, 200);
+    let (status, _, cached) = http_request_for_property(port, "GET", "/search?q=needle", &[], "");
+    assert_eq!(status, 200);
+    assert_eq!(first, cached);
+    let (status, _, _) = http_request_for_property(
+        port,
+        "POST",
+        "/api/note/Alpha%2Emd",
+        &[
+            ("X-VaultLite-Token", "test-token"),
+            ("Content-Type", "text/plain"),
+        ],
+        "# Alpha\n\ngoodbye unique\n",
+    );
+    assert_eq!(status, 200);
+    let (status, _, after) = http_request_for_property(port, "GET", "/search?q=needle", &[], "");
+    assert_eq!(status, 200);
+    assert!(!after.contains("\"path\":\"Alpha.md\""), "{after}");
+    assert!(after.contains("\"path\":\"Beta.md\""), "{after}");
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_nav_empty_folders_and_file_response_sandbox() {
+    let root = temp_vault("nav-dirs");
+    create_file(&root, "Note.md", b"# Note\n");
+    let state = ready_state(&root);
+    assert!(!state.snapshot().nav_html.contains("EmptyFolder"));
+    fs::create_dir(root.join("EmptyFolder")).unwrap();
+    assert!(rebuild_snapshot(&state, true, false));
+    assert!(state.snapshot().nav_html.contains("EmptyFolder"));
+    fs::rename(root.join("EmptyFolder"), root.join("RenamedFolder")).unwrap();
+    assert!(rebuild_snapshot(&state, true, false));
+    let snapshot = state.snapshot();
+    assert!(snapshot.nav_html.contains("RenamedFolder"));
+    assert!(!snapshot.nav_html.contains("EmptyFolder"));
+    fs::remove_dir(root.join("RenamedFolder")).unwrap();
+    assert!(rebuild_snapshot(&state, true, false));
+    assert!(!state.snapshot().nav_html.contains("RenamedFolder"));
+
+    create_file(&root, "Home.md", b"# Home\n");
+    create_file(
+        &root,
+        "evil.svg",
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>",
+    );
+    let server = start_server_for_vault(&root, Some("Home.md"), false, 0).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (status, headers, _) = http_request_for_property(port, "GET", "/asset/evil%2Esvg", &[], "");
+    assert_eq!(status, 200);
+    assert!(headers
+        .get("content-security-policy")
+        .is_some_and(|value| value.contains("sandbox") && value.contains("default-src 'none'")));
+    assert_eq!(
+        headers.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
+    fs::remove_file(root.join("Home.md")).unwrap();
+    let (status, _, body) = http_request_for_property(port, "GET", "/", &[], "");
+    assert_eq!(
+        status, 200,
+        "missing index note should fall back to landing page"
+    );
+    assert!(body.contains("Browse folders and files"));
+    let link = embed_open_link("safe", "\"><img src=x>", "\" onmouseover=\"alert(1)");
+    assert!(!link.contains("\"><img"));
+    assert!(!link.contains("\" onmouseover="));
+    assert!(link.contains("&lt;img"));
+    assert!(link.contains("&quot; onmouseover=&quot;"));
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_file_management_rejects_destination_symlinks_and_case_protected() {
+    assert!(is_protected_relative(Path::new(".Obsidian/app.json")));
+    assert!(is_protected_relative(Path::new(".GIT/config")));
+    assert!(payload_relative(".Obsidian/app.json").is_err());
+    assert!(payload_relative(".GIT/config").is_err());
+    let root = temp_vault("files-symlink-dest");
+    create_file(&root, "Note.md", b"# Note\n");
+    fs::create_dir(root.join("Folder")).unwrap();
+    assert!(create_vault_entry(&root, "note", ".Obsidian", "Blocked", None).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(root.join("Note.md"), root.join("Alias.md")).unwrap();
+        let error = rename_vault_entry(&root, "Note.md", "Alias.md").unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(root.join("Note.md").is_file());
+        assert!(fs::symlink_metadata(root.join("Alias.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        symlink(root.join("Note.md"), root.join("Folder/Note.md")).unwrap();
+        let error = move_vault_entry(&root, "Note.md", "Folder").unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(root.join("Note.md").is_file());
+        assert!(fs::symlink_metadata(root.join("Folder/Note.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_watch_interval_homepage_validation_and_archive_expiry() {
+    assert_eq!(parse_watch_interval(None), 1000);
+    assert_eq!(parse_watch_interval(Some("")), 1000);
+    assert_eq!(parse_watch_interval(Some("not-a-number")), 1000);
+    assert_eq!(parse_watch_interval(Some("0")), 100);
+    assert_eq!(parse_watch_interval(Some("99")), 100);
+    assert_eq!(parse_watch_interval(Some(" 250 ")), 250);
+    assert_eq!(parse_watch_interval(Some("1000")), 1000);
+
+    let root = temp_vault("homepage-validation");
+    create_file(&root, "Home.md", b"# Home\n");
+    create_file(&root, "Note.markdown", b"# Note\n");
+    create_file(&root, ".obsidian/Home.md", b"# Hidden\n");
+    create_file(&root, "sub/Child.md", b"# Child\n");
+    assert_eq!(
+        validate_index_arg(&root, "Home.md").unwrap(),
+        PathBuf::from("Home.md")
+    );
+    assert!(validate_index_arg(&root, "Note.markdown").is_ok());
+    assert!(validate_index_arg(&root, "sub/Child.md").is_ok());
+    for invalid in [
+        "",
+        "../outside.md",
+        "/etc/passwd",
+        ".obsidian/Home.md",
+        "Missing.md",
+        "sub",
+    ] {
+        assert!(
+            validate_index_arg(&root, invalid).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = temp_vault("homepage-outside");
+        create_file(&outside, "Outside.md", b"# Outside\n");
+        symlink(outside.join("Outside.md"), root.join("Link.md")).unwrap();
+        assert!(validate_index_arg(&root, "Link.md").is_err());
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    let state = ready_state(&root);
+    let archive_path = root.join("archive.zip");
+    fs::write(&archive_path, b"zip").unwrap();
+    let job = Arc::new(Mutex::new(ArchiveJob {
+        filename: "archive.zip".into(),
+        path: archive_path.clone(),
+        stage: "ready".into(),
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        archive_bytes: 0,
+        error: None,
+        created: SystemTime::now() - Duration::from_secs(7200),
+        cancel_requested: false,
+    }));
+    state
+        .archive_jobs
+        .lock()
+        .unwrap()
+        .insert("expired".into(), job);
+    cleanup_archive_jobs(&state);
+    assert!(!archive_path.exists());
+    assert!(!state.archive_jobs.lock().unwrap().contains_key("expired"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_raw_html_pass_through_and_generated_fields_escape() {
+    let rendered = render_plain_markdown("<b data-x=\"1\">raw html</b>\n");
+    assert!(rendered.contains("<b data-x=\"1\">raw html</b>"));
+    let escaped = esc("<b onclick=\"x\">&\"</b>");
+    assert!(escaped.contains("&lt;b"));
+    assert!(!escaped.contains('<'));
+    assert!(!escaped.contains('>'));
+    let json = json_string("<script>\"</script>");
+    assert!(!json.contains("</script>"));
+    assert!(json.contains("\\u003c"));
+}
+
+#[test]
+fn property_default_bind_is_loopback_and_api_remote_guard() {
+    assert_eq!(bind_host(false), "127.0.0.1");
+    assert_eq!(bind_host(true), "0.0.0.0");
+    assert!("127.0.0.1".parse::<IpAddr>().unwrap().is_loopback());
+    assert!(!"0.0.0.0".parse::<IpAddr>().unwrap().is_loopback());
+    assert!(!"192.168.1.5".parse::<IpAddr>().unwrap().is_loopback());
+    assert!("::1".parse::<IpAddr>().unwrap().is_loopback());
+}

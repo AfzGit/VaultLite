@@ -144,8 +144,12 @@ public class MainActivity extends Activity {
         readOnlyCheckBox = new CheckBox(this);
         readOnlyCheckBox.setText("Read-only mode (disable editing and file changes)");
         readOnlyCheckBox.setChecked(preferences.getBoolean("read_only", false));
-        readOnlyCheckBox.setOnCheckedChangeListener((button, checked) ->
-                preferences.edit().putBoolean("read_only", checked).apply());
+        readOnlyCheckBox.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean("read_only", checked).apply();
+            if (safSyncButton.getVisibility() == View.VISIBLE) {
+                safSyncButton.setEnabled(!checked);
+            }
+        });
         if (!preferences.getString("saf_uri", "").isEmpty()) {
             safSyncButton.setVisibility(View.VISIBLE);
         }
@@ -318,6 +322,15 @@ public class MainActivity extends Activity {
         if (isVaultLiteUrl(uri)) {
             return false;
         }
+        String scheme = uri == null || uri.getScheme() == null
+                ? ""
+                : uri.getScheme().toLowerCase();
+        if (!scheme.equals("http")
+                && !scheme.equals("https")
+                && !scheme.equals("mailto")
+                && !scheme.equals("obsidian")) {
+            return true;
+        }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException ignored) {
@@ -354,7 +367,14 @@ public class MainActivity extends Activity {
             }
             if (!base.isDirectory()) return null;
             File folder = parts[1].isEmpty() ? base : new File(base, parts[1]);
-            return folder.isDirectory() ? folder.getAbsolutePath() : null;
+            if (!folder.isDirectory()) return null;
+            String basePath = base.getCanonicalPath();
+            String folderPath = folder.getCanonicalPath();
+            if (!folderPath.equals(basePath)
+                    && !folderPath.startsWith(basePath + File.separator)) {
+                return null;
+            }
+            return folder.getAbsolutePath();
         } catch (Exception ignored) {
             return null;
         }
@@ -541,7 +561,9 @@ public class MainActivity extends Activity {
         portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);
         readOnlyCheckBox.setEnabled(enabled);
-        if (safSyncButton.getVisibility() == View.VISIBLE) safSyncButton.setEnabled(enabled);
+        if (safSyncButton.getVisibility() == View.VISIBLE) {
+            safSyncButton.setEnabled(enabled && !readOnlyCheckBox.isChecked());
+        }
         if (!enabled) browserButton.setEnabled(false);
     }
 

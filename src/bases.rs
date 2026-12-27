@@ -59,14 +59,22 @@ fn map_get<'a>(map: &'a BTreeMap<String, Val>, key: &str) -> Option<&'a Val> {
 }
 
 fn yaml_get<'a>(mapping: &'a Mapping, key: &str) -> Option<&'a Yaml> {
-    mapping.get(Yaml::String(key.to_string())).or_else(|| {
-        mapping.iter().find_map(|(candidate, value)| {
+    mapping
+        .iter()
+        .find_map(|(candidate, value)| {
             candidate
                 .as_str()
-                .filter(|candidate| candidate.eq_ignore_ascii_case(key))
+                .filter(|candidate| candidate == &key)
                 .map(|_| value)
         })
-    })
+        .or_else(|| {
+            mapping.iter().find_map(|(candidate, value)| {
+                candidate
+                    .as_str()
+                    .filter(|candidate| candidate.eq_ignore_ascii_case(key))
+                    .map(|_| value)
+            })
+        })
 }
 
 fn truthy(value: &Val) -> bool {
@@ -106,24 +114,29 @@ fn format_val(value: &Val) -> String {
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        Val::Map(values) => values
-            .iter()
-            .map(|(key, value)| format!("{key}: {}", format_val(value)))
-            .collect::<Vec<_>>()
-            .join(", "),
+        Val::Map(values) => format_map(values),
     }
+}
+
+fn format_map(values: &BTreeMap<String, Val>) -> String {
+    values
+        .iter()
+        .map(|(key, value)| format!("{key}: {}", format_val(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn values_equal(left: &Val, right: &Val) -> bool {
     match (left, right) {
         (Val::Null, Val::Null) => true,
         (Val::Bool(left), Val::Bool(right)) => left == right,
-        (Val::Num(left), Val::Num(right)) => (left - right).abs() < f64::EPSILON,
+        (Val::Num(left), Val::Num(right)) => left == right,
         (Val::Str(left), Val::Str(right)) => left == right,
         (Val::Num(left), Val::Str(right)) | (Val::Str(right), Val::Num(left)) => {
             right.trim().parse::<f64>().ok() == Some(*left)
         }
-        (Val::Bool(_), _) | (_, Val::Bool(_)) => false,
+        (Val::Null | Val::Bool(_) | Val::Root(_), _)
+        | (_, Val::Null | Val::Bool(_) | Val::Root(_)) => false,
         (Val::List(left), Val::List(right)) => {
             left.len() == right.len()
                 && left
@@ -131,23 +144,77 @@ fn values_equal(left: &Val, right: &Val) -> bool {
                     .zip(right.iter())
                     .all(|(a, b)| values_equal(a, b))
         }
-        _ => format_val(left) == format_val(right),
+        (Val::Map(left), Val::Map(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| values_equal(value, other))
+                })
+        }
+        _ => false,
     }
 }
 
-fn compare_values(left: &Val, right: &Val) -> std::cmp::Ordering {
-    match (left, right) {
-        (Val::Num(left), Val::Num(right)) => {
-            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        (Val::Bool(left), Val::Bool(right)) => left.cmp(right),
-        (Val::Null, Val::Null) => std::cmp::Ordering::Equal,
-        (Val::Null, _) => std::cmp::Ordering::Greater,
-        (_, Val::Null) => std::cmp::Ordering::Less,
-        _ => format_val(left)
-            .to_lowercase()
-            .cmp(&format_val(right).to_lowercase()),
+fn value_rank(value: &Val) -> u8 {
+    match value {
+        Val::Null => 0,
+        Val::Bool(_) => 1,
+        Val::Num(_) => 2,
+        Val::Str(_) => 3,
+        Val::List(_) => 4,
+        Val::Map(_) => 5,
+        Val::Root(_) => 6,
     }
+}
+
+fn root_rank(root: Root) -> u8 {
+    match root {
+        Root::File => 0,
+        Root::Note => 1,
+        Root::Formula => 2,
+    }
+}
+
+/// Strict total order over all runtime values. Cross-type values compare by
+/// type rank; NaN is ordered deterministically via `f64::total_cmp`.
+fn compare_values(left: &Val, right: &Val) -> std::cmp::Ordering {
+    let rank = value_rank(left).cmp(&value_rank(right));
+    if rank != std::cmp::Ordering::Equal {
+        return rank;
+    }
+    match (left, right) {
+        (Val::Null, Val::Null) => std::cmp::Ordering::Equal,
+        (Val::Bool(left), Val::Bool(right)) => left.cmp(right),
+        (Val::Num(left), Val::Num(right)) => left.total_cmp(right),
+        (Val::Str(left), Val::Str(right)) => left
+            .to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right)),
+        (Val::List(left), Val::List(right)) => compare_text_lists(left, right),
+        (Val::Map(left), Val::Map(right)) => {
+            let left_text = format_map(left);
+            let right_text = format_map(right);
+            left_text
+                .to_lowercase()
+                .cmp(&right_text.to_lowercase())
+                .then_with(|| left_text.cmp(&right_text))
+        }
+        (Val::Root(left), Val::Root(right)) => root_rank(*left).cmp(&root_rank(*right)),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn compare_text_lists(left: &[Val], right: &[Val]) -> std::cmp::Ordering {
+    left.len().cmp(&right.len()).then_with(|| {
+        for (a, b) in left.iter().zip(right.iter()) {
+            let ordering = compare_values(a, b);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
 }
 
 fn iso_time(time: Option<SystemTime>) -> Val {
@@ -383,21 +450,26 @@ impl ExpressionParser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, String> {
-        let condition = self.parse_or()?;
-        if self.eat_op("?") {
-            let yes = self.parse_ternary()?;
-            if !self.eat_op(":") {
-                return Err("Expected ':' in conditional expression".into());
+        self.enter()?;
+        let result = (|| {
+            let condition = self.parse_or()?;
+            if self.eat_op("?") {
+                let yes = self.parse_ternary()?;
+                if !self.eat_op(":") {
+                    return Err("Expected ':' in conditional expression".into());
+                }
+                let no = self.parse_ternary()?;
+                Ok(Expr::Ternary {
+                    condition: Box::new(condition),
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                })
+            } else {
+                Ok(condition)
             }
-            let no = self.parse_ternary()?;
-            Ok(Expr::Ternary {
-                condition: Box::new(condition),
-                yes: Box::new(yes),
-                no: Box::new(no),
-            })
-        } else {
-            Ok(condition)
-        }
+        })();
+        self.leave();
+        result
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -651,25 +723,36 @@ fn normalize_query_tag(raw: &str) -> String {
 }
 
 struct BaseRow {
-    root: PathBuf,
     file_index: usize,
     path: PathBuf,
     relative: String,
     folder: String,
     label: String,
-    href: String,
     target: &'static str,
-    metadata: Option<fs::Metadata>,
+    len: u64,
+    modified: Option<SystemTime>,
     values: Arc<Mapping>,
     tags: Arc<Vec<String>>,
 }
 
+fn empty_mapping() -> Arc<Mapping> {
+    static EMPTY: OnceLock<Arc<Mapping>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Mapping::new())).clone()
+}
+
+fn row_href(row: &BaseRow) -> String {
+    format!("/{}/{}", content_route(&row.path), url_path(&row.relative))
+}
+
 struct EvalContext<'a> {
+    root: &'a Path,
     row: &'a BaseRow,
     snapshot: &'a VaultSnapshot,
     formulas: &'a HashMap<String, Expr>,
     formula_cache: HashMap<String, Result<Val, String>>,
     formula_stack: HashSet<String>,
+    formula_depth: usize,
+    eval_depth: usize,
     warnings: &'a mut Vec<String>,
 }
 
@@ -698,8 +781,13 @@ impl<'a> EvalContext<'a> {
         let Some(expression) = self.formulas.get(&key) else {
             return Ok(Val::Null);
         };
+        if self.formula_depth >= 64 {
+            return Err(format!("Formula nesting too deep: {name}"));
+        }
         self.formula_stack.insert(key.clone());
+        self.formula_depth += 1;
         let result = self.eval(expression);
+        self.formula_depth -= 1;
         self.formula_stack.remove(&key);
         self.formula_cache.insert(key, result.clone());
         result
@@ -726,23 +814,11 @@ impl<'a> EvalContext<'a> {
                     .unwrap_or("")
                     .to_string(),
             ),
-            "size" => Val::Num(
-                self.row
-                    .metadata
-                    .as_ref()
-                    .map(|metadata| metadata.len() as f64)
-                    .unwrap_or(0.0),
-            ),
-            "mtime" => iso_time(
-                self.row
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.modified().ok()),
-            ),
+            "size" => Val::Num(self.row.len as f64),
+            "mtime" => iso_time(self.row.modified),
             "ctime" => iso_time(
-                self.row
-                    .metadata
-                    .as_ref()
+                fs::metadata(&self.row.path)
+                    .ok()
                     .and_then(|metadata| metadata.created().ok()),
             ),
             "frontmatter" => {
@@ -771,7 +847,7 @@ impl<'a> EvalContext<'a> {
                             .filter_map(|index| self.snapshot.index.files.get(*index))
                             .map(|path| {
                                 Val::Str(
-                                    path.strip_prefix(&self.row.root)
+                                    path.strip_prefix(self.root)
                                         .map(normalized_rel)
                                         .unwrap_or_else(|_| normalized_rel(path)),
                                 )
@@ -853,7 +929,7 @@ impl<'a> EvalContext<'a> {
                                 continue;
                             };
                             let relative = path
-                                .strip_prefix(&self.row.root)
+                                .strip_prefix(self.root)
                                 .map(normalized_rel)
                                 .unwrap_or_else(|_| normalized_rel(path))
                                 .to_lowercase();
@@ -1106,6 +1182,16 @@ impl<'a> EvalContext<'a> {
     }
 
     fn eval(&mut self, expression: &Expr) -> Result<Val, String> {
+        if self.eval_depth >= 128 {
+            return Err("Expression is nested too deeply".into());
+        }
+        self.eval_depth += 1;
+        let result = self.eval_inner(expression);
+        self.eval_depth -= 1;
+        result
+    }
+
+    fn eval_inner(&mut self, expression: &Expr) -> Result<Val, String> {
         match expression {
             Expr::Literal(value) => Ok(value.clone()),
             Expr::Root(root) => Ok(Val::Root(*root)),
@@ -1265,6 +1351,16 @@ enum FilterNode {
     Not(Box<FilterNode>),
 }
 
+impl FilterNode {
+    fn is_true(&self) -> bool {
+        match self {
+            FilterNode::True => true,
+            FilterNode::All(children) => children.iter().all(FilterNode::is_true),
+            _ => false,
+        }
+    }
+}
+
 fn compile_filter(value: Option<&Yaml>, warnings: &mut Vec<String>) -> FilterNode {
     let Some(value) = value else {
         return FilterNode::True;
@@ -1326,7 +1422,7 @@ fn compile_filter(value: Option<&Yaml>, warnings: &mut Vec<String>) -> FilterNod
 
 fn filter_matches(
     filter: &FilterNode,
-    state: &AppState,
+    root: &Path,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
     row: &BaseRow,
@@ -1337,19 +1433,21 @@ fn filter_matches(
         FilterNode::False => false,
         FilterNode::All(children) => children
             .iter()
-            .all(|child| filter_matches(child, state, snapshot, formulas, row, warnings)),
+            .all(|child| filter_matches(child, root, snapshot, formulas, row, warnings)),
         FilterNode::Any(children) => children
             .iter()
-            .any(|child| filter_matches(child, state, snapshot, formulas, row, warnings)),
-        FilterNode::Not(child) => !filter_matches(child, state, snapshot, formulas, row, warnings),
+            .any(|child| filter_matches(child, root, snapshot, formulas, row, warnings)),
+        FilterNode::Not(child) => !filter_matches(child, root, snapshot, formulas, row, warnings),
         FilterNode::Expression(expression) => {
-            let _ = state;
             let mut context = EvalContext {
+                root,
                 row,
                 snapshot,
                 formulas,
                 formula_cache: HashMap::new(),
                 formula_stack: HashSet::new(),
+                formula_depth: 0,
+                eval_depth: 0,
                 warnings,
             };
             match context.eval(expression) {
@@ -1365,6 +1463,7 @@ fn filter_matches(
 
 fn eval_expression_for_row(
     expression: &Option<Expr>,
+    root: &Path,
     row: &BaseRow,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
@@ -1372,14 +1471,21 @@ fn eval_expression_for_row(
 ) -> Option<Result<Val, String>> {
     let expression = expression.as_ref()?;
     let mut context = EvalContext {
+        root,
         row,
         snapshot,
         formulas,
         formula_cache: HashMap::new(),
         formula_stack: HashSet::new(),
+        formula_depth: 0,
+        eval_depth: 0,
         warnings,
     };
-    Some(context.eval(expression))
+    let result = context.eval(expression);
+    if let Err(error) = &result {
+        context.warn(format!("Evaluation error: {error}"));
+    }
+    Some(result)
 }
 
 fn compile_field(source: &str, warnings: &mut Vec<String>) -> Option<Expr> {
@@ -1439,6 +1545,7 @@ fn render_cell_value(value: &Val) -> String {
 fn sorted_rows(
     mut rows: Vec<BaseRow>,
     sort_specs: &[(Option<Expr>, bool)],
+    root: &Path,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
     warnings: &mut Vec<String>,
@@ -1452,7 +1559,7 @@ fn sorted_rows(
             let keys = sort_specs
                 .iter()
                 .map(|(expression, _)| {
-                    eval_expression_for_row(expression, &row, snapshot, formulas, warnings)
+                    eval_expression_for_row(expression, root, &row, snapshot, formulas, warnings)
                         .and_then(Result::ok)
                         .unwrap_or(Val::Null)
                 })
@@ -1480,6 +1587,7 @@ fn render_base_table(
     rows: &[BaseRow],
     fields: &[(String, Option<Expr>, String)],
     base: &Yaml,
+    root: &Path,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
     warnings: &mut Vec<String>,
@@ -1494,9 +1602,10 @@ fn render_base_table(
     for row in rows {
         output.push_str("<tr>");
         for (column_index, (field, expression, _)) in fields.iter().enumerate() {
-            let value = eval_expression_for_row(expression, row, snapshot, formulas, warnings)
-                .and_then(Result::ok)
-                .unwrap_or(Val::Null);
+            let value =
+                eval_expression_for_row(expression, root, row, snapshot, formulas, warnings)
+                    .and_then(Result::ok)
+                    .unwrap_or(Val::Null);
             let rendered = render_cell_value(&value);
             if field == "file.name" || column_index == 0 {
                 let label = if rendered.is_empty() {
@@ -1507,7 +1616,7 @@ fn render_base_table(
                 let _ = write!(
                     output,
                     "<td><a href=\"{}\"{}>{}</a></td>",
-                    esc(&row.href),
+                    esc(&row_href(row)),
                     row.target,
                     label
                 );
@@ -1525,6 +1634,7 @@ fn render_base_table(
 fn render_base_cards(
     rows: &[BaseRow],
     fields: &[(String, Option<Expr>, String)],
+    root: &Path,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
     warnings: &mut Vec<String>,
@@ -1534,7 +1644,7 @@ fn render_base_cards(
         let _ = write!(
             output,
             "<div class=\"base-card\"><a href=\"{}\"{}>{}</a><div class=\"base-note\">{}</div>",
-            esc(&row.href),
+            esc(&row_href(row)),
             row.target,
             esc(&row.label),
             esc(&row.relative)
@@ -1543,9 +1653,10 @@ fn render_base_cards(
             if field == "file.name" || field == "file.path" {
                 continue;
             }
-            let value = eval_expression_for_row(expression, row, snapshot, formulas, warnings)
-                .and_then(Result::ok)
-                .unwrap_or(Val::Null);
+            let value =
+                eval_expression_for_row(expression, root, row, snapshot, formulas, warnings)
+                    .and_then(Result::ok)
+                    .unwrap_or(Val::Null);
             let rendered = render_cell_value(&value);
             if rendered.is_empty() {
                 continue;
@@ -1566,6 +1677,7 @@ fn render_base_cards(
 fn render_base_list(
     rows: &[BaseRow],
     fields: &[(String, Option<Expr>, String)],
+    root: &Path,
     snapshot: &VaultSnapshot,
     formulas: &HashMap<String, Expr>,
     warnings: &mut Vec<String>,
@@ -1575,7 +1687,7 @@ fn render_base_list(
         let _ = write!(
             output,
             "<li><a href=\"{}\"{}>{}</a>",
-            esc(&row.href),
+            esc(&row_href(row)),
             row.target,
             esc(&row.label)
         );
@@ -1584,9 +1696,10 @@ fn render_base_list(
             if field == "file.name" || field == "file.path" {
                 continue;
             }
-            let value = eval_expression_for_row(expression, row, snapshot, formulas, warnings)
-                .and_then(Result::ok)
-                .unwrap_or(Val::Null);
+            let value =
+                eval_expression_for_row(expression, root, row, snapshot, formulas, warnings)
+                    .and_then(Result::ok)
+                    .unwrap_or(Val::Null);
             let rendered = render_cell_value(&value);
             if !rendered.is_empty() {
                 extras.push(format!(
@@ -1606,25 +1719,32 @@ fn render_base_list(
 }
 
 pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<usize>) -> String {
+    const MAX_BASE_BYTES: usize = 512 * 1024;
     let root = &state.root;
     let snapshot = state.snapshot();
     let index = &snapshot.index;
     let title = stem_title(path);
     let mut warnings: Vec<String> = Vec::new();
-    let source = match fs::read_to_string(path) {
+    let mut source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
             warnings.push(format!("Unable to read Base file: {error}"));
             String::new()
         }
     };
-    let base: Yaml = match serde_yaml::from_str(&source) {
-        Ok(value) => value,
-        Err(error) => {
-            if !source.trim().is_empty() {
+    if source.len() > MAX_BASE_BYTES {
+        warnings.push("Base file is too large".into());
+        source.clear();
+    }
+    let base: Yaml = if source.trim().is_empty() {
+        Yaml::Null
+    } else {
+        match serde_yaml::from_str(&source) {
+            Ok(value) => value,
+            Err(error) => {
                 warnings.push(format!("Invalid Base YAML: {error}"));
+                Yaml::Null
             }
-            Yaml::Null
         }
     };
     let views: Vec<Yaml> = base
@@ -1698,74 +1818,6 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
         .map(|value| compile_filter(value, &mut warnings))
         .collect();
 
-    let tags_by_index: HashMap<usize, Arc<Vec<String>>> = snapshot
-        .search
-        .iter()
-        .map(|entry| (entry.file_index, entry.tags.clone()))
-        .collect();
-
-    let mut rows: Vec<BaseRow> = index
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.as_path() != path)
-        .map(|(file_index, candidate)| {
-            let relative = candidate
-                .strip_prefix(root)
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let folder = candidate
-                .parent()
-                .and_then(|parent| parent.strip_prefix(root).ok())
-                .map(normalized_rel)
-                .unwrap_or_default();
-            let label = candidate
-                .file_stem()
-                .or_else(|| candidate.file_name())
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let metadata = fs::metadata(candidate).ok();
-            let len = metadata
-                .as_ref()
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            let modified = metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok());
-            let values = if is_markdown(candidate) {
-                cached_frontmatter_data(candidate, &state.frontmatter_cache, len, modified).1
-            } else {
-                Arc::new(Mapping::new())
-            };
-            let tags = tags_by_index
-                .get(&file_index)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(Vec::new()));
-            BaseRow {
-                root: root.to_path_buf(),
-                file_index,
-                path: candidate.clone(),
-                href: format!("/{}/{}", content_route(candidate), url_path(&relative)),
-                target: if is_pdf(candidate) {
-                    " target=\"_blank\" rel=\"noopener\""
-                } else {
-                    ""
-                },
-                relative,
-                folder,
-                label,
-                metadata,
-                values,
-                tags,
-            }
-        })
-        .filter(|row| {
-            filters.iter().all(|filter| {
-                filter_matches(filter, state, &snapshot, &formulas, row, &mut warnings)
-            })
-        })
-        .collect();
-
     let mut sort_specs: Vec<(Option<Expr>, bool)> = Vec::new();
     if let Some(sort_value) = view.and_then(|view| view.get("sort")) {
         let items: Vec<&Yaml> = if let Some(sequence) = sort_value.as_sequence() {
@@ -1793,9 +1845,6 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
             }
         }
     }
-    rows = sorted_rows(rows, &sort_specs, &snapshot, &formulas, &mut warnings);
-    rows.truncate(limit);
-
     let group_spec = view.and_then(|view| view.get("groupBy")).and_then(|value| {
         if let Some(property) = value.as_str().filter(|property| !property.is_empty()) {
             return Some((compile_field(property, &mut warnings), false));
@@ -1809,13 +1858,98 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
             .is_some_and(|value| value.eq_ignore_ascii_case("DESC"));
         Some((compile_field(property, &mut warnings), descending))
     });
+
+    let simple =
+        filters.iter().all(FilterNode::is_true) && sort_specs.is_empty() && group_spec.is_none();
+    let mut rows: Vec<BaseRow> = Vec::new();
+    for (file_index, candidate) in index.files.iter().enumerate() {
+        if candidate.as_path() == path {
+            continue;
+        }
+        let stamp = snapshot
+            .stamps
+            .get(file_index)
+            .copied()
+            .unwrap_or(FileStamp {
+                len: 0,
+                modified: None,
+            });
+        let values = if let Some(Some(values)) = snapshot.frontmatter.get(file_index) {
+            values.clone()
+        } else if is_markdown(candidate) && !snapshot.ready {
+            cached_frontmatter_data(
+                candidate,
+                &state.frontmatter_cache,
+                stamp.len,
+                stamp.modified,
+            )
+            .1
+        } else {
+            empty_mapping()
+        };
+        let tags = snapshot
+            .file_tags
+            .get(file_index)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let relative = candidate
+            .strip_prefix(root)
+            .map(normalized_rel)
+            .unwrap_or_default();
+        let folder = candidate
+            .parent()
+            .and_then(|parent| parent.strip_prefix(root).ok())
+            .map(normalized_rel)
+            .unwrap_or_default();
+        let label = candidate
+            .file_stem()
+            .or_else(|| candidate.file_name())
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let row = BaseRow {
+            file_index,
+            path: candidate.clone(),
+            relative,
+            folder,
+            label,
+            target: if is_pdf(candidate) {
+                " target=\"_blank\" rel=\"noopener\""
+            } else {
+                ""
+            },
+            len: stamp.len,
+            modified: stamp.modified,
+            values,
+            tags,
+        };
+        if filters
+            .iter()
+            .all(|filter| filter_matches(filter, root, &snapshot, &formulas, &row, &mut warnings))
+        {
+            rows.push(row);
+            if simple && rows.len() >= limit {
+                break;
+            }
+        }
+    }
+    if !simple {
+        rows = sorted_rows(rows, &sort_specs, root, &snapshot, &formulas, &mut warnings);
+        rows.truncate(limit);
+    }
+
     let groups: Vec<(String, Vec<BaseRow>)> = if let Some((expression, descending)) = group_spec {
         let mut keyed: Vec<(Val, String, Vec<BaseRow>)> = Vec::new();
         for row in rows {
-            let value =
-                eval_expression_for_row(&expression, &row, &snapshot, &formulas, &mut warnings)
-                    .and_then(Result::ok)
-                    .unwrap_or(Val::Null);
+            let value = eval_expression_for_row(
+                &expression,
+                root,
+                &row,
+                &snapshot,
+                &formulas,
+                &mut warnings,
+            )
+            .and_then(Result::ok)
+            .unwrap_or(Val::Null);
             let label = if format_val(&value).is_empty() {
                 "No value".to_string()
             } else {
@@ -1882,24 +2016,23 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
         shown_count,
         if shown_count == 1 { "" } else { "s" }
     );
-    if !warnings.is_empty() {
-        body.push_str("<div class=\"base-warning\" role=\"status\">");
-        for warning in warnings.iter().take(8) {
-            let _ = write!(body, "<p>{}</p>", esc(warning));
-        }
-        body.push_str("</div>");
-    }
+    let mut results = String::new();
     if groups.is_empty() {
-        body.push_str("<p class=\"empty\">No files match this Base.</p>");
+        results.push_str("<p class=\"empty\">No files match this Base.</p>");
     } else {
         for (group, entries) in &groups {
             if !group.is_empty() {
-                let _ = write!(body, "<h2 class=\"base-group-title\">{}</h2>", esc(group));
+                let _ = write!(
+                    results,
+                    "<h2 class=\"base-group-title\">{}</h2>",
+                    esc(group)
+                );
             }
             if view_type.eq_ignore_ascii_case("list") {
-                body.push_str(&render_base_list(
+                results.push_str(&render_base_list(
                     entries,
                     &fields,
+                    root,
                     &snapshot,
                     &formulas,
                     &mut warnings,
@@ -1907,18 +2040,20 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
             } else if view_type.eq_ignore_ascii_case("cards")
                 || view_type.eq_ignore_ascii_case("kanban")
             {
-                body.push_str(&render_base_cards(
+                results.push_str(&render_base_cards(
                     entries,
                     &fields,
+                    root,
                     &snapshot,
                     &formulas,
                     &mut warnings,
                 ));
             } else {
-                body.push_str(&render_base_table(
+                results.push_str(&render_base_table(
                     entries,
                     &fields,
                     &base,
+                    root,
                     &snapshot,
                     &formulas,
                     &mut warnings,
@@ -1926,10 +2061,84 @@ pub(crate) fn render_base(state: &AppState, path: &Path, requested_view: Option<
             }
         }
     }
+    if !warnings.is_empty() {
+        body.push_str("<div class=\"base-warning\" role=\"status\">");
+        for warning in warnings.iter().take(8) {
+            let _ = write!(body, "<p>{}</p>", esc(warning));
+        }
+        body.push_str("</div>");
+    }
+    body.push_str(&results);
     format!(
         "<div class=\"layout\"><main><h1 class=\"note-title\">{}</h1><section class=\"base-view\">{}</section></main>{}</div>",
         esc(&title),
         body,
         toc_aside("")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basis_compare_values_is_a_strict_total_order() {
+        let values = vec![
+            Val::Null,
+            Val::Bool(false),
+            Val::Bool(true),
+            Val::Num(-1.0),
+            Val::Num(0.0),
+            Val::Num(2.0),
+            Val::Num(10.0),
+            Val::Num(f64::INFINITY),
+            Val::Num(f64::NAN),
+            Val::Str(String::new()),
+            Val::Str("2".into()),
+            Val::Str("10".into()),
+            Val::Str("a".into()),
+            Val::Str("A".into()),
+            Val::List(vec![]),
+            Val::List(vec![Val::Num(1.0)]),
+            Val::Map(BTreeMap::new()),
+            Val::Root(Root::File),
+            Val::Root(Root::Note),
+        ];
+        for value in &values {
+            assert_eq!(compare_values(value, value), std::cmp::Ordering::Equal);
+        }
+        for left in &values {
+            for right in &values {
+                assert_eq!(
+                    compare_values(left, right),
+                    compare_values(right, left).reverse(),
+                    "antisymmetry failed for {left:?} vs {right:?}"
+                );
+            }
+        }
+        for left in &values {
+            for mid in &values {
+                for right in &values {
+                    let first = compare_values(left, mid);
+                    let second = compare_values(mid, right);
+                    let direct = compare_values(left, right);
+                    if first == std::cmp::Ordering::Less && second == std::cmp::Ordering::Less {
+                        assert_eq!(
+                            direct,
+                            std::cmp::Ordering::Less,
+                            "transitivity failed: {left:?} < {mid:?} < {right:?}"
+                        );
+                    }
+                    if first == std::cmp::Ordering::Equal && second == std::cmp::Ordering::Equal {
+                        assert_eq!(direct, std::cmp::Ordering::Equal);
+                    }
+                }
+            }
+        }
+        let mut sorted = values.clone();
+        sorted.sort_by(compare_values);
+        for pair in sorted.windows(2) {
+            assert!(compare_values(&pair[0], &pair[1]) != std::cmp::Ordering::Greater);
+        }
+    }
 }
