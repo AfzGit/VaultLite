@@ -44,8 +44,17 @@ fn markdown_link_regex() -> &'static Regex {
 
 fn markdown_destination(raw: &str) -> String {
     let value = raw.trim();
-    if value.starts_with('<') && value.ends_with('>') && value.len() >= 2 {
-        return value[1..value.len() - 1].to_string();
+    if value.starts_with('<') {
+        if let Some(close) = value.find('>') {
+            let tail = value[close + 1..].trim_start();
+            if tail.is_empty()
+                || tail.starts_with('"')
+                || tail.starts_with('\'')
+                || tail.starts_with('(')
+            {
+                return value[1..close].to_string();
+            }
+        }
     }
     // Optional Markdown titles follow the destination after whitespace.
     // Ordinary spaces inside filenames remain part of the destination.
@@ -353,6 +362,7 @@ struct AppState {
     parsed_notes: Mutex<HashMap<PathBuf, ParsedNote>>,
     archive_jobs: Mutex<HashMap<String, Arc<Mutex<ArchiveJob>>>>,
     refresh_lock: Mutex<()>,
+    save_lock: Mutex<()>,
     revision: AtomicU64,
     config_json: RwLock<Arc<str>>,
     token: String,
@@ -420,7 +430,11 @@ fn cached_note(state: &AppState, path: &Path) -> io::Result<(Arc<str>, Arc<str>)
     let cache_limit = state.note_cache_limit;
     // Keep the most recently inserted rendered notes up to a configurable cap.
     // Oversized notes still render normally but do not displace useful cache entries.
-    if !has_embeds && cache_limit > 0 && html.len() <= cache_limit {
+    if !has_embeds
+        && cache_limit > 0
+        && html.len() <= cache_limit
+        && Arc::ptr_eq(&state.snapshot(), &snapshot)
+    {
         if let Ok(mut cache) = state.note_cache.lock() {
             if let Some(previous) = cache.entries.remove(path) {
                 cache.bytes = cache.bytes.saturating_sub(previous.html.len());
@@ -545,11 +559,17 @@ fn resolve_markdown_target(
         .next()
         .unwrap_or(target)
         .trim();
-    if path_part.is_empty() || path_part.to_ascii_lowercase().ends_with(".md") {
+    let lower = path_part.to_ascii_lowercase();
+    if path_part.is_empty() || lower.ends_with(".md") || lower.ends_with(".markdown") {
         return None;
     }
-    let with_extension = format!("{}.md", path_part);
-    resolve_file(root, from, &with_extension, index)
+    for extension in ["md", "markdown"] {
+        let with_extension = format!("{}.{}", path_part, extension);
+        if let Some(found) = resolve_file(root, from, &with_extension, index) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn resolve_embed_target(
@@ -665,9 +685,183 @@ fn index_of_path(root: &Path, index: &VaultIndex, path: &Path) -> Option<usize> 
         .copied()
 }
 
+fn fence_opening(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let spaces = trimmed.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &trimmed[spaces..];
+    let character = rest.chars().next()?;
+    if character != '`' && character != '~' {
+        return None;
+    }
+    let run = rest.chars().take_while(|value| *value == character).count();
+    if run < 3 {
+        return None;
+    }
+    if character == '`' && rest[run..].contains('`') {
+        return None;
+    }
+    Some((character, run))
+}
+
+fn fence_closing(line: &str, character: char, length: usize) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let spaces = trimmed.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 {
+        return false;
+    }
+    let rest = &trimmed[spaces..];
+    let run = rest.chars().take_while(|value| *value == character).count();
+    run >= length && rest[run..].trim().is_empty()
+}
+
+fn next_mask_token(
+    source: &str,
+    tokens: &[(String, String)],
+    sequence: u64,
+    counter: &mut u64,
+) -> String {
+    loop {
+        *counter += 1;
+        let token = format!("VLXCODE{:x}N{}X", sequence, *counter);
+        if !source.contains(&token) && !tokens.iter().any(|(existing, _)| existing == &token) {
+            return token;
+        }
+    }
+}
+
+/// Replace fenced and inline code spans with nonce placeholders so regex-based
+/// link rewriting and link indexing cannot see or modify code.
+fn mask_markdown_code(source: &str) -> (Cow<'_, str>, Vec<(String, String)>) {
+    if !source.contains('`') && !source.contains("~~~") {
+        return (Cow::Borrowed(source), Vec::new());
+    }
+    let sequence = EMBED_RENDER_SEQUENCE.fetch_add(1, Ordering::Relaxed) ^ 0xC0DE_5A17_0000_0000;
+    let mut counter = 0u64;
+    let mut segments: Vec<(bool, usize, usize)> = Vec::new();
+    let mut non_code_start = 0usize;
+    let mut fence: Option<(char, usize)> = None;
+    let mut fence_start = 0usize;
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        if let Some((character, length)) = fence {
+            if fence_closing(line, character, length) {
+                segments.push((true, fence_start, offset));
+                fence = None;
+                non_code_start = offset;
+            }
+            continue;
+        }
+        if let Some((character, length)) = fence_opening(line) {
+            if line_start > non_code_start {
+                segments.push((false, non_code_start, line_start));
+            }
+            fence = Some((character, length));
+            fence_start = line_start;
+        }
+    }
+    if fence.is_some() {
+        segments.push((true, fence_start, source.len()));
+    } else if non_code_start < source.len() {
+        segments.push((false, non_code_start, source.len()));
+    }
+
+    let mut output = String::with_capacity(source.len());
+    let mut tokens: Vec<(String, String)> = Vec::new();
+    for (is_code, start, end) in segments {
+        let segment = &source[start..end];
+        if is_code {
+            let token = next_mask_token(source, &tokens, sequence, &mut counter);
+            output.push_str(&token);
+            tokens.push((token, segment.to_string()));
+            continue;
+        }
+        let bytes = segment.as_bytes();
+        let mut index = 0usize;
+        let mut copied = 0usize;
+        while index < bytes.len() {
+            if bytes[index] != b'`' {
+                index += 1;
+                continue;
+            }
+            let mut run = 1usize;
+            while index + run < bytes.len() && bytes[index + run] == b'`' {
+                run += 1;
+            }
+            let mut cursor = index + run;
+            let mut close = None;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'`' {
+                    let mut other_run = 1usize;
+                    while cursor + other_run < bytes.len() && bytes[cursor + other_run] == b'`' {
+                        other_run += 1;
+                    }
+                    if other_run == run {
+                        close = Some(cursor + other_run);
+                        break;
+                    }
+                    cursor += other_run;
+                } else {
+                    cursor += 1;
+                }
+            }
+            if let Some(close) = close {
+                output.push_str(&segment[copied..index]);
+                let token = next_mask_token(source, &tokens, sequence, &mut counter);
+                output.push_str(&token);
+                tokens.push((token, segment[index..close].to_string()));
+                index = close;
+                copied = close;
+            } else {
+                index += run;
+            }
+        }
+        output.push_str(&segment[copied..]);
+    }
+    if tokens.is_empty() {
+        (Cow::Borrowed(source), Vec::new())
+    } else {
+        (Cow::Owned(output), tokens)
+    }
+}
+
+fn restore_markdown_code(text: String, tokens: &[(String, String)]) -> String {
+    if tokens.is_empty() {
+        return text;
+    }
+    let map: HashMap<&str, &str> = tokens
+        .iter()
+        .map(|(token, original)| (token.as_str(), original.as_str()))
+        .collect();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < text.len() {
+        if text[index..].starts_with("VLXCODE") {
+            if let Some(relative) = text[index + 7..].find('X') {
+                let end = index + 7 + relative + 1;
+                let candidate = &text[index..end];
+                if let Some(original) = map.get(candidate) {
+                    output.push_str(original);
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        let character = text[index..].chars().next().unwrap();
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
 fn parse_raw_links(source: &str) -> Vec<RawLink> {
+    let (masked, _) = mask_markdown_code(source);
     let mut links = Vec::new();
-    for captures in wikilink_regex().captures_iter(source) {
+    for captures in wikilink_regex().captures_iter(masked.as_ref()) {
         let raw = captures
             .get(1)
             .or_else(|| captures.get(2))
@@ -678,16 +872,23 @@ fn parse_raw_links(source: &str) -> Vec<RawLink> {
             links.push(RawLink::Wiki(target.to_string()));
         }
     }
-    for captures in markdown_link_regex().captures_iter(source) {
+    for captures in markdown_link_regex().captures_iter(masked.as_ref()) {
         let raw = captures.get(2).map(|m| m.as_str()).unwrap_or("");
         let target = markdown_destination(raw);
         if target.is_empty()
-            || target.starts_with("http://")
-            || target.starts_with("https://")
             || target.starts_with("mailto:")
             || target.starts_with("data:")
-            || target.starts_with('/')
             || target.starts_with('#')
+        {
+            continue;
+        }
+        if let Some((_, local_path)) = local_vault_route(&target) {
+            links.push(RawLink::Markdown(local_path));
+            continue;
+        }
+        if target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with('/')
         {
             continue;
         }
@@ -698,7 +899,7 @@ fn parse_raw_links(source: &str) -> Vec<RawLink> {
 
 fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> ParsedNote {
     let (_properties, body) = split_frontmatter(source);
-    let cleaned = preprocess_obsidian(source);
+    let cleaned = preprocess_obsidian(body);
     let title = stem_title(path);
     let relative = path
         .strip_prefix(root)
@@ -746,7 +947,9 @@ fn build_snapshot_links(
         for raw in &note.links {
             let target_path = match raw {
                 RawLink::Wiki(target) => resolve_wiki_target(root, relative_source, target, index),
-                RawLink::Markdown(target) => resolve_file(root, relative_source, target, index),
+                RawLink::Markdown(target) => {
+                    resolve_markdown_target(root, relative_source, target, index)
+                }
             };
             if let Some(target_path) = target_path {
                 if let Some(target_index) = index_of_path(root, index, &target_path) {
@@ -844,19 +1047,28 @@ fn json_string(value: &str) -> String {
     format!("\"{}\"", config::json_escape(value))
 }
 
-fn snippet_around(body: &str, lower: &str, match_byte: Option<usize>) -> String {
+fn snippet_around(body: &str, match_byte: Option<usize>) -> String {
     const BEFORE: usize = 48;
     const AFTER: usize = 160;
     if body.is_empty() {
         return String::new();
     }
     let match_char = match_byte.map(|byte| {
-        let byte = byte.min(lower.len());
-        let mut boundary = byte;
-        while boundary > 0 && !lower.is_char_boundary(boundary) {
-            boundary -= 1;
+        let mut lower_offset = 0usize;
+        let mut original_chars = 0usize;
+        for character in body.chars() {
+            if lower_offset >= byte {
+                break;
+            }
+            let next_offset =
+                lower_offset + character.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if byte < next_offset {
+                break;
+            }
+            lower_offset = next_offset;
+            original_chars += 1;
         }
-        lower[..boundary].chars().count()
+        original_chars
     });
     let body_len = body.chars().count();
     let start_char = match_char
@@ -962,7 +1174,7 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
             .map(normalized_rel)
             .unwrap_or_default();
         let title = stem_title(path);
-        let mut snippet = snippet_around(&entry.body, &entry.body_lower, earliest_body);
+        let mut snippet = snippet_around(&entry.body, earliest_body);
         if snippet.is_empty() {
             snippet = relative.clone();
         }
@@ -998,6 +1210,26 @@ fn parse_query_parameter(query: &str, wanted: &str) -> Option<String> {
     None
 }
 
+fn clear_note_cache(state: &AppState) {
+    if let Ok(mut cache) = state.note_cache.lock() {
+        cache.entries.clear();
+        cache.oldest.clear();
+        cache.bytes = 0;
+    }
+}
+
+fn clear_archive_jobs(state: &AppState) {
+    if let Ok(mut jobs) = state.archive_jobs.lock() {
+        let removed: Vec<_> = jobs.drain().map(|(_, job)| job).collect();
+        for job in removed {
+            if let Ok(mut progress) = job.lock() {
+                progress.cancel_requested = true;
+                let _ = fs::remove_file(&progress.path);
+            }
+        }
+    }
+}
+
 fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool {
     let _guard = state
         .refresh_lock
@@ -1013,11 +1245,7 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         // Rendered notes can contain resolved wikilinks/embeds whose targets
         // depend on the file set, so adding/removing files must invalidate the
         // note cache even when the cached note itself is unchanged.
-        if let Ok(mut cache) = state.note_cache.lock() {
-            cache.entries.clear();
-            cache.oldest.clear();
-            cache.bytes = 0;
-        }
+        clear_note_cache(state);
     }
     let index = if file_set_same {
         Arc::clone(&previous.index)
@@ -1073,6 +1301,11 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         .vault
         .write()
         .unwrap_or_else(|error| error.into_inner()) = snapshot;
+    if !file_set_same {
+        // Catch any render that started with the previous snapshot and
+        // inserted into the cache while the replacement was being built.
+        clear_note_cache(state);
+    }
     state.revision.store(revision, Ordering::Release);
     true
 }
@@ -1152,7 +1385,7 @@ fn spawn_vault_watcher(state: &Arc<AppState>) {
     let interval = env::var("VAULTLITE_WATCH_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|milliseconds| *milliseconds >= 100)
+        .map(|milliseconds| milliseconds.max(100))
         .unwrap_or(1000);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(interval));
@@ -1165,6 +1398,7 @@ fn spawn_vault_watcher(state: &Arc<AppState>) {
         if rebuild_snapshot(&state, true, false) {
             eprintln!("Vault changes detected; index updated");
         }
+        cleanup_archive_jobs(&state);
     });
 }
 
@@ -1197,6 +1431,7 @@ fn empty_app_state(
         parsed_notes: Mutex::new(HashMap::new()),
         archive_jobs: Mutex::new(HashMap::new()),
         refresh_lock: Mutex::new(()),
+        save_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
         config_json: RwLock::new(Arc::from(config_json)),
         token,
@@ -1443,7 +1678,7 @@ fn is_image(path: &Path) -> bool {
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
-        .map(|value| value.eq_ignore_ascii_case("md"))
+        .map(|value| value.eq_ignore_ascii_case("md") || value.eq_ignore_ascii_case("markdown"))
         .unwrap_or(false)
 }
 
@@ -1622,7 +1857,7 @@ fn embed_open_link(encoded: &str, title: &str, fragment: &str) -> String {
     format!(
         "<a class=\"markdown-embed-link\" href=\"/note/{}{}\" aria-label=\"Open {}\" title=\"Open {}\">{}</a>",
         encoded,
-        fragment,
+        esc(fragment),
         esc(title),
         esc(title),
         EMBED_OPEN_ICON
@@ -1642,8 +1877,39 @@ fn embed_notice(root: &Path, path: &Path, title: &str, message: &str) -> String 
     )
 }
 
+fn code_line_flags(body: &str) -> Vec<bool> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut flags = vec![false; lines.len()];
+    let mut fence: Option<(char, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((character, length)) = fence {
+            flags[index] = true;
+            if fence_closing(line, character, length) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((character, length)) = fence_opening(line) {
+            flags[index] = true;
+            fence = Some((character, length));
+            continue;
+        }
+        let content = line.trim_end_matches(['\r', '\n']);
+        let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+        if content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4 {
+            flags[index] = true;
+        }
+    }
+    flags
+}
+
 fn heading_line(line: &str) -> Option<(usize, &str)> {
-    let trimmed = line.trim_start();
+    let content = line.trim_end_matches(['\r', '\n']);
+    let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 || content[spaces..].starts_with('\t') {
+        return None;
+    }
+    let trimmed = &content[spaces..];
     let level = trimmed.bytes().take_while(|byte| *byte == b'#').count();
     if level == 0 || level > 6 {
         return None;
@@ -1672,18 +1938,24 @@ fn extract_heading_section<'a>(body: &'a str, heading: &str) -> Option<&'a str> 
         return Some(body);
     }
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let code_flags = code_line_flags(body);
     let mut headings = Vec::new();
     let mut offset = 0usize;
     let mut index = 0usize;
     while index < lines.len() {
         let line = lines[index];
+        if code_flags.get(index).copied().unwrap_or(false) {
+            offset += line.len();
+            index += 1;
+            continue;
+        }
         if let Some((level, text)) = heading_line(line) {
             headings.push(RawHeading {
                 start: offset,
                 level,
                 text,
             });
-        } else if index + 1 < lines.len() {
+        } else if index + 1 < lines.len() && !code_flags.get(index + 1).copied().unwrap_or(false) {
             let text = line.trim();
             let underline = lines[index + 1].trim();
             let setext_level = if !text.is_empty()
@@ -1761,30 +2033,24 @@ fn preprocess_obsidian(source: &str) -> Cow<'_, str> {
     for line in source.split_inclusive('\n') {
         let content = line.trim_end_matches(&['\r', '\n'][..]);
         let ending = &line[content.len()..];
-        let trimmed = content.trim_start();
-        let fence_run = |character: char| trimmed.chars().take_while(|c| *c == character).count();
-        let fence_info = if trimmed.starts_with("```") {
-            Some(('`', fence_run('`')))
-        } else if trimmed.starts_with("~~~") {
-            Some(('~', fence_run('~')))
-        } else {
-            None
-        };
-        if let Some((fence_char, fence_len)) = fence_info {
-            if let Some((open_char, open_len)) = in_fence {
-                if fence_char == open_char && fence_len >= open_len {
-                    in_fence = None;
-                }
-                output.push_str(line);
-                continue;
+        if let Some((open_char, open_len)) = in_fence {
+            if fence_closing(line, open_char, open_len) {
+                in_fence = None;
             }
-            in_fence = Some((fence_char, fence_len));
             output.push_str(line);
             continue;
         }
-        if in_fence.is_some() {
-            output.push_str(line);
-            continue;
+        if !in_comment {
+            let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+            if content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4 {
+                output.push_str(line);
+                continue;
+            }
+            if let Some((fence_char, fence_len)) = fence_opening(line) {
+                in_fence = Some((fence_char, fence_len));
+                output.push_str(line);
+                continue;
+            }
         }
 
         let chars: Vec<char> = content.chars().collect();
@@ -1911,10 +2177,21 @@ fn extract_block_section<'a>(body: &'a str, block_id: &str) -> Option<&'a str> {
     if id.is_empty() {
         return Some(body);
     }
+    if !id
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return None;
+    }
     let marker = format!("^{}", id);
+    let code_flags = code_line_flags(body);
     let mut block_start = 0usize;
     let mut line_start = 0usize;
-    for line in body.split_inclusive('\n') {
+    for (line_index, line) in body.split_inclusive('\n').enumerate() {
+        if code_flags.get(line_index).copied().unwrap_or(false) {
+            line_start += line.len();
+            continue;
+        }
         let raw = line.trim_end_matches(&['\r', '\n'][..]);
         if raw.trim().is_empty() {
             line_start += line.len();
@@ -1937,9 +2214,21 @@ fn extract_block_section<'a>(body: &'a str, block_id: &str) -> Option<&'a str> {
 }
 
 fn heading_anchor(fragment: &str) -> String {
-    let raw = fragment.trim();
+    let decoded = percent_decode_str(fragment.trim())
+        .decode_utf8()
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| fragment.trim().to_string());
+    let raw = decoded.trim();
     if let Some(block) = raw.strip_prefix('^') {
-        return format!("#^{}", block);
+        let block = block.trim();
+        if !block.is_empty()
+            && block
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            return format!("#^{}", block);
+        }
+        return format!("#{}", slug(block));
     }
     let last = raw.rsplit('#').next().unwrap_or(raw).trim();
     format!("#{}", slug(last))
@@ -2024,7 +2313,7 @@ fn embed_note(
         "<section class=\"note-embed\">{}<div class=\"note-embed-title\"><a href=\"/note/{}{}\">{}</a></div><div class=\"note-embed-body\">{}</div></section>",
         embed_open_link(&encoded, &display_title, &fragment),
         encoded,
-        fragment,
+        esc(&fragment),
         esc(&display_title),
         content
     )
@@ -2034,19 +2323,23 @@ fn embed_note(
 /// because their rendered HTML depends on other files. Image-only embeds do
 /// not reference changeable content, so they can still be cached.
 fn has_markdown_embed(root: &Path, index: &VaultIndex, relative_note: &Path, source: &str) -> bool {
-    if !source.contains("![[") {
+    let (_properties, body) = split_frontmatter(source);
+    if !body.contains("![[") {
         return false;
     }
-    let cleaned = preprocess_obsidian(source);
-    wikilink_regex().captures_iter(&cleaned).any(|captures| {
-        let Some(embedded) = captures.get(1) else {
-            return false;
-        };
-        let target = embedded.as_str().split('|').next().unwrap_or("").trim();
-        resolve_embed_target(root, relative_note, target, index)
-            .map(|path| is_markdown(&path))
-            .unwrap_or(false)
-    })
+    let cleaned = preprocess_obsidian(body);
+    let (masked, _) = mask_markdown_code(&cleaned);
+    wikilink_regex()
+        .captures_iter(masked.as_ref())
+        .any(|captures| {
+            let Some(embedded) = captures.get(1) else {
+                return false;
+            };
+            let target = embedded.as_str().split('|').next().unwrap_or("").trim();
+            resolve_embed_target(root, relative_note, target, index)
+                .map(|path| is_markdown(&path))
+                .unwrap_or(false)
+        })
 }
 
 fn rewrite_wikilinks<'a>(
@@ -2060,8 +2353,9 @@ fn rewrite_wikilinks<'a>(
     if !source.contains("[[") {
         return Cow::Borrowed(source);
     }
-    wikilink_regex()
-        .replace_all(source, |captures: &regex::Captures| {
+    let (masked, code_tokens) = mask_markdown_code(source);
+    let replaced = wikilink_regex()
+        .replace_all(masked.as_ref(), |captures: &regex::Captures| {
             let embedded = captures.get(1).is_some();
             let raw = captures
                 .get(1)
@@ -2170,12 +2464,7 @@ fn rewrite_wikilinks<'a>(
                 let Some(encoded) = relative_url(root, &path) else {
                     return format!("<span class=\"missing\">{}</span>", esc(target));
                 };
-                if path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .map(|value| value.eq_ignore_ascii_case("md"))
-                    .unwrap_or(false)
-                {
+                if is_markdown(&path) {
                     format!(
                         "[{}](/note/{}{})",
                         esc(&default_label),
@@ -2217,6 +2506,13 @@ fn rewrite_wikilinks<'a>(
                 )
             }
         })
+        .into_owned();
+    let restored = restore_markdown_code(replaced, &code_tokens);
+    if restored == source {
+        Cow::Borrowed(source)
+    } else {
+        Cow::Owned(restored)
+    }
 }
 
 fn local_vault_route(target: &str) -> Option<(String, String)> {
@@ -2229,12 +2525,42 @@ fn local_vault_route(target: &str) -> Option<(String, String)> {
         return None;
     };
     let slash = remainder.find('/')?;
-    let host = &remainder[..slash];
-    if !(host.starts_with("127.0.0.1:")
-        || host.starts_with("localhost:")
-        || host == "127.0.0.1"
-        || host == "localhost")
-    {
+    let authority = &remainder[..slash];
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let value = after.strip_prefix(':')?;
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(value)
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port {
+        let value = port.parse::<u16>().ok()?;
+        if value == 0 {
+            return None;
+        }
+    }
+    if !(host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1") {
         return None;
     }
     let route = &remainder[slash..];
@@ -2246,8 +2572,49 @@ fn local_vault_route(target: &str) -> Option<(String, String)> {
         return None;
     };
     let without_query = encoded.split('?').next().unwrap_or(encoded);
-    let (encoded_path, fragment) = without_query.split_once('#').unwrap_or((without_query, ""));
-    Some((kind.to_string(), format!("{}{}", encoded_path, fragment)))
+    let local_path = match without_query.split_once('#') {
+        Some((path, fragment)) => format!("{}#{}", path, fragment),
+        None => without_query.to_string(),
+    };
+    Some((kind.to_string(), local_path))
+}
+
+fn resolved_markdown_reference(
+    label: &str,
+    path: &Path,
+    target: &str,
+    encoded: &str,
+    allow_image: bool,
+) -> String {
+    if is_image(path) {
+        if allow_image {
+            return format!("![{}](/asset/{})", label, encoded);
+        }
+        return format!("[{}](/image/{})", label, encoded);
+    }
+    if is_markdown(path) {
+        return format!("[{}](/note/{}{})", label, encoded, link_fragment(target));
+    }
+    if is_base(path) {
+        return format!("[{}](/base/{})", label, encoded);
+    }
+    if is_canvas(path) {
+        return format!("[{}](/canvas/{})", label, encoded);
+    }
+    if is_pdf(path) {
+        return format!(
+            "<a href=\"/file/{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
+            encoded,
+            esc(&raw_target_fragment(target)),
+            esc(label)
+        );
+    }
+    format!(
+        "[{}](/file/{}{})",
+        label,
+        encoded,
+        raw_target_fragment(target)
+    )
 }
 
 fn rewrite_markdown_paths<'a>(
@@ -2259,8 +2626,9 @@ fn rewrite_markdown_paths<'a>(
     if !source.contains("![") && !source.contains("](") {
         return Cow::Borrowed(source);
     }
-    let with_images = if source.contains("![") {
-        markdown_image_regex().replace_all(source, |captures: &regex::Captures| {
+    let (masked, code_tokens) = mask_markdown_code(source);
+    let with_images = if masked.contains("![") {
+        markdown_image_regex().replace_all(masked.as_ref(), |captures: &regex::Captures| {
             let alt = captures.get(1).map(|value| value.as_str()).unwrap_or("");
             let raw_target = captures.get(2).map(|value| value.as_str()).unwrap_or("");
             let target = markdown_destination(raw_target);
@@ -2274,7 +2642,7 @@ fn rewrite_markdown_paths<'a>(
             if let Some((_kind, local_path)) = local_vault_route(&target) {
                 if let Some(path) = resolve_file(root, relative_note, &local_path, index) {
                     if let Some(encoded) = relative_url(root, &path) {
-                        return format!("![{}](/asset/{})", alt, encoded);
+                        return resolved_markdown_reference(alt, &path, &target, &encoded, true);
                     }
                 }
             }
@@ -2288,108 +2656,74 @@ fn rewrite_markdown_paths<'a>(
             }
             if let Some(path) = resolve_file(root, relative_note, &target, index) {
                 if let Some(encoded) = relative_url(root, &path) {
-                    return format!("![{}](/asset/{})", alt, encoded);
+                    return resolved_markdown_reference(alt, &path, &target, &encoded, true);
                 }
             }
             captures.get(0).unwrap().as_str().to_string()
         })
     } else {
-        Cow::Borrowed(source)
+        masked.clone()
     };
 
-    if !with_images.contains("](") {
-        return with_images;
-    }
-    let linked = markdown_link_regex().replace_all(&with_images, |captures: &regex::Captures| {
-        let label = captures.get(1).map(|value| value.as_str()).unwrap_or("");
-        let raw_target = captures.get(2).map(|value| value.as_str()).unwrap_or("");
-        let target = markdown_destination(raw_target);
-        if let Some((_kind, local_path)) = local_vault_route(&target) {
-            if let Some(path) = resolve_file(root, relative_note, &local_path, index) {
-                if let Some(encoded) = relative_url(root, &path) {
-                    let fragment = if is_pdf(&path) {
-                        raw_target_fragment(&local_path)
-                    } else {
-                        link_fragment(&local_path)
-                    };
-                    let route = format!("{}/", content_route(&path));
-                    let display = if label == target {
-                        path.file_stem()
-                            .or_else(|| path.file_name())
-                            .map(|value| value.to_string_lossy().to_string())
-                            .unwrap_or_else(|| label.to_string())
-                    } else {
-                        label.to_string()
-                    };
-                    if is_pdf(&path) {
-                        return format!(
-                            "<a href=\"/{}{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
-                            route,
-                            encoded,
-                            fragment,
-                            esc(&display)
+    let linked = if with_images.contains("](") {
+        markdown_link_regex().replace_all(with_images.as_ref(), |captures: &regex::Captures| {
+            let label = captures.get(1).map(|value| value.as_str()).unwrap_or("");
+            let raw_target = captures.get(2).map(|value| value.as_str()).unwrap_or("");
+            let target = markdown_destination(raw_target);
+            if let Some((_kind, local_path)) = local_vault_route(&target) {
+                if let Some(path) = resolve_file(root, relative_note, &local_path, index) {
+                    if let Some(encoded) = relative_url(root, &path) {
+                        let display = if label == target {
+                            path.file_stem()
+                                .or_else(|| path.file_name())
+                                .map(|value| value.to_string_lossy().to_string())
+                                .unwrap_or_else(|| label.to_string())
+                        } else {
+                            label.to_string()
+                        };
+                        return resolved_markdown_reference(
+                            &display,
+                            &path,
+                            &local_path,
+                            &encoded,
+                            false,
                         );
                     }
-                    return format!("[{}](/{}{}{})", esc(&display), route, encoded, fragment);
                 }
             }
-        }
-        if target.starts_with("http://")
-            || target.starts_with("https://")
-            || target.starts_with("mailto:")
-            || target.starts_with("data:")
-            || target.starts_with('/')
-            || target.starts_with('#')
-        {
-            return captures.get(0).unwrap().as_str().to_string();
-        }
-        if let Some(path) = resolve_markdown_target(root, relative_note, &target, index) {
-            if let Some(encoded) = relative_url(root, &path) {
-                let fragment = link_fragment(&target);
-                if is_markdown(&path) {
-                    return format!("[{}](/note/{}{})", label, encoded, fragment);
-                }
-                if is_base(&path) {
-                    return format!("[{}](/base/{})", label, encoded);
-                }
-                if is_canvas(&path) {
-                    return format!("[{}](/canvas/{})", label, encoded);
-                }
-                if is_image(&path) {
-                    return format!("[{}](/image/{})", label, encoded);
-                }
-                if is_pdf(&path) {
-                    return format!(
-                        "<a href=\"/file/{}{}\" target=\"_blank\" rel=\"noopener\">{}</a>",
-                        encoded,
-                        esc(&raw_target_fragment(&target)),
-                        esc(label)
-                    );
-                }
-                return format!("[{}](/file/{}{})", label, encoded, fragment);
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with("data:")
+                || target.starts_with('/')
+                || target.starts_with('#')
+            {
+                return captures.get(0).unwrap().as_str().to_string();
             }
-        }
-        captures.get(0).unwrap().as_str().to_string()
-    });
-    let unchanged = matches!(&with_images, Cow::Borrowed(_)) && matches!(&linked, Cow::Borrowed(_));
-    let linked = linked.into_owned();
-    if unchanged {
+            if let Some(path) = resolve_markdown_target(root, relative_note, &target, index) {
+                if let Some(encoded) = relative_url(root, &path) {
+                    return resolved_markdown_reference(label, &path, &target, &encoded, false);
+                }
+            }
+            captures.get(0).unwrap().as_str().to_string()
+        })
+    } else {
+        with_images
+    };
+    let restored = restore_markdown_code(linked.into_owned(), &code_tokens);
+    if restored == source {
         Cow::Borrowed(source)
     } else {
-        Cow::Owned(linked)
+        Cow::Owned(restored)
     }
 }
 
-fn split_frontmatter(source: &str) -> (String, &str) {
-    let normalized = source.trim_start_matches('\u{feff}');
+fn parse_frontmatter_source(normalized: &str) -> Option<(Vec<(String, String)>, &str)> {
     let mut lines = normalized.split_inclusive('\n');
-    let Some(first_line) = lines.next() else {
-        return (String::new(), source);
-    };
+    let first_line = lines.next()?;
     if first_line.trim() != "---" {
-        return (String::new(), source);
+        return None;
     }
-
     let mut properties = Vec::new();
     let mut body_start = first_line.len();
     let mut found_end = false;
@@ -2400,55 +2734,59 @@ fn split_frontmatter(source: &str) -> (String, &str) {
             found_end = true;
             break;
         }
-        properties.push(line.trim_end_matches(&['\r', '\n'][..]).to_string());
-    }
-    if !found_end {
-        return (String::new(), source);
-    }
-
-    let mut rendered = String::new();
-    let mut count = 0usize;
-    for line in properties {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || line
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.trim().is_empty()
+            || content.trim_start().starts_with('#')
+            || content
                 .chars()
                 .next()
                 .map(char::is_whitespace)
                 .unwrap_or(false)
-            || trimmed.starts_with('-')
+            || content.trim_start().starts_with('-')
         {
             continue;
         }
-        if let Some((key, value)) = trimmed.split_once(':') {
+        if let Some((key, value)) = content.trim().split_once(':') {
             let key = key.trim();
-            let value = value.trim().trim_matches(&['"', '\''][..]);
-            if key.is_empty() {
-                continue;
+            if !key.is_empty() {
+                properties.push((
+                    key.to_string(),
+                    value.trim().trim_matches(&['"', '\''][..]).to_string(),
+                ));
             }
-            count += 1;
-            let short_value: String = value.chars().take(500).collect();
-            rendered.push_str(&format!(
-                "<div class=\"property\"><dt>{}</dt><dd>{}</dd></div>",
-                esc(key),
-                esc(&short_value)
-            ));
         }
     }
-
-    let body = &normalized[body_start..];
-    if count == 0 {
-        (String::new(), body)
-    } else {
-        (
-            format!(
-                "<details class=\"properties\"><summary>Properties <span>{}</span></summary><dl>{}</dl></details>",
-                count, rendered
-            ),
-            body,
-        )
+    if !found_end {
+        return None;
     }
+    Some((properties, &normalized[body_start..]))
+}
+
+fn split_frontmatter(source: &str) -> (String, &str) {
+    let normalized = source.trim_start_matches('\u{feff}');
+    let Some((properties, body)) = parse_frontmatter_source(normalized) else {
+        return (String::new(), source);
+    };
+    if properties.is_empty() {
+        return (String::new(), body);
+    }
+    let mut rendered = String::new();
+    for (key, value) in &properties {
+        let short_value: String = value.chars().take(500).collect();
+        rendered.push_str(&format!(
+            "<div class=\"property\"><dt>{}</dt><dd>{}</dd></div>",
+            esc(key),
+            esc(&short_value)
+        ));
+    }
+    (
+        format!(
+            "<details class=\"properties\"><summary>Properties <span>{}</span></summary><dl>{}</dl></details>",
+            properties.len(),
+            rendered
+        ),
+        body,
+    )
 }
 
 fn slug(value: &str) -> String {
@@ -2466,6 +2804,44 @@ fn slug(value: &str) -> String {
     output.trim_end_matches('-').to_string()
 }
 
+fn decode_html_entities(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(position) = rest.find('&') {
+        output.push_str(&rest[..position]);
+        let after = &rest[position + 1..];
+        if let Some(semicolon) = after.find(';') {
+            let entity = &after[..semicolon];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some('\u{a0}'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(character) = decoded {
+                output.push(character);
+                rest = &after[semicolon + 1..];
+                continue;
+            }
+        }
+        output.push('&');
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
 fn markdown_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -2475,20 +2851,155 @@ fn markdown_options() -> Options {
     options
 }
 
-fn render_markdown_fragment(source: &str) -> String {
-    if !source.contains("[!") {
-        let parser = Parser::new_ext(source, markdown_options());
-        let mut rendered = String::with_capacity(source.len().saturating_add(source.len() / 3));
-        html::push_html(&mut rendered, parser);
+const MAX_CALLOUT_DEPTH: usize = 16;
+const MAX_CALLOUT_BYTES: usize = 4 * 1024 * 1024;
+
+struct CalloutBudget {
+    depth: usize,
+    bytes: usize,
+    token: u64,
+    nonce: u64,
+}
+
+fn render_plain_markdown(source: &str) -> String {
+    let parser = Parser::new_ext(source, markdown_options());
+    let mut rendered = String::with_capacity(source.len().saturating_add(source.len() / 3));
+    html::push_html(&mut rendered, parser);
+    rendered
+}
+
+fn blockquote_content(line: &str) -> Option<&str> {
+    let content = line.trim_end_matches(['\r', '\n']);
+    let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 || content[spaces..].starts_with('\t') {
+        return None;
+    }
+    let after = content[spaces..].strip_prefix('>')?;
+    Some(after.strip_prefix(' ').unwrap_or(after))
+}
+
+fn next_callout_token(
+    source: &str,
+    budget: &mut CalloutBudget,
+    existing: &[(String, String)],
+) -> String {
+    loop {
+        budget.token += 1;
+        let token = format!("VLXCALLOUT{:x}X{}X", budget.nonce, budget.token);
+        if !source.contains(&token) && !existing.iter().any(|(value, _)| value == &token) {
+            return token;
+        }
+    }
+}
+
+fn match_placeholder_at(text: &str, index: usize) -> Option<(&str, usize)> {
+    let rest = &text[index..];
+    let prefix_len = if rest.starts_with("VLXEMBED") {
+        8
+    } else if rest.starts_with("VLXCALLOUT") {
+        10
+    } else {
+        return None;
+    };
+    let after_prefix = index + prefix_len;
+    let first_x = after_prefix + text[after_prefix..].find('X')?;
+    if first_x == after_prefix {
+        return None;
+    }
+    let after_first = first_x + 1;
+    let second_rel = text[after_first..].find('X')?;
+    let second_x = after_first + second_rel;
+    if second_x == after_first
+        || !text[after_first..second_x]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((&text[index..second_x + 1], second_x + 1))
+}
+
+fn apply_placeholders(rendered: String, entries: Vec<(String, String)>) -> String {
+    if entries.is_empty() {
         return rendered;
     }
+    let map: HashMap<String, String> = entries.into_iter().collect();
+    let mut output = String::with_capacity(rendered.len());
+    let mut index = 0usize;
+    while index < rendered.len() {
+        if rendered[index..].starts_with("<p>") {
+            if let Some((token, end)) = match_placeholder_at(&rendered, index + 3) {
+                if rendered[end..].starts_with("</p>") {
+                    if let Some(html) = map.get(token) {
+                        output.push_str(html);
+                        index = end + 4;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some((token, end)) = match_placeholder_at(&rendered, index) {
+            if let Some(html) = map.get(token) {
+                output.push_str(html);
+                index = end;
+                continue;
+            }
+        }
+        let character = rendered[index..].chars().next().unwrap();
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn render_markdown_fragment(source: &str) -> String {
+    if !source.contains("[!") {
+        return render_plain_markdown(source);
+    }
+    let sequence = EMBED_RENDER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut budget = CalloutBudget {
+        depth: 0,
+        bytes: source.len(),
+        token: 0,
+        nonce: nanos.rotate_left(13) ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    };
+    render_markdown_fragment_scoped(source, &mut budget)
+}
+
+fn render_markdown_fragment_scoped(source: &str, budget: &mut CalloutBudget) -> String {
+    if !source.contains("[!")
+        || budget.depth >= MAX_CALLOUT_DEPTH
+        || budget.bytes > MAX_CALLOUT_BYTES
+    {
+        return render_plain_markdown(source);
+    }
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
-    let mut transformed = String::new();
+    let mut transformed = String::with_capacity(source.len() + 128);
+    let mut callouts: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
+    let mut fence: Option<(char, usize)> = None;
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        if !trimmed.starts_with('>') {
-            transformed.push_str(lines[i]);
+        let line = lines[i];
+        if let Some((character, length)) = fence {
+            transformed.push_str(line);
+            if fence_closing(line, character, length) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some((character, length)) = fence_opening(line) {
+            transformed.push_str(line);
+            fence = Some((character, length));
+            i += 1;
+            continue;
+        }
+        if blockquote_content(line).is_none() {
+            transformed.push_str(line);
             i += 1;
             continue;
         }
@@ -2496,16 +3007,10 @@ fn render_markdown_fragment(source: &str) -> String {
         let start = i;
         let mut quoted = Vec::new();
         while i < lines.len() {
-            let current = lines[i].trim_start();
-            if !current.starts_with('>') {
+            let Some(content) = blockquote_content(lines[i]) else {
                 break;
-            }
-            let content = current
-                .strip_prefix('>')
-                .unwrap_or("")
-                .strip_prefix(' ')
-                .unwrap_or_else(|| current.strip_prefix('>').unwrap_or(""));
-            quoted.push(content.trim_end_matches(&['\r', '\n'][..]));
+            };
+            quoted.push(content.trim_end_matches(['\r', '\n']));
             i += 1;
         }
 
@@ -2519,11 +3024,11 @@ fn render_markdown_fragment(source: &str) -> String {
                 return None;
             }
             let mut tail = rest[close + 1..].trim().to_string();
-            let fold = if let Some(v) = tail.strip_prefix('-') {
-                tail = v.trim().to_string();
+            let fold = if let Some(value) = tail.strip_prefix('-') {
+                tail = value.trim().to_string();
                 Some(false)
-            } else if let Some(v) = tail.strip_prefix('+') {
-                tail = v.trim().to_string();
+            } else if let Some(value) = tail.strip_prefix('+') {
+                tail = value.trim().to_string();
                 Some(true)
             } else {
                 None
@@ -2559,9 +3064,9 @@ fn render_markdown_fragment(source: &str) -> String {
                 let content = if let Some(rest) = current.strip_prefix('>') {
                     rest.strip_prefix(' ').unwrap_or(rest)
                 } else {
-                    raw_line
+                    raw_line.trim_end_matches(['\r', '\n'])
                 };
-                quoted.push(content.trim_end_matches(&['\r', '\n'][..]));
+                quoted.push(content);
                 i += 1;
             }
             let body_lines = quoted
@@ -2571,48 +3076,55 @@ fn render_markdown_fragment(source: &str) -> String {
                 .map(|(_, line)| *line)
                 .collect::<Vec<_>>();
             let body_source = body_lines.join("\n");
-            let body_html = render_markdown_fragment(&body_source);
-            let mut title_rendered = String::new();
-            html::push_html(
-                &mut title_rendered,
-                Parser::new_ext(&title, markdown_options()),
-            );
-            let title_rendered = title_rendered
-                .trim()
-                .strip_prefix("<p>")
-                .unwrap_or(title_rendered.trim())
-                .strip_suffix("</p>\n")
-                .or_else(|| {
-                    title_rendered
-                        .trim()
-                        .strip_prefix("<p>")
-                        .unwrap_or(title_rendered.trim())
-                        .strip_suffix("</p>")
-                })
-                .unwrap_or(title_rendered.trim())
-                .to_string();
+            let body_html = if budget.depth + 1 >= MAX_CALLOUT_DEPTH
+                || budget.bytes.saturating_add(body_source.len()) > MAX_CALLOUT_BYTES
+            {
+                render_plain_markdown(&body_source)
+            } else {
+                budget.depth += 1;
+                budget.bytes = budget.bytes.saturating_add(body_source.len());
+                let rendered = render_markdown_fragment_scoped(&body_source, budget);
+                budget.depth -= 1;
+                rendered
+            };
+            let title_rendered = render_plain_markdown(&title);
+            let trimmed = title_rendered.trim();
+            let trimmed = trimmed.strip_prefix("<p>").unwrap_or(trimmed);
+            let trimmed = trimmed.strip_suffix("</p>").unwrap_or(trimmed);
             let title_html = format!(
                 "<div class=\"callout-title\"><span class=\"callout-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#{}\"/></svg></span><span class=\"callout-label\">{}</span></div>",
                 callout_icon(&kind),
-                title_rendered
+                trimmed
             );
-            if let Some(open) = fold {
+            let html = if let Some(open) = fold {
                 let open_attr = if open { " open" } else { "" };
-                transformed.push_str(&format!("<details class=\"callout callout-{}\"{}>\n<summary>{}</summary>\n<div class=\"callout-content\">\n{}\n</div>\n</details>\n\n", esc(&kind), open_attr, title_html, body_html));
+                format!(
+                    "<details class=\"callout callout-{}\"{}>\n<summary>{}</summary>\n<div class=\"callout-content\">\n{}\n</div>\n</details>",
+                    esc(&kind),
+                    open_attr,
+                    title_html,
+                    body_html
+                )
             } else {
-                transformed.push_str(&format!("<div class=\"callout callout-{}\">\n{}\n<div class=\"callout-content\">\n{}\n</div>\n</div>\n\n", esc(&kind), title_html, body_html));
-            }
+                format!(
+                    "<div class=\"callout callout-{}\">\n{}\n<div class=\"callout-content\">\n{}\n</div>\n</div>",
+                    esc(&kind),
+                    title_html,
+                    body_html
+                )
+            };
+            let token = next_callout_token(source, budget, &callouts);
+            callouts.push((token.clone(), html));
+            transformed.push_str(&token);
+            transformed.push_str("\n\n");
         } else {
             for line in &lines[start..i] {
                 transformed.push_str(line);
             }
         }
     }
-
-    let parser = Parser::new_ext(&transformed, markdown_options());
-    let mut rendered = String::new();
-    html::push_html(&mut rendered, parser);
-    rendered
+    let rendered = render_plain_markdown(&transformed);
+    apply_placeholders(rendered, callouts)
 }
 
 /// Symbol identifiers from the inline SVG sprite in `assets/page.html`.
@@ -2659,17 +3171,8 @@ fn render_body(
     (rendered, embeds)
 }
 
-fn apply_embeds(mut rendered: String, embeds: Vec<(String, String)>) -> String {
-    for (token, html) in embeds {
-        let paragraph = format!("<p>{}</p>", token);
-        if rendered.contains(&paragraph) {
-            rendered = rendered.replace(&paragraph, &html);
-        } else {
-            // The token may sit inside a list item or another element.
-            rendered = rendered.replace(&token, &html);
-        }
-    }
-    rendered
+fn apply_embeds(rendered: String, embeds: Vec<(String, String)>) -> String {
+    apply_placeholders(rendered, embeds)
 }
 
 fn render_body_with_embeds(
@@ -2715,16 +3218,22 @@ fn render_note(
     }
     let mut headings = Vec::<TocHeading>::new();
     let mut slug_counts = std::collections::HashMap::<String, usize>::new();
+    let mut used_ids = HashSet::<String>::new();
     let with_ids = heading_pattern
         .replace_all(&rendered, |captures: &regex::Captures| {
-            let heading_text = tag_pattern.replace_all(&captures[2], "").to_string();
+            let heading_text = decode_html_entities(&tag_pattern.replace_all(&captures[2], ""));
             let base = slug(&heading_text);
             let count = slug_counts.entry(base.clone()).or_insert(0);
-            *count += 1;
-            let id = if *count == 1 {
-                base
-            } else {
-                format!("{}-{}", base, count)
+            let id = loop {
+                *count += 1;
+                let candidate = if *count == 1 {
+                    base.clone()
+                } else {
+                    format!("{}-{}", base, count)
+                };
+                if used_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
             };
             let level = captures[1].parse::<usize>().unwrap_or(1).clamp(1, 6);
             headings.push(TocHeading {
@@ -2762,7 +3271,10 @@ fn render_note(
 
     let backlink_route = url_path(&normalized_rel(relative_note));
     let mut output = String::with_capacity(with_ids.len() + toc.len() + 1400);
-    output.push_str("<div class=\"layout\"><main><h1 class=\"note-title\">");
+    output.push_str(&format!(
+        "<div class=\"layout\" data-note-path=\"{}\"><main><h1 class=\"note-title\">",
+        esc(&backlink_route)
+    ));
     output.push_str(&esc(title));
     output.push_str("</h1>");
     output.push_str(&properties);
@@ -2788,27 +3300,11 @@ fn frontmatter_properties(path: &Path) -> Vec<(String, String)> {
         return Vec::new();
     }
     let source = source.trim_start_matches('\u{feff}');
-    let mut lines = source.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return Vec::new();
+    if let Some((properties, _)) = parse_frontmatter_source(source) {
+        properties
+    } else {
+        Vec::new()
     }
-    let mut properties = Vec::new();
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            break;
-        }
-        if let Some((key, value)) = trimmed.split_once(':') {
-            properties.push((
-                key.trim().to_string(),
-                value
-                    .trim()
-                    .trim_matches(|ch| ch == '"' || ch == '\'')
-                    .to_string(),
-            ));
-        }
-    }
-    properties
 }
 
 fn cached_frontmatter(
@@ -3536,7 +4032,7 @@ fn content_type(path: &Path) -> &'static str {
         | "dockerfile" | "makefile" => "text/plain; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
         "tsv" => "text/tab-separated-values; charset=utf-8",
-        "md" => "text/markdown; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
         "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -3703,7 +4199,15 @@ fn send_file_with_disposition(
         );
         return;
     };
-    let total = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let metadata = file.metadata().ok();
+    let total = metadata
+        .as_ref()
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let etag = metadata
+        .as_ref()
+        .map(|metadata| format!("\"{}\"", file_etag(metadata)))
+        .unwrap_or_else(String::new);
     let mime = content_type(path);
     let range_header = request_header(&request, "range").map(str::to_string);
     let partial = range_header
@@ -3718,8 +4222,17 @@ fn send_file_with_disposition(
         };
         push("Content-Type", mime);
         push("X-Content-Type-Options", "nosniff");
-        push("Cache-Control", "public, max-age=3600");
+        push("Cache-Control", "no-cache");
         push("Accept-Ranges", "bytes");
+        if !etag.is_empty() {
+            push("ETag", &etag);
+        }
+        if mime.starts_with("text/html") || mime == "image/svg+xml" || mime == "application/xml" {
+            push(
+                "Content-Security-Policy",
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+            );
+        }
         if let Some(disposition) = &disposition {
             push("Content-Disposition", disposition);
         }
@@ -3750,6 +4263,66 @@ fn send_file_with_disposition(
         response = response.with_header(header);
     }
     let _ = request.respond(response);
+}
+
+fn valid_host_authority(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[close + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let Some(value) = after.strip_prefix(':') else {
+                return false;
+            };
+            Some(value)
+        };
+        (&rest[..close], port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return false;
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        if !port.parse::<u16>().is_ok_and(|value| value != 0) {
+            return false;
+        }
+    }
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok()
+}
+
+fn host_header_allowed(request: &tiny_http::Request) -> bool {
+    request_header(request, "host")
+        .map(valid_host_authority)
+        .unwrap_or(false)
+}
+
+fn api_origin_allowed(request: &tiny_http::Request) -> bool {
+    let Some(origin) = request_header(request, "origin") else {
+        return true;
+    };
+    let Some(host) = request_header(request, "host") else {
+        return false;
+    };
+    let origin = origin.trim();
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    !authority.contains('/')
+        && !authority.contains('@')
+        && authority.eq_ignore_ascii_case(host.trim())
 }
 
 fn api_authorized(request: &tiny_http::Request, state: &AppState) -> bool {
@@ -3799,13 +4372,25 @@ fn invalidate_note_caches(state: &AppState, path: &Path) {
     }
 }
 
-fn read_limited_body(request: &mut tiny_http::Request, limit: usize) -> Result<String, ()> {
-    let mut reader = request.as_reader().take((limit + 1) as u64);
-    let mut content = String::new();
-    reader
-        .read_to_string(&mut content)
-        .map(|_| content)
-        .map_err(|_| ())
+enum BodyReadError {
+    TooLarge,
+    Invalid,
+}
+
+fn read_limited_body(
+    request: &mut tiny_http::Request,
+    limit: usize,
+) -> Result<String, BodyReadError> {
+    let mut bytes = Vec::new();
+    request
+        .as_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BodyReadError::Invalid)?;
+    if bytes.len() > limit {
+        return Err(BodyReadError::TooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| BodyReadError::Invalid)
 }
 
 fn file_etag(metadata: &fs::Metadata) -> String {
@@ -3818,8 +4403,17 @@ fn file_etag(metadata: &fs::Metadata) -> String {
     format!("{:x}-{:x}", metadata.len(), modified)
 }
 
+fn content_etag(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:x}-{:x}", bytes.len(), hash)
+}
+
 fn etag_for_path(path: &Path) -> Option<String> {
-    fs::metadata(path).ok().map(|metadata| file_etag(&metadata))
+    fs::read(path).ok().map(|bytes| content_etag(&bytes))
 }
 
 fn request_header<'a>(request: &'a tiny_http::Request, wanted: &str) -> Option<&'a str> {
@@ -3857,11 +4451,7 @@ fn backup_note_to(directory: &Path, root: &Path, path: &Path, content: &[u8]) {
         .unwrap_or(0);
     let mut sequence = 0u64;
     let target = loop {
-        let name = if sequence == 0 {
-            format!("{stamp:020}-{safe_name}.md")
-        } else {
-            format!("{stamp:020}-{sequence:06}-{safe_name}.md")
-        };
+        let name = format!("{stamp:020}-{sequence:06}-{safe_name}.md");
         let candidate = directory.join(name);
         if !candidate.exists() {
             break candidate;
@@ -3906,47 +4496,31 @@ fn backup_note(root: &Path, path: &Path, content: &[u8]) {
 }
 
 fn write_note_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        fs::write(path, content.as_bytes())
-    }
-    #[cfg(not(windows))]
-    {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("Note has no parent directory"))?;
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("note");
-        let stamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let temporary = parent.join(format!(
-            ".{}.vaultlite-tmp-{}-{}",
-            file_name,
-            process::id(),
-            stamp
-        ));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&temporary)?;
-            file.write_all(content.as_bytes())?;
-            if env::var_os("VAULTLITE_FSYNC_SAVES").is_some() {
-                file.sync_all()?;
-            }
-            if let Ok(metadata) = fs::metadata(path) {
-                let _ = file.set_permissions(metadata.permissions());
-            }
-            drop(file);
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Note has no parent directory"))?;
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = parent.join(format!(".vaultlite-tmp-{}-{}", process::id(), stamp));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        if env::var_os("VAULTLITE_FSYNC_SAVES").is_some() {
+            file.sync_all()?;
         }
-        result
+        if let Ok(metadata) = fs::metadata(path) {
+            let _ = file.set_permissions(metadata.permissions());
+        }
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    result
 }
 
 const ARCHIVE_JOB_MAX_AGE: Duration = Duration::from_secs(3600);
@@ -3962,6 +4536,7 @@ struct ArchiveJob {
     archive_bytes: u64,
     error: Option<String>,
     created: SystemTime,
+    cancel_requested: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4074,6 +4649,23 @@ fn update_archive_job(job: &Arc<Mutex<ArchiveJob>>, update: impl FnOnce(&mut Arc
     }
 }
 
+fn archive_canceled(job: &Arc<Mutex<ArchiveJob>>) -> bool {
+    job.lock()
+        .map(|progress| progress.cancel_requested)
+        .unwrap_or(true)
+}
+
+fn create_archive_output(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn collect_archive_files(
     root: &Path,
     dir: &Path,
@@ -4083,11 +4675,17 @@ fn collect_archive_files(
     total_bytes: &mut u64,
     job: &Arc<Mutex<ArchiveJob>>,
 ) -> Result<(), String> {
+    if archive_canceled(job) {
+        return Err("Archive canceled".into());
+    }
     let read_dir =
         fs::read_dir(dir).map_err(|error| format!("Unable to read {}: {error}", dir.display()))?;
     let mut children: Vec<_> = read_dir.flatten().collect();
     children.sort_by_key(|entry| entry.file_name());
     for entry in children {
+        if archive_canceled(job) {
+            return Err("Archive canceled".into());
+        }
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -4261,8 +4859,11 @@ fn build_archive(
     if files_total > u16::MAX as u64 {
         return Err("Vault has too many files for the ZIP format (maximum 65535)".into());
     }
+    if archive_canceled(job) {
+        return Err("Archive canceled".into());
+    }
 
-    let file = fs::File::create(output_path)
+    let file = create_archive_output(output_path)
         .map_err(|error| format!("Unable to create archive file: {error}"))?;
     let mut writer = BufWriter::with_capacity(128 * 1024, file);
     let mut offset = 0u64;
@@ -4271,6 +4872,9 @@ fn build_archive(
     let mut written_bytes = 0u64;
 
     for (completed_index, entry) in entries.iter().enumerate() {
+        if archive_canceled(job) {
+            return Err("Archive canceled".into());
+        }
         if entry.size > u32::MAX as u64 {
             return Err(format!(
                 "File is too large for the ZIP format: {}",
@@ -4305,6 +4909,9 @@ fn build_archive(
         let mut size = 0u64;
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            if archive_canceled(job) {
+                return Err("Archive canceled".into());
+            }
             let count = source
                 .read(&mut buffer)
                 .map_err(|error| format!("Unable to read {}: {error}", entry.name))?;
@@ -4483,7 +5090,8 @@ fn cleanup_archive_jobs(state: &AppState) {
     }
     for job_id in expired {
         if let Some(job) = jobs.remove(&job_id) {
-            if let Ok(progress) = job.lock() {
+            if let Ok(mut progress) = job.lock() {
+                progress.cancel_requested = true;
                 let _ = fs::remove_file(&progress.path);
             }
         }
@@ -4506,7 +5114,16 @@ fn read_archive_job_request(request: &mut tiny_http::Request) -> Option<String> 
 fn start_archive_job(mut request: tiny_http::Request, state: &Arc<AppState>) {
     let body = match read_limited_body(&mut request, 64 * 1024) {
         Ok(body) => body,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
+            send_text(
+                request,
+                413,
+                "Archive request is too large".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+        Err(BodyReadError::Invalid) => {
             send_text(
                 request,
                 400,
@@ -4555,6 +5172,7 @@ fn start_archive_job(mut request: tiny_http::Request, state: &Arc<AppState>) {
         archive_bytes: 0,
         error: None,
         created: SystemTime::now(),
+        cancel_requested: false,
     }));
     if let Ok(mut jobs) = state.archive_jobs.lock() {
         jobs.insert(job_id.clone(), Arc::clone(&job));
@@ -4565,7 +5183,11 @@ fn start_archive_job(mut request: tiny_http::Request, state: &Arc<AppState>) {
         if let Err(error) = build_archive(&root, &filter, &output_path, &job) {
             let _ = fs::remove_file(&output_path);
             update_archive_job(&job, |progress| {
-                progress.stage = "error".into();
+                progress.stage = if progress.cancel_requested {
+                    "canceled".into()
+                } else {
+                    "error".into()
+                };
                 progress.error = Some(error);
             });
         }
@@ -4621,21 +5243,12 @@ fn archive_status_request(mut request: tiny_http::Request, state: &Arc<AppState>
     send_text(request, 200, body, "application/json; charset=utf-8");
 }
 
-fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
-    let Some(job_id) = read_archive_job_request(&mut request) else {
-        send_text(
-            request,
-            400,
-            "Invalid archive job".into(),
-            "text/plain; charset=utf-8",
-        );
-        return;
-    };
+fn send_archive_job(request: tiny_http::Request, state: &Arc<AppState>, job_id: &str) {
     let job = state
         .archive_jobs
         .lock()
         .ok()
-        .and_then(|jobs| jobs.get(&job_id).cloned());
+        .and_then(|jobs| jobs.get(job_id).cloned());
     let Some(job) = job else {
         send_text(
             request,
@@ -4645,8 +5258,12 @@ fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppStat
         );
         return;
     };
-    let (path, ready) = match job.lock() {
-        Ok(progress) => (progress.path.clone(), progress.stage == "ready"),
+    let (path, ready, filename) = match job.lock() {
+        Ok(progress) => (
+            progress.path.clone(),
+            progress.stage == "ready",
+            progress.filename.clone(),
+        ),
         Err(_) => {
             send_text(
                 request,
@@ -4675,13 +5292,11 @@ fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppStat
         );
         return;
     };
+    let disposition = attachment_disposition(Path::new(&filename));
     let mut response = Response::from_file(file);
     for (name, value) in [
         ("Content-Type", "application/zip"),
-        (
-            "Content-Disposition",
-            "attachment; filename=\"vault-archive.zip\"",
-        ),
+        ("Content-Disposition", disposition.as_str()),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
     ] {
@@ -4691,9 +5306,58 @@ fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppStat
     }
     let _ = request.respond(response);
     if let Ok(mut jobs) = state.archive_jobs.lock() {
-        jobs.remove(&job_id);
+        jobs.remove(job_id);
     }
     let _ = fs::remove_file(&path);
+}
+
+fn archive_download_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let Some(job_id) = read_archive_job_request(&mut request) else {
+        send_text(
+            request,
+            400,
+            "Invalid archive job".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    send_archive_job(request, state, &job_id);
+}
+
+fn archive_cancel_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let Some(job_id) = read_archive_job_request(&mut request) else {
+        send_text(
+            request,
+            400,
+            "Invalid archive job".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    let job = state
+        .archive_jobs
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.remove(&job_id));
+    let Some(job) = job else {
+        send_text(
+            request,
+            404,
+            "Archive job not found".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    };
+    if let Ok(mut progress) = job.lock() {
+        progress.cancel_requested = true;
+        let _ = fs::remove_file(&progress.path);
+    }
+    send_text(
+        request,
+        200,
+        "{\"ok\":true}".into(),
+        "application/json; charset=utf-8",
+    );
 }
 
 /// Result of saving an edited note, separated from HTTP handling for tests.
@@ -4711,6 +5375,10 @@ fn save_note_file(
     base_etag: Option<&str>,
     force: bool,
 ) -> SaveOutcome {
+    let _save_guard = state
+        .save_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if content.len() > MAX_EDIT_BYTES {
         return SaveOutcome::IoError;
     }
@@ -4741,7 +5409,7 @@ fn save_note_file(
     invalidate_note_caches(state, path);
     refresh_after_save(state, path);
     SaveOutcome::Saved {
-        etag: etag_for_path(path).unwrap_or_default(),
+        etag: content_etag(content.as_bytes()),
     }
 }
 
@@ -4766,7 +5434,16 @@ fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, enc
     };
     let content = match read_limited_body(&mut request, MAX_EDIT_BYTES) {
         Ok(content) => content,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
+            send_text(
+                request,
+                413,
+                "Note is too large to save".into(),
+                "text/plain; charset=utf-8",
+            );
+            return;
+        }
+        Err(BodyReadError::Invalid) => {
             send_text(
                 request,
                 400,
@@ -4776,15 +5453,6 @@ fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, enc
             return;
         }
     };
-    if content.len() > MAX_EDIT_BYTES {
-        send_text(
-            request,
-            413,
-            "Note is too large to save".into(),
-            "text/plain; charset=utf-8",
-        );
-        return;
-    }
     let base_etag = request_header(&request, "x-vaultlite-if-match").map(str::to_string);
     let force = request_header(&request, "x-vaultlite-force")
         .map(|value| value.trim() == "1")
@@ -4819,7 +5487,16 @@ fn save_note_content(mut request: tiny_http::Request, state: &Arc<AppState>, enc
 fn update_commands_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
     let body = match read_limited_body(&mut request, 128 * 1024) {
         Ok(body) => body,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
+            send_text(
+                request,
+                413,
+                "{\"ok\":false,\"error\":\"Shortcut request is too large\"}".into(),
+                "application/json; charset=utf-8",
+            );
+            return;
+        }
+        Err(BodyReadError::Invalid) => {
             send_text(
                 request,
                 400,
@@ -4920,6 +5597,15 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         );
         return;
     }
+    if !api_origin_allowed(&request) {
+        send_text(
+            request,
+            403,
+            "Cross-origin request denied".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
     let from_loopback = request
         .remote_addr()
         .map(|address| address.ip().is_loopback())
@@ -4951,6 +5637,7 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         "/api/commands" => update_commands_request(request, state),
         "/api/archive/status" => archive_status_request(request, state),
         "/api/archive/download" => archive_download_request(request, state),
+        "/api/archive/cancel" => archive_cancel_request(request, state),
         "/api/open-config-folder" => {
             let folder = config::config_dir();
             let result = fs::create_dir_all(&folder).and_then(|_| open_folder(&folder));
@@ -4964,7 +5651,10 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
                 Err(error) => send_text(
                     request,
                     500,
-                    format!("{{\"ok\":false,\"error\":\"{}\"}}", esc(&error.to_string())),
+                    format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        json_string(&error.to_string())
+                    ),
                     "application/json; charset=utf-8",
                 ),
             }
@@ -4976,6 +5666,7 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
                 "{\"ok\":true}".into(),
                 "application/json; charset=utf-8",
             );
+            clear_archive_jobs(state);
             // Let the response reach the browser before the process exits.
             thread::spawn(|| {
                 thread::sleep(Duration::from_millis(150));
@@ -5086,6 +5777,10 @@ fn send_image_page(request: tiny_http::Request, state: &AppState, path: &Path) {
 }
 
 fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
+    if !host_header_allowed(&request) {
+        send_error(request, 403, "Invalid Host header");
+        return;
+    }
     let raw_url = request.url().to_string();
     let (url, query) = raw_url
         .split_once('?')
@@ -5294,6 +5989,29 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
         return;
     }
 
+    if let Some(job_id) = url.strip_prefix("/archive-download/") {
+        let from_loopback = request
+            .remote_addr()
+            .map(|address| address.ip().is_loopback())
+            .unwrap_or(false);
+        if !from_loopback {
+            send_error(request, 403, "Local access only");
+            return;
+        }
+        let job_id = job_id.trim();
+        if job_id.is_empty()
+            || job_id.len() > 128
+            || !job_id
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            send_not_found(request);
+            return;
+        }
+        send_archive_job(request, state, job_id);
+        return;
+    }
+
     if let Some(encoded_path) = url.strip_prefix("/media/") {
         let Some(path) = safe_join(&state.root, encoded_path).filter(|path| path.is_file()) else {
             send_not_found(request);
@@ -5488,10 +6206,42 @@ fn bind_local_server(port: u16, allow_lan: bool) -> Result<(Server, u16, Option<
     Ok((server, address.port(), lan_ip))
 }
 
+fn vault_relative_markdown(root: &Path, path: &Path) -> Option<PathBuf> {
+    let canonical_root = root.canonicalize().ok()?;
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&canonical_root) || !canonical.is_file() || !is_markdown(&canonical) {
+        return None;
+    }
+    canonical
+        .strip_prefix(&canonical_root)
+        .ok()
+        .map(PathBuf::from)
+}
+
+fn validate_index_arg(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Index note path is empty".into());
+    }
+    let relative = Path::new(trimmed);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Homepage must be a path inside the selected vault".into());
+    }
+    vault_relative_markdown(root, &root.join(relative))
+        .ok_or_else(|| format!("Homepage note not found or not Markdown: {trimmed}"))
+}
+
 fn run_cli() {
     let mut arguments = env::args().skip(1);
     let mut vault = PathBuf::from(".");
-    let mut index: Option<PathBuf> = None;
+    let mut index_arg: Option<String> = None;
     let mut port = 0u16;
     let mut allow_lan = false;
     let mut open_browser = env::var_os("VAULTLITE_NO_OPEN").is_none();
@@ -5505,12 +6255,18 @@ fn run_cli() {
             }
             "--index" | "-i" => {
                 if let Some(value) = arguments.next() {
-                    index = Some(PathBuf::from(value));
+                    index_arg = Some(value);
                 }
             }
             "--port" | "-p" => {
                 if let Some(value) = arguments.next() {
-                    port = value.parse().unwrap_or(0);
+                    match parse_port(&value) {
+                        Ok(value) => port = value,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            process::exit(2);
+                        }
+                    }
                 }
             }
             "--lan" => allow_lan = true,
@@ -5539,12 +6295,16 @@ fn run_cli() {
         eprintln!("Vault path is not a directory");
         process::exit(1);
     }
-    if let Some(index_path) = &index {
-        if !root.join(index_path).is_file() {
-            eprintln!("Index note not found: {}", index_path.display());
-            process::exit(1);
-        }
-    }
+    let index = match index_arg.as_deref() {
+        Some(value) => match validate_index_arg(&root, value) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        },
+        None => None,
+    };
 
     let state = build_app_state(root.clone(), index);
     eprintln!("Indexed {} vault files", state.snapshot().index.files.len());
@@ -5570,9 +6330,29 @@ fn run_cli() {
         open_default_browser(&url);
     }
 
-    for request in server.incoming_requests() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<tiny_http::Request>(128);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let worker_count = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(4, 32))
+        .unwrap_or(8);
+    for _ in 0..worker_count {
+        let receiver = Arc::clone(&receiver);
         let state = Arc::clone(&state);
-        thread::spawn(move || respond(request, &state));
+        thread::spawn(move || loop {
+            let request = {
+                let guard = receiver.lock().unwrap_or_else(|error| error.into_inner());
+                guard.recv()
+            };
+            let Ok(request) = request else {
+                break;
+            };
+            respond(request, &state);
+        });
+    }
+    for request in server.incoming_requests() {
+        if sender.send(request).is_err() {
+            break;
+        }
     }
 }
 
@@ -5617,22 +6397,8 @@ fn start_server_for_vault(
     if !root.is_dir() {
         return Err("Selected path is not a folder".into());
     }
-    let index = if let Some(value) = index_page.filter(|v| !v.trim().is_empty()) {
-        let relative = PathBuf::from(value.trim());
-        if relative.is_absolute()
-            || relative.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err("Homepage must be a path inside the selected vault".into());
-        }
-        if !root.join(&relative).is_file() {
-            return Err(format!("Homepage note not found: {}", relative.display()));
-        }
-        Some(relative)
+    let index = if let Some(value) = index_page.filter(|value| !value.trim().is_empty()) {
+        Some(validate_index_arg(&root, value)?)
     } else {
         None
     };
@@ -5880,17 +6646,29 @@ fn start_server_process(
     });
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut lan_grace_deadline: Option<Instant> = None;
     let mut url: Option<String> = None;
     let mut lan_url: Option<String> = None;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        match receiver.recv_timeout(remaining) {
+        let wait = match lan_grace_deadline {
+            Some(grace) => remaining.min(grace.saturating_duration_since(now)),
+            None => remaining,
+        };
+        if wait.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(wait) {
             Ok(line) => {
                 if let Some(found) = extract_url_after(&line, "VaultLite serving") {
                     url = Some(found);
+                    if allow_lan && lan_url.is_none() {
+                        lan_grace_deadline = Some(Instant::now() + Duration::from_millis(250));
+                    }
                 } else if let Some(found) = extract_url_after(&line, "LAN link") {
                     lan_url = Some(found);
                 }
@@ -6003,12 +6781,15 @@ impl VaultLiteDesktop {
             Some((&["*.md", "*.markdown"], "Markdown files")),
         ) {
             let path = PathBuf::from(selected);
-            let value = self
-                .vault
-                .as_ref()
-                .and_then(|v| path.strip_prefix(v).ok())
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let Some(vault) = self.vault.as_ref() else {
+                self.status = "Select a vault before choosing a homepage.".into();
+                return;
+            };
+            let Some(relative) = vault_relative_markdown(vault, &path) else {
+                self.status = "Homepage must be a Markdown note inside the selected vault.".into();
+                return;
+            };
+            let value = normalized_rel(&relative);
             self.homepage = value.clone();
             self.preferences.remember_homepage(value);
             self.status = "Homepage selected.".into();
@@ -6974,6 +7755,7 @@ mod page_tests {
                 archive_bytes: 0,
                 error: None,
                 created: SystemTime::now(),
+                cancel_requested: false,
             }));
             build_archive(&root, &filter, &output, &job).unwrap();
             let bytes = fs::read(&output).unwrap();

@@ -8,8 +8,13 @@ def versionMatch = (cargoText =~ /(?m)^version\s*=\s*"([^"]+)"/)
 def appVersion = versionMatch.find() ? versionMatch.group(1) : '0.0.0'
 def appVersionCore = appVersion.tokenize('-')[0]
 def versionParts = appVersionCore.tokenize('.')
+def versionChannel = 99
+if (appVersion.contains('-')) {
+    def preMatch = (appVersion =~ /-(\d+)$/)
+    versionChannel = preMatch.find() ? Math.min(98, preMatch.group(1).toInteger()) : 1
+}
 def appVersionCode = versionParts.size() >= 3
-    ? versionParts[0].toInteger() * 10000 + versionParts[1].toInteger() * 100 + versionParts[2].toInteger()
+    ? versionParts[0].toInteger() * 10000000 + versionParts[1].toInteger() * 100000 + versionParts[2].toInteger() * 100 + versionChannel
     : 1
 
 def releaseStoreFile = System.getenv('VAULTLITE_KEYSTORE_FILE')

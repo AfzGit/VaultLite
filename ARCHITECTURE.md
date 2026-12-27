@@ -52,10 +52,12 @@ VaultLite is a single Rust binary crate: a native launcher and local HTTP server
 | `/revision` | JSON `{revision, ready}` for live refresh polling. |
 | `/raw/<path>` | Raw Markdown with `ETag` (used by Copy note and edit mode). |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML (`202` while indexing). |
+| `/archive-download/<job_id>` | Loopback-only one-time archive download for Android/system-browser handoff. |
 | `/api/note/<path>` | Save existing Markdown (ETag/`If-Match` conflict checks, atomic write, backup, snapshot refresh). |
 | `/api/archive` | Start background ZIP archive job. |
 | `/api/archive/status` | Poll archive stage/progress (`scanning`/`archiving`/`finalizing`/`ready`/`error`). |
 | `/api/archive/download` | Stream completed ZIP and remove the job/temp file. |
+| `/api/archive/cancel` | Cancel an archive job and remove its temp file. |
 | `/api/commands` | Validate and save shortcut bindings to `commands.conf`, return fresh config JSON. |
 | `/api/open-config-folder` | Open the config directory in the OS file manager. |
 | `/api/quit` | Respond, then exit the server process. |
@@ -64,11 +66,11 @@ All vault paths pass through `safe_join`: decode percent escapes, reject absolut
 
 ### API safety
 
-Every `/api/*` route is POST-only, accepts only loopback remote addresses, and requires the per-session `X-VaultLite-Token` matching `session_token()`. Note saves enforce an existing Markdown path inside the vault, `MAX_EDIT_BYTES`, optional ETag match, and `X-VaultLite-Force: 1` override. Archive jobs stay in memory with process-unique temp zip files and expire after one hour.
+Every `/api/*` route is POST-only, accepts only loopback remote addresses, requires the per-session `X-VaultLite-Token` matching `session_token()`, rejects cross-origin `Origin` headers, and every request requires a valid `Host` header (loopback name or IP literal) to block DNS rebinding. Note saves enforce an existing Markdown path inside the vault, `MAX_EDIT_BYTES`, optional ETag match, and `X-VaultLite-Force: 1` override; saves are serialized in-process. Archive jobs stay in memory with process-unique `0600` temp ZIP files, stop cooperatively on cancel, and are removed on download/cancel/one-hour expiry.
 
 ### Archive writer
 
-`ArchiveFilter` presets: `notes` (`.md`/`.markdown`, hidden skipped), `media` (non-note files with non-empty extensions, hidden skipped), `whole` (all non-symlink files including dotfiles), `custom` (case-insensitive include/exclude extension sets; empty include means all files including dotfiles; excludes win). The writer emits stored ZIP entries with CRC32, data descriptors, UTF-8 name flag, central directory and EOCD, rejecting archives over 4 GiB or 65,535 files.
+`ArchiveFilter` presets: `notes` (`.md`/`.markdown`, hidden skipped), `media` (non-note files with non-empty extensions, hidden skipped), `whole` (all non-symlink files including dotfiles), `custom` (case-insensitive include/exclude extension sets; empty include means all files including dotfiles; excludes win). The writer emits stored ZIP entries with CRC32, data descriptors, UTF-8 name flag, central directory and EOCD, rejecting archives over 4 GiB or 65,535 files. Markdown rendering treats `.md` and `.markdown` files alike, masks code spans/fences from link rewriting, decodes heading entities for slugs, bounds callout recursion, and substitutes callout/embed HTML after Markdown parsing.
 
 ## Vault snapshots, caches, and search
 
@@ -121,6 +123,7 @@ Releases use semantic tags `vX.Y.Z`. `scripts/prepare-release.mjs <version>` ato
 | Search | Ranking, Unicode case folding, snippet boundaries, top-60 truncation and escaping hold; incremental save refresh equals a full rebuild. | `property_search_ranking_casefold_snippets_and_limits_hold`, `property_snapshot_and_save_refresh_match_full_rebuild`, `content_search_matches_case_insensitive_unicode_and_snippets` |
 | Caches | File-set changes invalidate rendered notes; caches stay within configured byte limits; stamp changes reload entries. | `property_note_and_frontmatter_caches_invalidate_and_stay_bounded`, `vault_refresh_updates_links_search_and_revision` |
 | Files/API | Range requests stay in bounds; download headers contain no raw CR/LF/quotes; archive ZIPs and filters round-trip; preferences/ports/backups/atomic writes are safe; all API routes reject non-POST/missing tokens. | `property_range_parser_and_disposition_headers_are_safe`, `property_archive_filters_and_stored_zip_round_trip`, `property_preferences_ports_backups_and_atomic_writes`, `property_shortcuts_and_template_round_trip`, `property_api_routes_reject_non_post_and_missing_tokens`, `http_routes_serve_search_refresh_and_protect_editing_api` |
+| Hardening | Code spans/fences stay literal; headings/fragments/entities stay consistent; `.markdown` links work; callout nesting is bounded; snippets, host validation, archive cancellation, and host/origin checks hold. | `property_markdown_code_masking_headings_and_fragments_hold`, `property_markdown_extension_links_and_frontmatter_hold`, `property_callouts_ignore_code_and_bound_recursion`, `property_snippets_host_validation_and_archive_cancel_are_safe`, `property_http_host_origin_and_archive_get_routes` |
 
 ## Remaining manual constraints
 

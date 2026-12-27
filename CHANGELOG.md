@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Security and hardening audit fixes:** validate `Host` (and `Origin` for API calls) to block DNS rebinding; escape block-reference embed fragments; sandbox active HTML/SVG responses; add private `0600` archive temp files with cancel/expiry cleanup; reject `javascript:`/`data:` canvas links; guard archive downloads through a loopback one-time route for Android; enforce safe homepage paths and cross-platform atomic saves; add serialized note saves and content-hash ETags.
+- **Markdown and search fixes:** preserve code spans/fences during link rewriting and indexing; keep `.markdown` notes supported; fix code-fenced callouts and bound callout recursion; decode heading entities and percent-encoded fragments; make heading IDs globally unique; fix angle-bracket destinations, localhost routes, extensionless image/link handling, frontmatter parsing, and Unicode search snippets.
+- **Frontend and platform fixes:** prevent typing during save from being discarded; fix popstate double prompts, malformed hash handling, stale/mobile drawer and search states, macOS Option shortcuts, shortcut validation/duplicates/quote round-trips, canvas resize padding, graph hover/zoom controls, Android 10 storage permissions, and Android archive downloads.
+- **Tooling and test fixes:** install Clippy with the pinned toolchain; make Android NDK detection portable to macOS; fix prerelease release comparison and release README verification; check all invariant-table tests; pin browser-test dependency resolution; harden browser/property tests for Windows, macOS, launch failures, listener identity, stale binaries, and range rejection.
+
 ## [1.1.2] - 2026-12-27
 
 - **Agent-facing audit and executable safeguards:** shrink `AGENTS.md` (~62%) and `ARCHITECTURE.md` (~61%) by moving checklists and policies into `scripts/check.sh`, `scripts/verify-docs.mjs` (command IDs, env vars, routes, invariant test names, toolchain pins, workflow constraints, context budgets), `tests/browser.mjs` (stale-binary and listener-leak guards), and `src/property_tests.rs`; add `docs/agent-context-audit.md` and point README command tables at their command IDs.

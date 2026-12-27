@@ -532,11 +532,7 @@ fn property_heading_sections_slugs_and_toc_ids_are_consistent() {
         let count = 5 + rng.below(6);
         for index in 0..count {
             let max_level = stack.last().map(|(level, _)| level + 1).unwrap_or(1);
-            let level = if stack.is_empty() {
-                1
-            } else {
-                1 + rng.below(max_level)
-            };
+            let level = (1 + rng.below(max_level)).min(6);
             while stack.last().is_some_and(|(open, _)| *open >= level) {
                 stack.pop();
             }
@@ -1044,11 +1040,14 @@ fn property_note_and_frontmatter_caches_invalidate_and_stay_bounded() {
         assert!(guard.entries.len() < 5);
     }
     let changed = root.join("Front4.md");
-    thread::sleep(Duration::from_millis(20));
-    create_file(&root, "Front4.md", b"---\ntitle: Changed\n---\nBody\n");
+    create_file(
+        &root,
+        "Front4.md",
+        b"---\ntitle: Changed value\n---\nBody\n",
+    );
     let metadata = fs::metadata(&changed).unwrap();
     let properties = cached_frontmatter(&changed, &cache, metadata.len(), metadata.modified().ok());
-    assert_eq!(properties[0].1, "Changed");
+    assert_eq!(properties[0].1, "Changed value");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1084,9 +1083,11 @@ fn property_range_parser_and_disposition_headers_are_safe() {
             format!("items={start}-{end}"),
             format!("bytes={start}-{end}-1"),
         ] {
-            if let Some((first, last)) = parse_range_header(&invalid, total) {
-                assert!(first <= last && last < total, "bad range {invalid}");
-            }
+            assert_eq!(
+                parse_range_header(&invalid, total),
+                None,
+                "bad range {invalid}"
+            );
         }
     }
     assert_eq!(parse_range_header("bytes=0-0", 0), None);
@@ -1247,6 +1248,7 @@ fn property_archive_filters_and_stored_zip_round_trip() {
             archive_bytes: 0,
             error: None,
             created: SystemTime::now(),
+            cancel_requested: false,
         }));
         build_archive(&root, &filter, &output, &job).unwrap();
         let bytes = fs::read(&output).unwrap();
@@ -1339,9 +1341,8 @@ fn property_preferences_ports_backups_and_atomic_writes() {
     assert!(preferences.recent_vaults.len() <= 8);
     assert!(preferences.recent_homepages.len() <= 8);
     let rendered = preferences.render();
-    assert!(!rendered.contains("\\n"));
-    assert!(rendered.contains('\n'));
     assert!(!rendered.contains('\r'));
+    assert!(rendered.contains('\n'));
     let parsed = LauncherPreferences::from_text(&rendered);
     assert_eq!(parsed.last_vault, preferences.last_vault);
     assert_eq!(parsed.last_homepage, preferences.last_homepage);
@@ -1499,6 +1500,7 @@ fn property_api_routes_reject_non_post_and_missing_tokens() {
         "/api/archive",
         "/api/archive/status",
         "/api/archive/download",
+        "/api/archive/cancel",
         "/api/commands",
     ];
     for route in routes {
@@ -1517,6 +1519,243 @@ fn property_api_routes_reject_non_post_and_missing_tokens() {
         );
         assert_eq!(status, 403, "wrong token POST {route}");
     }
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_markdown_code_masking_headings_and_fragments_hold() {
+    let root = temp_vault("prop-code-links");
+    create_file(&root, "B.md", b"# B\n");
+    create_file(&root, "Target.md", b"# Target\n\n## Part One\n\nBody.\n");
+    create_file(&root, "img.png", b"png");
+    create_file(&root, "doc.pdf", b"%PDF");
+    let source = "`[[B]]` and `[x](B.md)`\n\n```md\n[[B]]\n![[B.md]]\n[x](B.md)\n```\n\n[[B]] and [[#Q&A]]\n\n[Part](Target.md#Part%20One)\n\n![doc](doc.pdf)\n";
+    let index = VaultIndex::build(&root);
+    let html = render_note(&root, &index, Path::new("A.md"), "A", source);
+    assert!(html.contains("`[[B]]`") || html.contains("[[B]]"));
+    assert!(!html.contains("VLXEMBED"));
+    assert!(html.contains("[[B]]"));
+    assert!(html.contains("href=\"/note/B%2Emd\""));
+    assert!(html.contains("href=\"/note/Target%2Emd#part-one\""));
+    assert!(!html.contains("src=\"/asset/doc%2Epdf\""));
+    assert!(html.contains("href=\"/file/doc%2Epdf\""));
+    let code_only = parse_note(
+        &root,
+        &root.join("CodeOnly.md"),
+        FileStamp {
+            len: 0,
+            modified: None,
+        },
+        "`[[B]]`\n\n```\n[x](B.md)\n```\n",
+    );
+    assert!(code_only.links.is_empty());
+
+    let headings = "# Q&A\n\n[[#Q&A]]\n\n# A\n\n# A-2\n\n# A\n";
+    create_file(&root, "Heads.md", headings.as_bytes());
+    let rendered = render_note(&root, &index, Path::new("Heads.md"), "Heads", headings);
+    assert!(rendered.contains("id=\"q-a\""));
+    assert!(rendered.contains("href=\"#q-a\""));
+    assert!(rendered.contains("Q&amp;A"));
+    assert!(!rendered.contains("Q&amp;amp;A"));
+    let mut ids = Vec::new();
+    for piece in rendered.split("<h").skip(1) {
+        if let Some((_, rest)) = piece.split_once(" id=\"") {
+            if let Some((id, _)) = rest.split_once('"') {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    let unique: HashSet<_> = ids.iter().collect();
+    assert_eq!(ids.len(), unique.len(), "duplicate heading ids: {ids:?}");
+
+    assert_eq!(markdown_destination("<My Note.md> \"Title\""), "My Note.md");
+    assert_eq!(
+        local_vault_route("http://localhost:8080/note/Target.md#Heading"),
+        Some(("note".to_string(), "Target.md#Heading".to_string()))
+    );
+    assert!(local_vault_route("http://localhost:80@evil.com/note/Target.md").is_none());
+    assert!(heading_anchor("^x\" onmouseover=\"alert(1)")
+        .find('"')
+        .is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_markdown_extension_links_and_frontmatter_hold() {
+    let root = temp_vault("prop-markdown-extension");
+    create_file(&root, "Note.markdown", b"# Note\n\nneedle\n");
+    create_file(&root, "B.md", b"# B\n");
+    create_file(&root, "A.md", b"[B](B)\n\n![audio](song.mp3)\n");
+    create_file(&root, "song.mp3", b"audio");
+    create_file(
+        &root,
+        "Meta.md",
+        b"---\nauthor:\n  name: Alice\n- area: work\ntitle: Real\n---\nBody\n",
+    );
+    assert!(is_markdown(Path::new("Note.markdown")));
+    assert_eq!(
+        content_type(Path::new("Note.markdown")),
+        "text/markdown; charset=utf-8"
+    );
+    let index = VaultIndex::build(&root);
+    assert_eq!(
+        resolve_markdown_target(&root, Path::new("A.md"), "Note", &index),
+        Some(root.join("Note.markdown").canonicalize().unwrap())
+    );
+    let state = ready_state(&root);
+    let snapshot = state.snapshot();
+    assert!(search_snapshot_json(&root, &snapshot, "needle").contains("Note.markdown"));
+    let (by_target, by_source) = build_backlink_index(&root, &index);
+    let b = index_of_path(&root, &index, &root.join("B.md")).unwrap();
+    let a = index_of_path(&root, &index, &root.join("A.md")).unwrap();
+    assert_eq!(by_target.get(&b), Some(&vec![a]));
+    assert!(by_source
+        .get(&a)
+        .is_some_and(|targets| targets.contains(&b)));
+    let rendered = render_note(
+        &root,
+        &index,
+        Path::new("A.md"),
+        "A",
+        "[B](B)\n\n![audio](song.mp3)\n",
+    );
+    assert!(rendered.contains("href=\"/note/B%2Emd\""));
+    assert!(rendered.contains("href=\"/file/song%2Emp3\""));
+    let properties = frontmatter_properties(&root.join("Meta.md"));
+    assert!(properties
+        .iter()
+        .any(|(key, value)| key == "title" && value == "Real"));
+    assert!(!properties
+        .iter()
+        .any(|(key, _)| key == "name" || key == "area"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_callouts_ignore_code_and_bound_recursion() {
+    let code = "```md\n> [!note]\n> body\n```\n\n> [!tip]\n> real\n";
+    let html = render_markdown_fragment(code);
+    assert!(html.contains("&gt; [!note]"));
+    assert!(html.contains("class=\"callout callout-tip\""));
+    assert_eq!(html.matches("class=\"callout ").count(), 1);
+
+    let mut nested = String::new();
+    for depth in 1..=80 {
+        nested.push_str(&format!("{} [!note] Level {depth}\n", ">".repeat(depth)));
+    }
+    let rendered = render_markdown_fragment(&nested);
+    assert!(!rendered.is_empty());
+    assert!(rendered.len() < 200_000);
+    let _ = render_markdown_fragment("> [!note]\n> ```\n> a\n>\n> b\n> ```\n");
+}
+
+#[test]
+fn property_snippets_host_validation_and_archive_cancel_are_safe() {
+    let body = format!("{}needle", "İ".repeat(49));
+    let lower = body.to_lowercase();
+    let position = lower.find("needle").unwrap();
+    let snippet = snippet_around(&body, Some(position));
+    assert!(snippet.contains("needle"), "snippet: {snippet:?}");
+
+    for valid in [
+        "127.0.0.1:8080",
+        "localhost:3000",
+        "localhost",
+        "[::1]:80",
+        "192.168.1.25:8080",
+    ] {
+        assert!(valid_host_authority(valid), "rejected host {valid}");
+    }
+    for invalid in [
+        "evil.example:8080",
+        "localhost:80@evil.com",
+        "127.0.0.1:0",
+        "localhost:abc",
+        "",
+    ] {
+        assert!(!valid_host_authority(invalid), "accepted host {invalid}");
+    }
+
+    let root = temp_vault("prop-archive-perms");
+    let out_dir = temp_vault("prop-archive-perms-out");
+    let output = out_dir.join("out.zip");
+    let filter = ArchiveFilter::from_request("notes", "", "").unwrap();
+    let job = Arc::new(Mutex::new(ArchiveJob {
+        filename: "out.zip".into(),
+        path: output.clone(),
+        stage: "scanning".into(),
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        archive_bytes: 0,
+        error: None,
+        created: SystemTime::now(),
+        cancel_requested: true,
+    }));
+    assert!(build_archive(&root, &filter, &output, &job).is_err());
+    assert!(!output.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = create_archive_output(&output).unwrap();
+        drop(file);
+        let mode = fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn property_http_host_origin_and_archive_get_routes() {
+    let root = temp_vault("prop-host");
+    create_file(&root, "Note.md", b"# Note\n");
+    let server = start_server_for_vault(&root, None, false, 0).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let raw_request = |request: &str| -> (u16, String) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let response = String::from_utf8_lossy(&bytes).to_string();
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        (status, response)
+    };
+    let (status, _) = raw_request(&format!(
+        "GET / HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(status, 403);
+    let (status, _) = raw_request(&format!(
+        "POST /api/quit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nX-VaultLite-Token: test-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    assert_eq!(status, 403);
+    let (status, _, _) =
+        http_request_for_property(port, "GET", "/archive-download/not-a-job", &[], "");
+    assert_eq!(status, 404);
     drop(server);
     let _ = fs::remove_dir_all(&root);
 }

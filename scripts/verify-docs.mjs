@@ -159,7 +159,7 @@ function checkInvariantTable() {
   if (start < 0) return;
   const section = architecture.slice(start, end < 0 ? undefined : end);
   const testNames = unique([...section.matchAll(/`([a-z][a-z0-9_]+)`/g)].map(match => match[1]))
-    .filter(name => name.includes('_') && !name.startsWith('vaul'));
+    .filter(name => name.includes('_'));
   for (const name of testNames) {
     check(
       new RegExp(`fn ${name}\\s*\\(`).test(source),

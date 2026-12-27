@@ -18,8 +18,14 @@ const { chromium } = playwright;
 
 function resolveBinary() {
   if (process.env.VAULTLITE_BIN) return path.resolve(process.env.VAULTLITE_BIN);
-  for (const candidate of ['target/debug/vaultlite', 'target/release/vaultlite']) {
-    if (existsSync(candidate)) return path.resolve(candidate);
+  const names = process.platform === 'win32'
+    ? ['vaultlite.exe', 'vaultlite']
+    : ['vaultlite', 'vaultlite.exe'];
+  for (const dir of ['target/debug', 'target/release']) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (existsSync(candidate)) return path.resolve(candidate);
+    }
   }
   throw new Error('VaultLite binary not found; run cargo build first');
 }
@@ -37,7 +43,7 @@ const binaryMtime = (await stat(binaryPath)).mtimeMs;
 const latestSourceMtime = Math.max(
   ...(await Promise.all(watchedSources.map(async file => (await stat(path.resolve(file))).mtimeMs))),
 );
-if (binaryMtime + 2000 < latestSourceMtime) {
+if (binaryMtime < latestSourceMtime) {
   throw new Error(
     'VaultLite binary is older than the embedded assets/source; run cargo build --locked before browser tests',
   );
@@ -90,13 +96,13 @@ server.stdout.on('data', chunk => {
 });
 server.stderr.on('data', chunk => { serverLog += chunk.toString(); });
 
-const browser = await chromium.launch({
-  headless: true,
-  executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-  args: ['--no-sandbox'],
-});
-
+let browser = null;
 try {
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    args: ['--no-sandbox'],
+  });
   const deadline = Date.now() + 15000;
   while (!serverUrl && Date.now() < deadline) {
     if (server.status !== null) throw new Error('server exited early: ' + serverLog);
@@ -106,18 +112,43 @@ try {
 
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   await context.addInitScript(() => {
-    let balance = 0;
     const add = EventTarget.prototype.addEventListener;
     const remove = EventTarget.prototype.removeEventListener;
-    EventTarget.prototype.addEventListener = function (...args) {
-      if (this === window || this === document) balance += 1;
-      return add.apply(this, args);
+    let nextId = 1;
+    const ids = new WeakMap();
+    const active = new Map();
+    const listenerId = listener => {
+      if ((typeof listener !== 'function' && typeof listener !== 'object') || listener === null) return 0;
+      if (!ids.has(listener)) ids.set(listener, nextId++);
+      return ids.get(listener);
     };
-    EventTarget.prototype.removeEventListener = function (...args) {
-      if (this === window || this === document) balance -= 1;
-      return remove.apply(this, args);
+    const capture = options => typeof options === 'boolean' ? options : !!(options && options.capture);
+    const keyFor = (target, type, listener, options) => `${type}|${capture(options)}|${listenerId(listener)}`;
+    EventTarget.prototype.addEventListener = function (type, listener, options) {
+      if (this === window || this === document) {
+        const signal = options && typeof options === 'object' ? options.signal : null;
+        if (!(signal && signal.aborted)) {
+          if (!active.has(this)) active.set(this, new Set());
+          const key = keyFor(this, String(type), listener, options);
+          active.get(this).add(key);
+          if (signal) {
+            signal.addEventListener('abort', () => {
+              active.get(this)?.delete(key);
+            }, { once: true });
+          }
+        }
+      }
+      return add.call(this, type, listener, options);
     };
-    window.__listenerBalance = () => balance;
+    EventTarget.prototype.removeEventListener = function (type, listener, options) {
+      if (this === window || this === document) {
+        const set = active.get(this);
+        if (set) set.delete(keyFor(this, String(type), listener, options));
+      }
+      return remove.call(this, type, listener, options);
+    };
+    window.__listenerBalance = () =>
+      (active.get(window)?.size || 0) + (active.get(document)?.size || 0);
   });
   const page = await context.newPage();
   const errors = [];
@@ -268,11 +299,12 @@ try {
   const searchShortcutInput = page.locator('.shortcut-input[data-command-id="open-search"]');
   await searchShortcutInput.click();
   await page.keyboard.press('Control+Shift+F');
-  assert.equal(await searchShortcutInput.inputValue(), 'Ctrl+Shift+F');
+  const expectedShortcut = process.platform === 'darwin' ? '⌘+⇧+F' : 'Ctrl+Shift+F';
+  assert.equal(await searchShortcutInput.inputValue(), expectedShortcut);
   await page.click('#shortcuts-save');
   await page.waitForFunction(() => document.getElementById('shortcuts-dialog').hidden);
   assert((await readFile(path.join(configDir, 'commands.conf'), 'utf8')).includes('open-search = Ctrl+Shift+F'));
-  assert.equal(await page.locator('#search-hint').innerText(), 'Ctrl+Shift+F');
+  assert.equal(await page.locator('#search-hint').innerText(), expectedShortcut);
   await page.keyboard.press('Control+Shift+F');
   await page.waitForFunction(() => document.activeElement?.id === 'vault-search');
 
@@ -376,12 +408,22 @@ try {
   assert.equal(await mobile.evaluate(() => document.body.classList.contains('nav-drawer-open')), false);
   await mobile.mouse.click(10, 400);
   await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
+  await mobile.click('#show-sidebar');
+  await mobile.waitForSelector('body.nav-drawer-open');
+  await mobile.fill('#vault-search', 'Shortcut');
+  await mobile.waitForSelector('#content-search-results .search-result');
+  await mobile.locator('#content-search-results .search-result').first().click();
+  await mobile.waitForFunction(() => !document.body.classList.contains('nav-drawer-open'));
+  await mobile.click('#show-right-sidebar');
+  await mobile.waitForSelector('body.toc-drawer-open');
+  await mobile.locator('.toc-link').first().click();
+  await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
   await mobileContext.close();
 
   assert.deepEqual(errors, [], 'no uncaught page errors');
   console.log('Browser tests passed.');
 } finally {
-  await browser.close();
+  if (browser) await browser.close();
   server.kill();
   await sleep(150);
   await rm(base, { recursive: true, force: true });

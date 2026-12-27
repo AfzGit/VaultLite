@@ -9,12 +9,12 @@ Token estimate = `ceil(bytes / 4)`; before values are from `v1.1.1` (`2c3a7f9`),
 | File | Before (bytes / est. tokens) | After (bytes / est. tokens) | Disposition |
 | --- | ---: | ---: | --- |
 | `AGENTS.md` | 4195 / 1048 | 1637 / 410 | Trimmed to pointers + non-automated judgment calls. |
-| `ARCHITECTURE.md` | 36956 / 9214 | 14629 / 3658 | Removed duplicated inventories; kept request flows, ordering rules, invariant table. |
+| `ARCHITECTURE.md` | 36956 / 9214 | 15791 / 3948 | Removed duplicated inventories; kept request flows, security/routing contracts, and invariant table. |
 | `CONTRIBUTING.md` | 900 / 225 | 724 / 181 | Points at `scripts/check.sh`/browser suite instead of copying checks. |
 | `SECURITY.md` | 731 / 183 | 720 / 180 | Kept trust-boundary policy; current guards are tested. |
 | `.github/PULL_REQUEST_TEMPLATE.md` | 266 / 66 | 339 / 85 | Points at check scripts; added escaping reminder. |
 | `.github/RELEASE_CHECKLIST.md` | 1057 / 263 | 894 / 224 | Trimmed duplicated workflow/build details. |
-| Total agent instruction docs | 44105 / 10999 | 18943 / 4738 | 57% fewer bytes / ~6260 fewer est. tokens. |
+| Total agent instruction docs | 44105 / 10999 | 20105 / 5028 | 54% fewer bytes / ~5970 fewer est. tokens. |
 
 No `skills/`, `.cursor/`, `.cursorrules`, `.opencode/`, or `.claude/` instruction files exist in the repository. `README.md` is user documentation; it grew slightly to add command IDs so `scripts/verify-docs.mjs` can check it mechanically, but it is not part of the checked agent-instruction budget.
 

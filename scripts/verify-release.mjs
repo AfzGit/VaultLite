@@ -27,8 +27,9 @@ if (match[1] !== version) {
 }
 
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
-if (!readme.includes(`# VaultLite ${version}`)) {
-  fail(`README.md does not mention VaultLite ${version}`);
+const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+if (!new RegExp(`^# VaultLite ${escapedVersion}$`, 'm').test(readme)) {
+  fail(`README.md does not have a matching "# VaultLite ${version}" heading`);
 }
 
 const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');

@@ -28,11 +28,35 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) {
 }
 
 const parseVersion = value => value.split('-')[0].split('.').map(Number);
+const parsePrerelease = value => {
+  const index = value.indexOf('-');
+  return index < 0 ? [] : value.slice(index + 1).split('.');
+};
 const compareVersions = (left, right) => {
   const a = parseVersion(left);
   const b = parseVersion(right);
   for (let index = 0; index < 3; index++) {
     if (a[index] !== b[index]) return a[index] - b[index];
+  }
+  const leftPre = parsePrerelease(left);
+  const rightPre = parsePrerelease(right);
+  if (!leftPre.length && !rightPre.length) return 0;
+  if (!leftPre.length) return 1;
+  if (!rightPre.length) return -1;
+  for (let index = 0; index < Math.max(leftPre.length, rightPre.length); index++) {
+    if (leftPre[index] === undefined) return -1;
+    if (rightPre[index] === undefined) return 1;
+    const leftNumber = /^\d+$/.test(leftPre[index]) ? Number(leftPre[index]) : null;
+    const rightNumber = /^\d+$/.test(rightPre[index]) ? Number(rightPre[index]) : null;
+    if (leftNumber !== null && rightNumber !== null) {
+      if (leftNumber !== rightNumber) return leftNumber - rightNumber;
+    } else if (leftNumber !== null) {
+      return -1;
+    } else if (rightNumber !== null) {
+      return 1;
+    } else if (leftPre[index] !== rightPre[index]) {
+      return leftPre[index] < rightPre[index] ? -1 : 1;
+    }
   }
   return 0;
 };

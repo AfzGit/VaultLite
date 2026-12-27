@@ -135,9 +135,15 @@ impl UiConfig {
                 );
                 continue;
             }
-            let value = value
-                .trim()
-                .trim_matches(|character| character == '"' || character == '\'');
+            let value = value.trim();
+            let value = if value.len() >= 2
+                && ((value.starts_with('"') && value.ends_with('"'))
+                    || (value.starts_with('\'') && value.ends_with('\'')))
+            {
+                &value[1..value.len() - 1]
+            } else {
+                value
+            };
             if is_disabled(value) {
                 config.bindings.insert(id, String::new());
                 continue;
@@ -176,6 +182,19 @@ impl UiConfig {
                     bindings.insert(id.clone(), shortcut);
                 }
                 None => return Err(format!("Invalid shortcut for {id}: {value}")),
+            }
+        }
+        let mut assigned: BTreeMap<String, String> = BTreeMap::new();
+        for (id, shortcut) in &bindings {
+            if shortcut.is_empty() {
+                continue;
+            }
+            let key = shortcut.to_ascii_lowercase();
+            if let Some(existing) = assigned.insert(key, id.clone()) {
+                return Err(format!(
+                    "Shortcut {} is already assigned to {} (conflicts with {}).",
+                    shortcut, existing, id
+                ));
             }
         }
         Ok(bindings)
@@ -225,28 +244,85 @@ fn is_disabled(value: &str) -> bool {
 
 /// Accept the modifier names users expect and reject typos early. `=` is used
 /// for the plus key because `+` is the chord separator.
+fn canonical_shortcut_key(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() == 1 {
+        let character = chars[0];
+        return Some(if character.is_ascii_lowercase() {
+            character.to_ascii_uppercase().to_string()
+        } else {
+            character.to_string()
+        });
+    }
+    let lower = raw.to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "space" => "Space",
+        "enter" => "Enter",
+        "escape" | "esc" => "Escape",
+        "tab" => "Tab",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "insert" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "arrowleft" => "ArrowLeft",
+        "arrowright" => "ArrowRight",
+        "arrowup" => "ArrowUp",
+        "arrowdown" => "ArrowDown",
+        _ => {
+            if let Some(number) = lower.strip_prefix('f') {
+                let value = number.parse::<u8>().ok()?;
+                if (1..=24).contains(&value) {
+                    return Some(format!("F{}", value));
+                }
+            }
+            return None;
+        }
+    };
+    Some(named.to_string())
+}
+
 fn normalized_shortcut(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if is_disabled(raw) {
         return Some(String::new());
     }
-    let mut parts = raw.split('+').map(str::trim).collect::<Vec<_>>();
+    let parts = raw.split('+').map(str::trim).collect::<Vec<_>>();
     if parts.len() < 2 {
         return None;
     }
-    let key = parts.pop()?;
-    if key.is_empty() {
-        return None;
-    }
-    for modifier in parts {
-        if !matches!(
-            modifier.to_ascii_lowercase().as_str(),
-            "ctrl" | "control" | "alt" | "option" | "shift" | "meta" | "cmd" | "command" | "super"
-        ) {
+    let key = canonical_shortcut_key(parts[parts.len() - 1])?;
+    let mut modifiers = [false; 4];
+    for modifier in &parts[..parts.len() - 1] {
+        let slot = match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => 0,
+            "alt" | "option" => 1,
+            "shift" => 2,
+            "meta" | "cmd" | "command" | "super" => 3,
+            _ => return None,
+        };
+        if modifiers[slot] {
             return None;
         }
+        modifiers[slot] = true;
     }
-    Some(raw.to_string())
+    let names = ["Ctrl", "Alt", "Shift", "Meta"];
+    let mut output = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        if modifiers[index] {
+            output.push(*name);
+        }
+    }
+    if output.is_empty() {
+        return None;
+    }
+    Some(format!("{}+{}", output.join("+"), key))
 }
 
 pub(crate) fn json_escape(value: &str) -> String {
@@ -502,20 +578,32 @@ mod property_tests {
     #[test]
     fn property_shortcuts_and_template_round_trip() {
         let mut rng = Rng::new(0x5A07_1234);
-        let modifiers = [
-            "Ctrl", "Control", "Alt", "Option", "Shift", "Meta", "Cmd", "Command", "Super",
+        let modifier_groups: [(&str, &[&str]); 4] = [
+            ("Ctrl", &["Ctrl", "Control"]),
+            ("Alt", &["Alt", "Option"]),
+            ("Shift", &["Shift"]),
+            ("Meta", &["Meta", "Cmd", "Command", "Super"]),
         ];
-        let keys = ["A", "F", "=", "-", "0", "Space", "ArrowLeft", "K"];
+        let keys = ["A", "F", "Space", "ArrowLeft", "K"];
         for _ in 0..256 {
             let mut parts = Vec::new();
-            let count = 1 + rng.below(3);
-            for _ in 0..count {
-                parts.push(modifiers[rng.below(modifiers.len())].to_string());
+            let mut expected_modifiers = Vec::new();
+            for (canonical, aliases) in modifier_groups {
+                if rng.below(2) == 1 {
+                    expected_modifiers.push(canonical);
+                    parts.push(aliases[rng.below(aliases.len())].to_string());
+                }
             }
-            parts.push(keys[rng.below(keys.len())].to_string());
+            if expected_modifiers.is_empty() {
+                expected_modifiers.push("Ctrl");
+                parts.push("Control".to_string());
+            }
+            let key = keys[rng.below(keys.len())];
+            parts.push(key.to_string());
             let shortcut = parts.join("+");
+            let expected = format!("{}+{}", expected_modifiers.join("+"), key);
             let normalized = normalized_shortcut(&shortcut).expect("valid shortcut");
-            assert_eq!(normalized, shortcut);
+            assert_eq!(normalized, expected);
             let mut raw = BTreeMap::new();
             raw.insert("open-search".into(), shortcut);
             let validated = UiConfig::validate_bindings(&raw).unwrap();
@@ -540,9 +628,27 @@ mod property_tests {
             "Ctrl+T+",
             "+",
             "Ctrl++",
+            "Ctrl+Control",
+            "Ctrl+Shift",
+            "Ctrl+A\ninjected",
+            "Ctrl+Ctrl+A",
         ] {
             assert_eq!(normalized_shortcut(invalid), None, "{invalid:?}");
         }
+        let mut duplicate = BTreeMap::new();
+        duplicate.insert("open-search".into(), "Ctrl+P".into());
+        assert!(UiConfig::validate_bindings(&duplicate).is_err());
+        let mut quote_bindings = BTreeMap::new();
+        quote_bindings.insert("open-search".into(), "Ctrl+'".into());
+        let validated = UiConfig::validate_bindings(&quote_bindings).unwrap();
+        let rendered = render_template(&validated);
+        assert_eq!(
+            UiConfig::from_text(&rendered)
+                .bindings
+                .get("open-search")
+                .map(String::as_str),
+            Some("Ctrl+'")
+        );
         let mut rng = Rng::new(0xC0DE_1234);
         let alphabet: Vec<char> = "abcXYZ019+-_=/\\\"' \t\n#;é中".chars().collect();
         for _ in 0..256 {

@@ -58,14 +58,20 @@ __CSS__
 <script>
 (() => {
   const root = document.documentElement;
-  const theme = localStorage.getItem('vaultlite-theme');
+  let theme = null;
+  let storedNav = null;
+  let storedRight = null;
+  try {
+    theme = localStorage.getItem('vaultlite-theme');
+    storedNav = localStorage.getItem('vaultlite-sidebar-hidden');
+    storedRight = localStorage.getItem('vaultlite-right-sidebar-hidden');
+  } catch (_) { /* storage unavailable */ }
   if (theme === 'dark' || theme === 'light') root.dataset.theme = theme;
-  const storedNav = localStorage.getItem('vaultlite-sidebar-hidden');
   const mobile = window.matchMedia('(max-width: 760px)').matches;
   // The mobile navigator and TOC are drawers, so they always start closed.
   // Desktop keeps the user's persisted sidebar preferences.
   root.dataset.navHidden = String(mobile || storedNav === '1');
-  root.dataset.rightHidden = String(mobile || localStorage.getItem('vaultlite-right-sidebar-hidden') === '1');
+  root.dataset.rightHidden = String(mobile || storedRight === '1');
 })();
 </script>
 <div class="app">

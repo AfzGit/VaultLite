@@ -17,7 +17,7 @@ fi
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [ -z "$NDK" ] && [ -d "$SDK/ndk" ]; then
-    NDK="$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+    NDK="$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d | awk -F/ '{ version=$NF; print version "\t" $0 }' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | cut -f2-)"
 fi
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
     echo "Android NDK not found. Set ANDROID_NDK_HOME or install an NDK under $SDK/ndk." >&2

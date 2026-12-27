@@ -40,7 +40,7 @@ jobs:
 
       - name: Install browser test dependencies
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
 
       - name: Browser tests

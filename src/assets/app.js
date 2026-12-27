@@ -38,6 +38,28 @@
     }
   };
   const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+  const decodeFragment = value => {
+    try { return decodeURIComponent(value); } catch (_) { return value; }
+  };
+  const serverUrlPath = value => {
+    try {
+      return encodeURIComponent(String(value)).replace(/[!'()*\-._~]/g, character =>
+        '%' + character.charCodeAt(0).toString(16).toUpperCase());
+    } catch (_) {
+      return '';
+    }
+  };
+  const safeLinkUrl = value => {
+    try {
+      const raw = String(value || '').trim();
+      if (!raw) return null;
+      const parsed = new URL(raw, location.href);
+      if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) return null;
+      return parsed.href;
+    } catch (_) {
+      return null;
+    }
+  };
   const isEditing = element => element instanceof Element &&
     !!element.closest('input, textarea, select, [contenteditable="true"]');
 
@@ -54,11 +76,15 @@
     toastTimer = window.setTimeout(() => { toastElement.hidden = true; }, 2800);
   };
 
+  const rootNotePath = () => {
+    if (location.pathname !== '/') return null;
+    return document.querySelector('.layout[data-note-path]')?.dataset.notePath || null;
+  };
   const currentNotePath = () => {
     const path = location.pathname;
     if (path.startsWith('/note/')) return path.slice('/note/'.length);
     if (path.startsWith('/file/') && path.toLowerCase().endsWith('.md')) return path.slice('/file/'.length);
-    return null;
+    return rootNotePath();
   };
 
   const currentFilePath = () => {
@@ -66,7 +92,7 @@
     for (const prefix of ['/note/', '/file/', '/image/', '/base/', '/canvas/']) {
       if (path.startsWith(prefix)) return path.slice(prefix.length);
     }
-    return null;
+    return rootNotePath();
   };
 
   const syncDownloadButton = () => {
@@ -157,11 +183,22 @@
   };
 
   const exitApp = async () => {
+    if (editSaving()) {
+      showToast('Wait for the save to finish before exiting.', true);
+      return;
+    }
     if (!window.confirm('Exit VaultLite and stop the local server?')) return;
     if (editDirty() && !window.confirm('Discard unsaved changes and exit?')) return;
     try {
-      await apiPost('/api/quit');
-    } catch (_) { /* the server may stop before the response is read */ }
+      const response = await apiPost('/api/quit');
+      if (!response.ok) throw new Error('The server refused to exit.');
+    } catch (_) {
+      showToast('Could not stop the server.', true);
+      return;
+    }
+    if (editDirty()) leaveNoteEdit(false);
+    window.clearTimeout(revisionTimer);
+    revisionTimer = 0;
     document.body.innerHTML = '<main class="exit-screen"><h1>VaultLite has stopped</h1><p>You can close this tab.</p></main>';
   };
 
@@ -233,10 +270,12 @@
   let rightSidebar = null;
   const leftSidebar = {
     hidden() { return root.dataset.navHidden === 'true'; },
-    set(hidden) {
+    set(hidden, persist = true) {
       if (!hidden && mobileQuery.matches && rightSidebar) rightSidebar.set(true, false);
       root.dataset.navHidden = String(hidden);
-      store.set('sidebar-hidden', hidden ? '1' : '0');
+      if (persist && !mobileQuery.matches) {
+        store.set('sidebar-hidden', hidden ? '1' : '0');
+      }
       this.sync();
     },
     toggle() { this.set(!this.hidden()); },
@@ -252,7 +291,9 @@
     set(hidden, persist = true) {
       if (!hidden && mobileQuery.matches && !leftSidebar.hidden()) leftSidebar.set(true);
       root.dataset.rightHidden = String(hidden);
-      if (persist) store.set('right-sidebar-hidden', hidden ? '1' : '0');
+      if (persist && !mobileQuery.matches) {
+        store.set('right-sidebar-hidden', hidden ? '1' : '0');
+      }
       this.sync();
     },
     toggle() {
@@ -318,9 +359,11 @@
   /* File tree: compact, persisted folders, fuzzy filter --------------------- */
 
   let folders = [];
+  let foldersBeforeSearch = null;
   const fileLinkByPath = new Map();
   let activeFileLink = null;
   function saveFolderState() {
+    if (search.value.trim()) return;
     const state = {};
     folders.forEach(folder => { state[folder.dataset.path] = folder.open; });
     store.set('folder-state', JSON.stringify(state));
@@ -424,6 +467,10 @@
     if (activeFileLink) activeFileLink.classList.remove('active');
     let current = location.pathname;
     if (current.startsWith('/file/') && current.toLowerCase().endsWith('.md')) current = current.replace(/^\/file\//, '/note/');
+    if (current === '/') {
+      const rootPath = rootNotePath();
+      if (rootPath) current = '/note/' + rootPath;
+    }
     activeFileLink = fileLinkByPath.get(current) || null;
     if (activeFileLink) {
       activeFileLink.classList.add('active');
@@ -468,6 +515,16 @@
   const applySearch = () => {
     const query = search.value.trim();
     const tokens = normalizeSearchTokens(query);
+    if (!query) {
+      if (foldersBeforeSearch) {
+        folders.forEach(folder => {
+          if (foldersBeforeSearch.has(folder)) folder.open = foldersBeforeSearch.get(folder);
+        });
+      }
+      foldersBeforeSearch = null;
+    } else if (!foldersBeforeSearch) {
+      foldersBeforeSearch = new Map(folders.map(folder => [folder, folder.open]));
+    }
     Array.from(tree.children).forEach(node => scoreNode(node, query, tokens));
     sortChildren(tree, !!query);
   };
@@ -552,10 +609,14 @@
     try {
       const response = await fetch('/search?q=' + encodeURIComponent(query), { cache: 'no-store' });
       if (token !== contentSearchToken || search.value.trim() !== query) return;
-      if (response.status === 202 && attempt < 20) {
-        window.setTimeout(() => {
-          if (token === contentSearchToken) runContentSearch(query, attempt + 1);
-        }, 200);
+      if (response.status === 202) {
+        if (attempt < 300) {
+          window.setTimeout(() => {
+            if (token === contentSearchToken) runContentSearch(query, attempt + 1);
+          }, 200);
+          return;
+        }
+        if (token === contentSearchToken) renderContentSearch(query, { results: [] });
         return;
       }
       if (!response.ok) {
@@ -581,6 +642,7 @@
 
   const setupTree = () => {
     folders = Array.from(tree.querySelectorAll('details.folder'));
+    foldersBeforeSearch = null;
     const folderState = store.json('folder-state', {});
     folders.forEach(folder => {
       if (Object.prototype.hasOwnProperty.call(folderState, folder.dataset.path)) {
@@ -616,12 +678,14 @@
   let searchTimer = 0;
   search.addEventListener('input', () => {
     window.clearTimeout(searchTimer);
+    clearContentSearch();
     searchTimer = window.setTimeout(() => {
       applySearch();
       scheduleContentSearch();
     }, 45);
   });
   search.addEventListener('keydown', event => {
+    if (event.isComposing) return;
     if (event.key === 'Escape') {
       search.value = '';
       applySearch();
@@ -776,10 +840,17 @@
       // the one being read. Before any heading crosses the line, the first one
       // stays highlighted so the outline always reflects a position.
       const threshold = window.innerHeight * 0.2;
-      let current = entries[0].dataset.id;
-      for (const entry of entries) {
+      const visible = entries.filter(entry =>
+        !entry.classList.contains('toc-hidden') &&
+        entry.style.display !== 'none' &&
+        headingById.has(entry.dataset.id));
+      if (!visible.length) {
+        setActive(null);
+        return;
+      }
+      let current = visible[0].dataset.id;
+      for (const entry of visible) {
         const heading = headingById.get(entry.dataset.id);
-        if (!heading) continue;
         if (heading.getBoundingClientRect().top <= threshold) current = entry.dataset.id;
         else break;
       }
@@ -866,11 +937,12 @@
       event.preventDefault();
       const raw = (link.getAttribute('href') || '').slice(1);
       if (!raw) return;
-      const id = decodeURIComponent(raw);
+      const id = decodeFragment(raw);
       // Navigating to a heading also opens its outline section, so its
       // subheadings are visible in the right sidebar.
       if (collapsed.delete(id)) applyCollapsed();
       if (history.replaceState) history.replaceState(null, '', '#' + raw);
+      if (mobileQuery.matches) rightSidebar.set(true, false);
       setActive(id);
       stabilize(id);
     });
@@ -980,7 +1052,7 @@
     const extension = (file.split('.').pop() || '').toLowerCase();
     const route = extension === 'md' ? 'note' : extension === 'base' ? 'base' : extension === 'canvas' ? 'canvas' :
       ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'bmp', 'ico', 'tif', 'tiff'].includes(extension) ? 'image' : 'file';
-    return '/' + route + '/' + file.split('/').map(encodeURIComponent).join('%2F');
+    return '/' + route + '/' + serverUrlPath(file);
   };
   /* Canvas text nodes contain Markdown. Build DOM nodes rather than assigning
      innerHTML so note content can never inject markup. */
@@ -1006,14 +1078,18 @@
         element.textContent = token.slice(1, -1);
       } else if (token.startsWith('[')) {
         const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-        element = document.createElement('a');
-        element.textContent = link ? link[1] : token;
-        if (link) {
-          element.href = link[2];
-          if (/^https?:/i.test(link[2])) {
+        const href = link ? safeLinkUrl(link[2]) : null;
+        if (href) {
+          element = document.createElement('a');
+          element.textContent = link[1];
+          element.href = href;
+          if (/^https?:/i.test(href)) {
             element.target = '_blank';
             element.rel = 'noopener';
           }
+        } else {
+          element = document.createElement('span');
+          element.textContent = link ? link[1] : token;
         }
       } else {
         element = document.createElement('em');
@@ -1161,8 +1237,8 @@
     // Reserve one viewport of free space around the board. Without it, a board
     // that fits inside the viewport has no scroll range and a cursor-centred
     // zoom would have to clamp, making the point under the pointer drift.
-    const padX = Math.max(160, viewport.clientWidth);
-    const padY = Math.max(160, viewport.clientHeight);
+    let padX = Math.max(160, viewport.clientWidth);
+    let padY = Math.max(160, viewport.clientHeight);
     stage.dataset.padX = String(padX);
     stage.dataset.padY = String(padY);
     board.style.left = padX + 'px';
@@ -1207,6 +1283,16 @@
     // after resizing the stage. Without this, the board drifts away from the
     // area the user is inspecting.
     const applyScale = (next, anchor, center) => {
+      const nextPadX = Math.max(160, viewport.clientWidth);
+      const nextPadY = Math.max(160, viewport.clientHeight);
+      if (nextPadX !== padX || nextPadY !== padY) {
+        padX = nextPadX;
+        padY = nextPadY;
+        stage.dataset.padX = String(padX);
+        stage.dataset.padY = String(padY);
+        board.style.left = padX + 'px';
+        board.style.top = padY + 'px';
+      }
       const previous = scale;
       const rect = viewport.getBoundingClientRect();
       const focusX = anchor ? anchor.x - rect.left : viewport.clientWidth / 2;
@@ -1285,9 +1371,14 @@
         element.append(icon, label);
       } else if (node.type === 'link') {
         const url = typeof node.url === 'string' ? node.url : '';
-        element.href = url;
-        element.target = '_blank';
-        element.rel = 'noopener';
+        const href = safeLinkUrl(url);
+        if (href) {
+          element.href = href;
+          element.target = '_blank';
+          element.rel = 'noopener';
+        } else {
+          element.removeAttribute('href');
+        }
         const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         icon.setAttribute('class', 'icon');
         icon.setAttribute('aria-hidden', 'true');
@@ -1384,7 +1475,7 @@
     if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'avif', 'bmp', 'ico', 'tif', 'tiff'].includes(extension)) return 'image';
     return 'file';
   };
-  const graphHref = path => '/' + graphRoute(path) + '/' + String(path).split('/').map(encodeURIComponent).join('/');
+  const graphHref = path => '/' + graphRoute(path) + '/' + serverUrlPath(path);
   const openGraphNode = path => {
     navigateNote(graphHref(path), true);
   };
@@ -1493,7 +1584,19 @@
     fitButton.type = 'button';
     fitButton.className = 'graph-button';
     fitButton.textContent = 'Fit';
-    toolbar.append(stats, search, typeSelect, folderSelect, orphanButton, reheatButton, fitButton);
+    const zoomOutButton = document.createElement('button');
+    zoomOutButton.type = 'button';
+    zoomOutButton.className = 'graph-button';
+    zoomOutButton.textContent = '−';
+    zoomOutButton.title = 'Zoom out';
+    zoomOutButton.setAttribute('aria-label', 'Zoom out');
+    const zoomInButton = document.createElement('button');
+    zoomInButton.type = 'button';
+    zoomInButton.className = 'graph-button';
+    zoomInButton.textContent = '+';
+    zoomInButton.title = 'Zoom in';
+    zoomInButton.setAttribute('aria-label', 'Zoom in');
+    toolbar.append(stats, search, typeSelect, folderSelect, orphanButton, reheatButton, fitButton, zoomOutButton, zoomInButton);
     const viewport = document.createElement('div');
     viewport.className = 'graph-viewport';
     const canvas = document.createElement('canvas');
@@ -1523,6 +1626,8 @@
     let userAdjusted = false;
     let pointerStart = { x: 0, y: 0 };
     let pointerStartOffset = { x: 0, y: 0 };
+    const touchPointers = new Map();
+    let pinchState = null;
     let query = '';
     let typeFilter = 'all';
     let folderFilter = '';
@@ -1897,13 +2002,46 @@
     const requestDraw = () => {
       if (!rafId && host.isConnected) rafId = requestAnimationFrame(frameLoop);
     };
+    const zoomAt = (factor, clientX = null, clientY = null) => {
+      userAdjusted = true;
+      const rect = canvas.getBoundingClientRect();
+      const focusX = clientX === null ? width / 2 : clientX - rect.left;
+      const focusY = clientY === null ? height / 2 : clientY - rect.top;
+      const worldX = (focusX - offsetX) / scale;
+      const worldY = (focusY - offsetY) / scale;
+      scale = clamp(scale * factor, MIN_ZOOM, MAX_ZOOM);
+      offsetX = focusX - worldX * scale;
+      offsetY = focusY - worldY * scale;
+      requestDraw();
+    };
 
     canvas.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
       stopWorker();
       userAdjusted = true;
+      if (event.pointerType === 'touch') {
+        touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }
       pointerStart = { x: event.clientX, y: event.clientY };
       dragMoved = false;
+      if (touchPointers.size >= 2) {
+        dragging = -1;
+        panning = false;
+        canvas.classList.remove('is-panning');
+        const [first, second] = Array.from(touchPointers.values());
+        const rect = canvas.getBoundingClientRect();
+        const midpointX = (first.x + second.x) / 2 - rect.left;
+        const midpointY = (first.y + second.y) / 2 - rect.top;
+        pinchState = {
+          distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
+          scale,
+          worldX: (midpointX - offsetX) / scale,
+          worldY: (midpointY - offsetY) / scale,
+        };
+        if (canvas.setPointerCapture) canvas.setPointerCapture(event.pointerId);
+        event.preventDefault();
+        return;
+      }
       const hit = nodeAt(event.clientX, event.clientY);
       if (hit >= 0) {
         dragging = hit;
@@ -1918,6 +2056,25 @@
     }, { signal });
     window.addEventListener('pointermove', event => {
       if (!host.isConnected) return;
+      if (touchPointers.has(event.pointerId)) {
+        touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }
+      if (pinchState && touchPointers.size >= 2) {
+        const [first, second] = Array.from(touchPointers.values());
+        const distance = Math.max(1, Math.hypot(first.x - second.x, first.y - second.y));
+        const rect = canvas.getBoundingClientRect();
+        const midpointX = (first.x + second.x) / 2 - rect.left;
+        const midpointY = (first.y + second.y) / 2 - rect.top;
+        scale = clamp(
+          pinchState.scale * (distance / pinchState.distance),
+          MIN_ZOOM,
+          MAX_ZOOM
+        );
+        offsetX = midpointX - pinchState.worldX * scale;
+        offsetY = midpointY - pinchState.worldY * scale;
+        requestDraw();
+        return;
+      }
       if (dragging >= 0) {
         const world = screenToWorld(event.clientX, event.clientY);
         const node = nodes[dragging];
@@ -1933,16 +2090,33 @@
         offsetY = pointerStartOffset.y + event.clientY - pointerStart.y;
         if (Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 4) dragMoved = true;
         requestDraw();
-      } else {
-        const hit = nodeAt(event.clientX, event.clientY);
-        if (hit !== hovered) {
-          hovered = hit;
-          canvas.classList.toggle('is-node-hover', hit >= 0);
-          requestDraw();
-        }
       }
     }, { signal });
+    canvas.addEventListener('pointermove', event => {
+      if (pinchState || dragging >= 0 || panning) return;
+      const hit = nodeAt(event.clientX, event.clientY);
+      if (hit !== hovered) {
+        hovered = hit;
+        canvas.classList.toggle('is-node-hover', hit >= 0);
+        requestDraw();
+      }
+    }, { signal });
+    canvas.addEventListener('pointerleave', () => {
+      if (dragging >= 0 || panning || hovered === -1) return;
+      hovered = -1;
+      canvas.classList.remove('is-node-hover');
+      requestDraw();
+    }, { signal });
     const endPointer = event => {
+      if (touchPointers.has(event.pointerId)) {
+        touchPointers.delete(event.pointerId);
+        if (touchPointers.size < 2) {
+          pinchState = null;
+          dragging = -1;
+          panning = false;
+          canvas.classList.remove('is-panning');
+        }
+      }
       if (dragging >= 0) {
         const openIndex = dragging;
         dragging = -1;
@@ -1964,16 +2138,7 @@
     window.addEventListener('pointercancel', endPointer, { signal });
     canvas.addEventListener('wheel', event => {
       event.preventDefault();
-      userAdjusted = true;
-      const rect = canvas.getBoundingClientRect();
-      const focusX = event.clientX - rect.left;
-      const focusY = event.clientY - rect.top;
-      const worldX = (focusX - offsetX) / scale;
-      const worldY = (focusY - offsetY) / scale;
-      scale = clamp(scale * Math.exp(-event.deltaY * 0.0018), MIN_ZOOM, MAX_ZOOM);
-      offsetX = focusX - worldX * scale;
-      offsetY = focusY - worldY * scale;
-      requestDraw();
+      zoomAt(Math.exp(-event.deltaY * 0.0018), event.clientX, event.clientY);
     }, { passive: false, signal });
     search.addEventListener('input', () => {
       query = search.value.trim().toLocaleLowerCase();
@@ -2004,6 +2169,8 @@
       userAdjusted = true;
       fitView();
     }, { signal });
+    zoomOutButton.addEventListener('click', () => zoomAt(0.8), { signal });
+    zoomInButton.addEventListener('click', () => zoomAt(1.25), { signal });
 
     resize();
     fitView();
@@ -2070,7 +2237,7 @@
     });
   };
 
-  const renderLocalGraphCanvas = (host, data, fitButton) => {
+  const renderLocalGraphCanvas = (host, data, fitButton, zoomOutButton, zoomInButton) => {
     const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
       .filter(node => node && typeof node === 'object' && typeof node.path === 'string')
       .map(node => {
@@ -2122,6 +2289,8 @@
     let userAdjusted = false;
     let pointerStart = { x: 0, y: 0 };
     let pointerStartOffset = { x: 0, y: 0 };
+    const touchPointers = new Map();
+    let pinchState = null;
     let rafId = 0;
     let colors = null;
     const readColors = () => {
@@ -2261,8 +2430,49 @@
       fitButton.hidden = false;
       fitButton.addEventListener('click', fitToView, { signal });
     }
+    const zoomLocal = factor => {
+      userAdjusted = true;
+      const focusX = width / 2;
+      const focusY = height / 2;
+      const worldX = (focusX - offsetX) / scale;
+      const worldY = (focusY - offsetY) / scale;
+      scale = clamp(scale * factor, MIN_ZOOM, MAX_ZOOM);
+      offsetX = focusX - worldX * scale;
+      offsetY = focusY - worldY * scale;
+      requestDraw();
+    };
+    if (zoomOutButton) {
+      zoomOutButton.hidden = false;
+      zoomOutButton.addEventListener('click', () => zoomLocal(0.8), { signal });
+    }
+    if (zoomInButton) {
+      zoomInButton.hidden = false;
+      zoomInButton.addEventListener('click', () => zoomLocal(1.25), { signal });
+    }
     canvas.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
+      if (event.pointerType === 'touch') {
+        touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }
+      if (touchPointers.size >= 2) {
+        const [first, second] = Array.from(touchPointers.values());
+        const rect = canvas.getBoundingClientRect();
+        const midpointX = (first.x + second.x) / 2 - rect.left;
+        const midpointY = (first.y + second.y) / 2 - rect.top;
+        pinchState = {
+          distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
+          scale,
+          worldX: (midpointX - offsetX) / scale,
+          worldY: (midpointY - offsetY) / scale,
+        };
+        pointerActive = false;
+        pointerNode = -1;
+        dragMoved = true;
+        canvas.classList.remove('is-panning');
+        if (canvas.setPointerCapture) canvas.setPointerCapture(event.pointerId);
+        event.preventDefault();
+        return;
+      }
       pointerActive = true;
       dragMoved = false;
       pointerNode = nodeAt(event.clientX, event.clientY);
@@ -2273,6 +2483,26 @@
       event.preventDefault();
     }, { signal });
     window.addEventListener('pointermove', event => {
+      if (touchPointers.has(event.pointerId)) {
+        touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      }
+      if (pinchState && touchPointers.size >= 2) {
+        const [first, second] = Array.from(touchPointers.values());
+        const distance = Math.max(1, Math.hypot(first.x - second.x, first.y - second.y));
+        const rect = canvas.getBoundingClientRect();
+        const midpointX = (first.x + second.x) / 2 - rect.left;
+        const midpointY = (first.y + second.y) / 2 - rect.top;
+        scale = clamp(
+          pinchState.scale * (distance / pinchState.distance),
+          MIN_ZOOM,
+          MAX_ZOOM
+        );
+        offsetX = midpointX - pinchState.worldX * scale;
+        offsetY = midpointY - pinchState.worldY * scale;
+        userAdjusted = true;
+        requestDraw();
+        return;
+      }
       if (!pointerActive) return;
       const dx = event.clientX - pointerStart.x;
       const dy = event.clientY - pointerStart.y;
@@ -2285,12 +2515,17 @@
       }
     }, { signal });
     const endPointer = event => {
-      if (!pointerActive) return;
-      if (event.type === 'pointerup' && !dragMoved && pointerNode >= 0) {
-        const node = nodes[pointerNode];
-        if (node) openGraphNode(node.path);
+      if (touchPointers.has(event.pointerId)) {
+        touchPointers.delete(event.pointerId);
+        if (touchPointers.size < 2) pinchState = null;
       }
-      pointerActive = false;
+      if (pointerActive) {
+        if (event.type === 'pointerup' && !dragMoved && pointerNode >= 0) {
+          const node = nodes[pointerNode];
+          if (node) openGraphNode(node.path);
+        }
+        pointerActive = false;
+      }
       pointerNode = -1;
       canvas.classList.remove('is-panning');
       if (canvas.releasePointerCapture && canvas.hasPointerCapture && canvas.hasPointerCapture(event.pointerId)) {
@@ -2301,7 +2536,7 @@
     window.addEventListener('pointerup', endPointer, { signal });
     window.addEventListener('pointercancel', endPointer, { signal });
     canvas.addEventListener('pointermove', event => {
-      if (pointerActive) return;
+      if (pointerActive || pinchState) return;
       const hit = nodeAt(event.clientX, event.clientY);
       if (hit !== hovered) {
         hovered = hit;
@@ -2338,6 +2573,8 @@
       themeObserver.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
       if (fitButton) fitButton.hidden = true;
+      if (zoomOutButton) zoomOutButton.hidden = true;
+      if (zoomInButton) zoomInButton.hidden = true;
     };
   };
 
@@ -2376,11 +2613,28 @@
       const fitButton = document.createElement('button');
       fitButton.type = 'button';
       fitButton.className = 'local-graph-fit';
+      fitButton.dataset.localGraphControl = 'fit';
       fitButton.textContent = 'Fit';
       fitButton.title = 'Fit local graph to view';
       fitButton.setAttribute('aria-label', 'Fit local graph to view');
       fitButton.hidden = true;
-      heading.append(title, status, depthSelect, fitButton);
+      const zoomOutButton = document.createElement('button');
+      zoomOutButton.type = 'button';
+      zoomOutButton.className = 'local-graph-fit';
+      zoomOutButton.dataset.localGraphControl = 'zoom-out';
+      zoomOutButton.textContent = '−';
+      zoomOutButton.title = 'Zoom local graph out';
+      zoomOutButton.setAttribute('aria-label', 'Zoom local graph out');
+      zoomOutButton.hidden = true;
+      const zoomInButton = document.createElement('button');
+      zoomInButton.type = 'button';
+      zoomInButton.className = 'local-graph-fit';
+      zoomInButton.dataset.localGraphControl = 'zoom-in';
+      zoomInButton.textContent = '+';
+      zoomInButton.title = 'Zoom local graph in';
+      zoomInButton.setAttribute('aria-label', 'Zoom local graph in');
+      zoomInButton.hidden = true;
+      heading.append(title, status, depthSelect, fitButton, zoomOutButton, zoomInButton);
       const body = document.createElement('div');
       body.className = 'local-graph-body';
       panel.append(heading, body);
@@ -2388,7 +2642,9 @@
     }
     const status = panel.querySelector('.local-graph-status');
     const body = panel.querySelector('.local-graph-body');
-    const fitButton = panel.querySelector('.local-graph-fit');
+    const fitButton = panel.querySelector('[data-local-graph-control="fit"]');
+    const zoomOutButton = panel.querySelector('[data-local-graph-control="zoom-out"]');
+    const zoomInButton = panel.querySelector('[data-local-graph-control="zoom-in"]');
     const depthSelect = panel.querySelector('.local-graph-depth');
     const depth = clamp(Number(store.get('local-graph-depth')) || 1, 1, 3);
     if (depthSelect) {
@@ -2401,6 +2657,8 @@
     body.replaceChildren();
     if (status) status.textContent = '';
     if (fitButton) fitButton.hidden = true;
+    if (zoomOutButton) zoomOutButton.hidden = true;
+    if (zoomInButton) zoomInButton.hidden = true;
     const encoded = currentNotePath();
     if (!encoded) {
       const empty = document.createElement('div');
@@ -2439,7 +2697,7 @@
           body.append(empty);
           return;
         }
-        cleanupView = renderLocalGraphCanvas(body, data, fitButton);
+        cleanupView = renderLocalGraphCanvas(body, data, fitButton, zoomOutButton, zoomInButton);
       } catch (error) {
         if (error.name === 'AbortError' || !body.isConnected) return;
         if (status) status.textContent = 'Unable to load';
@@ -2460,6 +2718,7 @@
   let editModeLoading = false;
   let editSession = null;
   const editDirty = () => !!(editModeActive && editSession && editSession.dirty);
+  const editSaving = () => !!(editModeActive && editSession && editSession.saving);
   const confirmDiscardEdit = () => !editDirty() || window.confirm('Discard unsaved changes?');
   window.addEventListener('beforeunload', event => {
     if (!editDirty()) return;
@@ -2613,14 +2872,17 @@
     }
 
     const cancel = () => {
+      if (session.saving) return;
       if (session.dirty && !window.confirm('Discard unsaved changes?')) return;
       leaveNoteEdit(true);
     };
     const save = async force => {
       if (session.saving) return;
+      const contentToSave = textarea.value;
       session.saving = true;
       saveButton.disabled = true;
       cancelButton.disabled = true;
+      textarea.readOnly = true;
       status.textContent = 'Saving…';
       try {
         const headers = {
@@ -2632,20 +2894,20 @@
         const response = await fetch('/api/note/' + encoded, {
           method: 'POST',
           headers,
-          body: textarea.value,
+          body: contentToSave,
         });
         if (response.status === 409) {
+          if (editSession !== session) return;
+          textarea.readOnly = false;
+          session.saving = false;
+          saveButton.disabled = false;
+          cancelButton.disabled = false;
           const allow = window.confirm('This note changed on disk since you opened it.\n\nOverwrite the version on disk with your edits?');
-          if (editSession === session) {
-            session.saving = false;
-            saveButton.disabled = false;
-            cancelButton.disabled = false;
-            if (!allow) {
-              status.textContent = 'Conflict on disk — reload the note or save again to overwrite';
-              return;
-            }
+          if (!allow) {
+            status.textContent = 'Conflict on disk — reload the note or save again to overwrite';
+            return;
           }
-          if (allow) await save(true);
+          await save(true);
           return;
         }
         if (!response.ok) {
@@ -2657,7 +2919,9 @@
           const data = await response.json();
           if (data && typeof data.etag === 'string') newEtag = data.etag;
         } catch (_) { /* older server response */ }
-        session.original = textarea.value;
+        if (editSession !== session) return;
+        textarea.readOnly = false;
+        session.original = contentToSave;
         session.etag = newEtag;
         session.dirty = false;
         session.saving = false;
@@ -2667,6 +2931,7 @@
         await syncRevisionFromServer();
       } catch (error) {
         if (editSession === session) {
+          textarea.readOnly = false;
           session.saving = false;
           saveButton.disabled = false;
           cancelButton.disabled = false;
@@ -2679,13 +2944,14 @@
 
     textarea.addEventListener('input', updateDirty, { signal });
     textarea.addEventListener('keydown', event => {
+      if (event.isComposing) return;
       const modifier = event.ctrlKey || event.metaKey;
       if (modifier && event.key.toLowerCase() === 's') {
         event.preventDefault();
         save(false);
       } else if (event.key === 'Escape') {
         event.preventDefault();
-        cancel();
+        if (!session.saving) cancel();
       } else if (modifier && !event.shiftKey && event.key.toLowerCase() === 'b') {
         event.preventDefault();
         wrapSelection('**', '**', 'bold text');
@@ -2701,6 +2967,10 @@
   };
 
   const toggleEditMode = async () => {
+    if (editSaving()) {
+      showToast('Wait for the current save to finish.', true);
+      return;
+    }
     if (editModeActive) {
       if (editSession && editSession.dirty && !window.confirm('Discard unsaved changes?')) return;
       leaveNoteEdit(true);
@@ -2751,6 +3021,10 @@
   let navigationController = null;
   let currentLocation = location.pathname + location.search + location.hash;
   const navigateNote = async (url, pushState, options = {}) => {
+    if (!options.skipEditGuard && editSaving()) {
+      showToast('Wait for the save to finish.', true);
+      return false;
+    }
     if (!options.skipEditGuard && editDirty() && !confirmDiscardEdit()) return false;
     const target = new URL(url, location.href);
     let path = target.pathname;
@@ -2761,14 +3035,21 @@
     const isBase = path.startsWith('/base/');
     const isCanvas = path.startsWith('/canvas/');
     const isFile = path.startsWith('/file/');
-    const kind = isGraph ? 'graph' : isNote ? 'note' : isImage ? 'image' : isBase ? 'base' : isCanvas ? 'canvas' : isFile ? 'file' : null;
+    let rootIndexPath = null;
+    let kind = isGraph ? 'graph' : isNote ? 'note' : isImage ? 'image' : isBase ? 'base' : isCanvas ? 'canvas' : isFile ? 'file' : null;
+    if (!kind && path === '/') {
+      rootIndexPath = rootNotePath();
+      if (rootIndexPath) kind = 'note';
+    }
     if (!kind) return false;
     if (navigationController) navigationController.abort();
     navigationController = new AbortController();
     content.classList.add('is-loading');
     const savedScroll = window.scrollY;
     try {
-      const encodedPath = isGraph ? '' : path.replace(/^\/(note|image|base|canvas|file)\//, '');
+      const encodedPath = isGraph
+        ? ''
+        : rootIndexPath || path.replace(/^\/(note|image|base|canvas|file)\//, '');
       const fragmentUrl = isGraph ? '/fragment/graph' : '/fragment/' + kind + '/' + encodedPath;
       const response = await fetch(fragmentUrl, { signal: navigationController.signal, cache: 'default' });
       if (!response.ok) throw new Error('Unable to load view');
@@ -2800,7 +3081,7 @@
       if (kind === 'note' || kind === 'image' || kind === 'file') hydrateBacklinks(encodedPath);
       syncActiveFile();
       if (target.hash) {
-        const id = decodeURIComponent(target.hash.slice(1));
+        const id = decodeFragment(target.hash.slice(1));
         requestAnimationFrame(() => {
           if (scrollToHeading) scrollToHeading(id);
           if (!scrollToHeading) document.getElementById(id)?.scrollIntoView();
@@ -2826,9 +3107,10 @@
     if (!anchor || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || anchor.target) return;
     try {
       const target = new URL(anchor.href, location.href);
-      const localHost = target.hostname === '127.0.0.1' || target.hostname === 'localhost' || target.hostname === '::1';
-      if (localHost && (target.pathname === '/graph' || target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || target.pathname.startsWith('/file/'))) {
+      const sameOrigin = target.origin === location.origin;
+      if (sameOrigin && (target.pathname === '/graph' || target.pathname.startsWith('/note/') || target.pathname.startsWith('/image/') || target.pathname.startsWith('/base/') || target.pathname.startsWith('/canvas/') || target.pathname.startsWith('/file/'))) {
         event.preventDefault();
+        if (mobileQuery.matches) leftSidebar.set(true, false);
         navigateNote(target.href, true);
       }
     } catch (_) { /* not a local URL */ }
@@ -2837,12 +3119,20 @@
     if (mobileQuery.matches && event.target.closest && event.target.closest('a.file')) leftSidebar.set(true);
   });
   window.addEventListener('popstate', () => {
-    if (editDirty() && !confirmDiscardEdit()) {
+    if (editSaving()) {
       history.pushState({}, '', currentLocation);
+      showToast('Wait for the save to finish.', true);
       return;
     }
+    if (editDirty()) {
+      if (!confirmDiscardEdit()) {
+        history.pushState({}, '', currentLocation);
+        return;
+      }
+      leaveNoteEdit(true);
+    }
     if (location.pathname === '/graph' || location.pathname.startsWith('/note/') || location.pathname.startsWith('/image/') || location.pathname.startsWith('/base/') || location.pathname.startsWith('/canvas/') || location.pathname.startsWith('/file/')) {
-      navigateNote(location.href, false);
+      navigateNote(location.href, false, { skipEditGuard: true });
     } else {
       location.reload();
     }
@@ -2855,7 +3145,7 @@
   let revisionInFlight = false;
   const scrollToInitialHash = () => {
     if (!location.hash) return;
-    const id = decodeURIComponent(location.hash.slice(1));
+    const id = decodeFragment(location.hash.slice(1));
     requestAnimationFrame(() => {
       if (scrollToHeading) scrollToHeading(id);
       else document.getElementById(id)?.scrollIntoView({ block: 'start' });
@@ -2983,11 +3273,17 @@
     } catch (_) { /* plain text error */ }
     return text;
   };
+  const cancelArchiveJob = jobId => {
+    if (!jobId) return;
+    archiveRequest('/api/archive/cancel', { job: jobId }).catch(() => {});
+  };
   const failArchive = (error, runId) => {
     if (runId !== undefined && runId !== archiveRunId) return;
     stopArchivePolling();
+    const failedJob = activeArchiveJob;
     archiveBusy = false;
     activeArchiveJob = null;
+    cancelArchiveJob(failedJob);
     setArchiveControlsEnabled(true);
     archiveElements.start.textContent = 'Try again';
     archiveElements.cancel.textContent = 'Close';
@@ -3038,6 +3334,32 @@
     }
   };
   const downloadArchive = async (jobId, filename, archiveBytes, runId) => {
+    if (androidBridge) {
+      const downloadUrl = location.origin + '/archive-download/' + encodeURIComponent(jobId);
+      if (typeof androidBridge.openArchiveDownload === 'function') {
+        try { androidBridge.openArchiveDownload(downloadUrl); } catch (_) { /* fall back to link */ }
+      } else {
+        const link = document.createElement('a');
+        link.href = downloadUrl;
+        link.download = filename || 'vault-archive.zip';
+        link.style.display = 'none';
+        document.body.append(link);
+        link.click();
+        link.remove();
+      }
+      archiveBusy = false;
+      activeArchiveJob = null;
+      setArchiveControlsEnabled(true);
+      archiveElements.start.textContent = 'Create another';
+      archiveElements.cancel.textContent = 'Close';
+      setArchiveProgress({
+        label: 'Archive download opened in browser',
+        percent: 100,
+        detail: filename || 'vault-archive.zip'
+      });
+      showToast('Opening archive download in the browser.');
+      return;
+    }
     setArchiveProgress({
       label: 'Downloading archive…',
       percent: 0,
@@ -3140,9 +3462,11 @@
   };
   const closeArchiveDialog = () => {
     stopArchivePolling();
+    const job = activeArchiveJob;
     archiveRunId++;
     archiveBusy = false;
     activeArchiveJob = null;
+    cancelArchiveJob(job);
     if (archiveElements.dialog) archiveElements.dialog.hidden = true;
     body.classList.remove('archive-open');
   };
@@ -3150,9 +3474,11 @@
     if (!archiveElements.dialog) return;
     if (palette.isOpen()) palette.close();
     stopArchivePolling();
+    const oldJob = activeArchiveJob;
+    activeArchiveJob = null;
+    cancelArchiveJob(oldJob);
     archiveRunId++;
     archiveBusy = false;
-    activeArchiveJob = null;
     archiveElements.progress.hidden = true;
     archiveElements.progress.dataset.state = 'running';
     archiveElements.start.disabled = false;
@@ -3339,6 +3665,7 @@
   let pendingShortcuts = {};
   let recordingShortcutId = null;
   let shortcutsSaving = false;
+  let shortcutsPreviousFocus = null;
 
   const showShortcutsError = message => {
     if (!shortcutsElements.error) return;
@@ -3374,12 +3701,54 @@
     input.placeholder = 'Press keys…';
     showShortcutsError('');
   };
+  const canonicalModifier = part => {
+    const name = String(part || '').trim().toLowerCase();
+    if (name === 'ctrl' || name === 'control') return 'Ctrl';
+    if (name === 'alt' || name === 'option') return 'Alt';
+    if (name === 'shift') return 'Shift';
+    if (name === 'meta' || name === 'cmd' || name === 'command' || name === 'super') return 'Meta';
+    return null;
+  };
+  const canonicalKey = raw => {
+    const value = String(raw || '').trim();
+    if (!value || /[\s\u0000-\u001f\u007f]/.test(value)) return null;
+    if ([...value].length === 1) {
+      return /^[a-z]$/.test(value) ? value.toUpperCase() : value;
+    }
+    const named = {
+      space: 'Space', enter: 'Enter', escape: 'Escape', esc: 'Escape', tab: 'Tab',
+      backspace: 'Backspace', delete: 'Delete', insert: 'Insert', home: 'Home', end: 'End',
+      pageup: 'PageUp', pagedown: 'PageDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight',
+      arrowup: 'ArrowUp', arrowdown: 'ArrowDown'
+    };
+    const lower = value.toLowerCase();
+    if (named[lower]) return named[lower];
+    const functionKey = /^f([1-9]|1[0-9]|2[0-4])$/.exec(lower);
+    return functionKey ? 'F' + functionKey[1] : null;
+  };
+  const canonicalShortcut = raw => {
+    const value = String(raw || '').trim();
+    if (!value || ['off', 'none', 'disabled'].includes(value.toLowerCase())) return '';
+    const parts = value.split('+').map(part => part.trim());
+    if (parts.length < 2) return null;
+    const key = canonicalKey(parts[parts.length - 1]);
+    if (!key) return null;
+    const modifiers = new Set();
+    for (const part of parts.slice(0, -1)) {
+      const modifier = canonicalModifier(part);
+      if (!modifier || modifiers.has(modifier)) return null;
+      modifiers.add(modifier);
+    }
+    if (!modifiers.size) return null;
+    const ordered = ['Ctrl', 'Alt', 'Shift', 'Meta'].filter(name => modifiers.has(name));
+    return ordered.join('+') + '+' + key;
+  };
   const handleShortcutKey = (event, input) => {
     const id = input.dataset.commandId;
     if (recordingShortcutId !== id) return;
     event.preventDefault();
     event.stopPropagation();
-    if (event.repeat) return;
+    if (event.repeat || event.isComposing) return;
     if (event.key === 'Escape') {
       input.blur();
       return;
@@ -3399,17 +3768,21 @@
       showShortcutsError('Shortcuts need at least one modifier: Ctrl, Alt, Shift, or Meta.');
       return;
     }
-    let key = event.key;
-    if (key === ' ') key = 'Space';
-    else if (key === 'Esc') key = 'Escape';
+    const key = logicalKeyFromEvent(event);
+    if (!key) {
+      showShortcutsError('That key cannot be used in a shortcut.');
+      return;
+    }
     if (key === '+') {
       showShortcutsError('The + key cannot be used in a shortcut because it separates modifiers.');
       return;
     }
-    if (key.length === 1) key = key.toUpperCase();
     const candidate = modifiers.join('+') + '+' + key;
-    const duplicate = Object.entries(pendingShortcuts).find(([otherId, value]) =>
-      otherId !== id && value && value.toLowerCase() === candidate.toLowerCase());
+    const candidateCanonical = canonicalShortcut(candidate);
+    const duplicate = Object.entries(pendingShortcuts).find(([otherId, value]) => {
+      if (otherId === id || !value) return false;
+      return canonicalShortcut(value) === candidateCanonical;
+    });
     if (duplicate) {
       showShortcutsError('That shortcut is already assigned to “' + commandTitleById(duplicate[0]) + '”.');
       return;
@@ -3423,11 +3796,16 @@
     if (shortcutsElements.dialog) shortcutsElements.dialog.hidden = true;
     body.classList.remove('shortcuts-open');
     showShortcutsError('');
+    if (shortcutsPreviousFocus && shortcutsPreviousFocus.isConnected) {
+      shortcutsPreviousFocus.focus();
+    }
+    shortcutsPreviousFocus = null;
   };
   const openShortcutsDialog = () => {
     if (!shortcutsElements.dialog) return;
     if (palette.isOpen()) palette.close();
     if (archiveElements.dialog && !archiveElements.dialog.hidden) closeArchiveDialog();
+    shortcutsPreviousFocus = document.activeElement;
     pendingShortcuts = {};
     commands.forEach(command => {
       pendingShortcuts[command.id] = BINDINGS[command.id] || '';
@@ -3474,6 +3852,7 @@
     body.classList.add('shortcuts-open');
     showShortcutsError('');
     if (shortcutsElements.save) shortcutsElements.save.disabled = false;
+    if (shortcutsElements.close) shortcutsElements.close.focus();
   };
   const applyBindings = bindings => {
     if (!bindings || typeof bindings !== 'object') return;
@@ -3625,19 +4004,39 @@
     if (key.length === 1) return key.toUpperCase();
     return key;
   }
+  function logicalKeyFromEvent(event) {
+    const code = event.code || '';
+    const letter = /^Key([A-Z])$/.exec(code);
+    if (letter && (isMac || event.altKey)) return letter[1];
+    const digit = /^Digit(\d)$/.exec(code);
+    if (digit && (isMac || event.altKey)) return digit[1];
+    const named = {
+      Space: 'Space', Enter: 'Enter', NumpadEnter: 'Enter', Escape: 'Escape', Tab: 'Tab',
+      Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
+      PageUp: 'PageUp', PageDown: 'PageDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+      ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown'
+    };
+    if (named[code]) return named[code];
+    return normalizeKey(event.key || '');
+  }
   const bindingMatches = (binding, event) => {
     if (!binding) return false;
-    const key = normalizeKey(event.key);
-    if (key.toLocaleLowerCase() !== binding.key.toLocaleLowerCase()) return false;
+    const bindingKey = binding.key.toLocaleLowerCase();
+    const eventKeys = new Set([
+      normalizeKey(event.key || '').toLocaleLowerCase(),
+      logicalKeyFromEvent(event).toLocaleLowerCase()
+    ]);
+    if (!eventKeys.has(bindingKey)) return false;
     const modifiers = binding.modifiers;
     if (modifiers.alt !== event.altKey || modifiers.shift !== event.shiftKey) return false;
-    // Ctrl and Cmd are interchangeable for Ctrl bindings on macOS, matching
-    // Obsidian's cross-platform behaviour.
-    if (modifiers.ctrl) {
-      if (isMac ? !(event.ctrlKey || event.metaKey) : !event.ctrlKey) return false;
-      return true;
+    // Ctrl and Cmd are interchangeable for Ctrl-only bindings on macOS,
+    // matching Obsidian's cross-platform behaviour.
+    if (isMac && modifiers.ctrl && !modifiers.meta) {
+      if (!(event.ctrlKey || event.metaKey)) return false;
+    } else if (modifiers.ctrl !== event.ctrlKey || modifiers.meta !== event.metaKey) {
+      return false;
     }
-    return modifiers.meta === event.metaKey && !event.ctrlKey;
+    return true;
   };
   const formatShortcut = binding => {
     if (!binding) return '';
@@ -3668,6 +4067,7 @@
   const paletteList = document.getElementById('command-list');
   let paletteItems = [];
   let paletteIndex = 0;
+  let palettePreviousFocus = null;
 
   const renderPalette = query => {
     const tokens = normalizeSearchTokens(query);
@@ -3718,6 +4118,7 @@
     isOpen() { return !paletteElement.hidden; },
     open() {
       if (this.isOpen()) return;
+      palettePreviousFocus = document.activeElement;
       paletteInput.value = '';
       paletteIndex = 0;
       renderPalette('');
@@ -3729,6 +4130,10 @@
       paletteElement.hidden = true;
       body.classList.remove('command-open');
       paletteInput.blur();
+      if (palettePreviousFocus && palettePreviousFocus.isConnected) {
+        palettePreviousFocus.focus();
+      }
+      palettePreviousFocus = null;
     },
     run(command) {
       this.close();
@@ -3740,6 +4145,7 @@
     renderPalette(paletteInput.value);
   });
   paletteInput.addEventListener('keydown', event => {
+    if (event.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       palette.close();
@@ -3788,7 +4194,13 @@
       }
       return;
     }
-    if (palette.isOpen()) return;
+    if (palette.isOpen()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        palette.close();
+      }
+      return;
+    }
     if (editModeActive && editSession && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
       event.preventDefault();
       editSession.save();
@@ -3837,6 +4249,13 @@
     setWrap(side, !getWrap(side));
   });
   mobileQuery.addEventListener('change', () => {
+    if (mobileQuery.matches) {
+      leftSidebar.set(true, false);
+      rightSidebar.set(true, false);
+    } else {
+      root.dataset.navHidden = String(store.get('sidebar-hidden') === '1');
+      root.dataset.rightHidden = String(store.get('right-sidebar-hidden') === '1');
+    }
     leftSidebar.sync();
     rightSidebar.sync();
   });

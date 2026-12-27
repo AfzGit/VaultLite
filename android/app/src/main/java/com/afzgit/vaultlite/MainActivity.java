@@ -57,8 +57,8 @@ public class MainActivity extends Activity {
     private WebView webView;
     private SharedPreferences preferences;
     private volatile Process serverProcess;
-    private String lastLocalUrl;
-    private String lastLanUrl;
+    private volatile String lastLocalUrl;
+    private volatile String lastLanUrl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -180,6 +180,19 @@ public class MainActivity extends Activity {
             public void toggleLauncher() {
                 runOnUiThread(() -> setLauncherVisible(launcherPanel.getVisibility() != View.VISIBLE));
             }
+
+            @JavascriptInterface
+            public void openArchiveDownload(String url) {
+                Uri uri = Uri.parse(url);
+                if (!isVaultLiteUrl(uri)) return;
+                runOnUiThread(() -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    } catch (ActivityNotFoundException ignored) {
+                        statusView.setText("No browser is available to download the archive.");
+                    }
+                });
+            }
         }, "vaultliteAndroid");
 
         launcherPanel = new LinearLayout(this);
@@ -213,9 +226,18 @@ public class MainActivity extends Activity {
                 .getAbsolutePath();
     }
 
+    private boolean isVaultLiteUrl(Uri uri) {
+        if (lastLocalUrl == null) return false;
+        Uri local = Uri.parse(lastLocalUrl);
+        return uri != null
+                && uri.getScheme() != null
+                && "http".equalsIgnoreCase(uri.getScheme())
+                && "127.0.0.1".equals(uri.getHost())
+                && local.getPort() == uri.getPort();
+    }
+
     private boolean handleNavigation(Uri uri) {
-        String host = uri.getHost();
-        if ("127.0.0.1".equals(host) || "localhost".equals(host)) {
+        if (isVaultLiteUrl(uri)) {
             return false;
         }
         try {
@@ -359,8 +381,11 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return !Environment.isExternalStorageManager();
         }
-        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED;
+        boolean readGranted = checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean writeGranted = checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+        return !readGranted || !writeGranted;
     }
 
     private void requestStoragePermission() {
@@ -379,7 +404,10 @@ public class MainActivity extends Activity {
             }
         } else {
             requestPermissions(
-                    new String[] { Manifest.permission.READ_EXTERNAL_STORAGE },
+                    new String[] {
+                            Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    },
                     STORAGE_REQUEST);
         }
     }
@@ -389,11 +417,17 @@ public class MainActivity extends Activity {
             int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == STORAGE_REQUEST) {
-            if (grantResults.length > 0
-                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            boolean allGranted = grantResults.length > 0;
+            for (int result : grantResults) {
+                if (result != PackageManager.PERMISSION_GRANTED) {
+                    allGranted = false;
+                    break;
+                }
+            }
+            if (allGranted) {
                 openVault();
             } else {
-                statusView.setText("Storage permission is required to read that vault.");
+                statusView.setText("Storage read/write permission is required to use that vault.");
             }
         }
     }

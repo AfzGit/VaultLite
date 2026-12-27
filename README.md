@@ -82,7 +82,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - **Video and audio** files (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mp3`, `.wav`, `.ogg`, `.m4a`, `.flac`, and similar) play inside VaultLite with inline media controls. Media serving supports HTTP Range requests for seeking.
 - **Code and text** files (`.js`, `.ts`, `.json`, `.html`, `.css`, `.py`, `.rs`, `.go`, `.c`, `.cpp`, `.java`, `.sh`, `.sql`, `.yaml`, `.toml`, `.ini`, `.txt`, `.csv`, and many more) open in a code viewer with lightweight dependency-free syntax highlighting, line count, file size, Download, and View in browser actions.
 - **Unsupported/binary files** open in a VaultLite page saying the file cannot be displayed, with **Download** and **View in browser** options instead of replacing the app or forcing a raw download.
-- **Download current note or file** is available from the toolbar download button and command palette (raw Markdown for notes, original file bytes for other files). Viewer pages also include direct Download/View in browser actions. In the Android app, direct download links hand off to the system browser via a WebView `DownloadListener`.
+- **Download current note or file** is available from the toolbar download button and command palette (raw Markdown for notes, original file bytes for other files). Viewer pages also include direct Download/View in browser actions. In the Android app, direct download links hand off to the system browser via a WebView `DownloadListener`, and vault archives use a loopback one-time download link handed to the system browser.
 - Raw inline files are served from `/media/<path>`; forced downloads use `/download/<path>` with an attachment filename.
 
 ### Bases and Canvas
@@ -151,7 +151,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Parses link targets and search text once per file into an incremental cache. Live refreshes only re-read changed or new Markdown files, then rebuild compact index maps.
 - Runs the backlink, graph, and search index build off the request path at startup and swaps a coherent snapshot atomically when ready.
 - Caches rendered notes in memory, bounded to approximately 8 MiB by default (`VAULTLITE_NOTE_CACHE_MB`), and parsed frontmatter to 1 MiB (`VAULTLITE_FRONTMATTER_CACHE_MB`). Cached entries refresh when their file size or modification time changes.
-- Polls file metadata for external changes (default 1000 ms, `VAULTLITE_WATCH_MS`) and exposes a lightweight `/revision` endpoint polled by the browser.
+- Polls file metadata for external changes (default 1000 ms, `VAULTLITE_WATCH_MS`, values below 100 ms are clamped to 100 ms) and exposes a lightweight `/revision` endpoint polled by the browser.
 - Serves images as raw bytes through a dedicated `/asset/` endpoint for embeds and standalone image previews. Legacy `/file/` image URLs remain compatible.
 - Adds browser cache headers to images and other static files.
 - Redirects previously generated `127.0.0.1:<port>/file/...` links into the current viewer. `.md` files are always rendered as notes.
@@ -330,7 +330,7 @@ Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/proper
 
 ```sh
 cargo build --locked
-npm install
+npm ci
 npx playwright install chromium
 VAULTLITE_BIN=target/debug/vaultlite npm test
 ```
