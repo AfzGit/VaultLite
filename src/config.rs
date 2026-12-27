@@ -34,6 +34,12 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("download-current", ""),
     ("edit-shortcuts", ""),
     ("toggle-android-launcher", ""),
+    ("show-qr", ""),
+    ("create-note", ""),
+    ("create-folder", ""),
+    ("rename-current", ""),
+    ("move-current", ""),
+    ("delete-current", ""),
     ("exit-app", ""),
     ("open-config-folder", ""),
 ];
@@ -214,12 +220,19 @@ impl UiConfig {
     /// Runtime configuration contains the shortcut bindings plus the vault
     /// name used by Obsidian URIs and the per-session token required by
     /// state-changing local endpoints.
+    #[cfg(test)]
     pub fn to_json_with(&self, vault_name: &str, token: &str) -> String {
+        self.to_json_with_options(vault_name, token, false)
+    }
+
+    pub fn to_json_with_options(&self, vault_name: &str, token: &str, read_only: bool) -> String {
         let mut output = String::from("{\"vaultName\":\"");
         output.push_str(&json_escape(vault_name));
         output.push_str("\",\"token\":\"");
         output.push_str(&json_escape(token));
-        output.push_str("\",\"bindings\":{");
+        output.push_str("\",\"readOnly\":");
+        output.push_str(if read_only { "true" } else { "false" });
+        output.push_str(",\"bindings\":{");
         for (index, (id, shortcut)) in self.bindings.iter().enumerate() {
             if index > 0 {
                 output.push(',');

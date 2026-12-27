@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![cfg_attr(target_os = "android", allow(dead_code))]
 
+mod bases;
 mod config;
 #[cfg(test)]
 mod property_tests;
@@ -12,8 +13,8 @@ use regex::Regex;
 use std::fmt::Write as _;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
 };
 use std::{
     env, fs,
@@ -278,6 +279,7 @@ struct CachedFrontmatter {
     len: u64,
     modified: Option<SystemTime>,
     properties: Arc<Vec<(String, String)>>,
+    values: Arc<serde_yaml::Mapping>,
     bytes: usize,
 }
 
@@ -307,6 +309,13 @@ enum RawLink {
     Markdown(String),
 }
 
+#[derive(Clone)]
+struct TaskItem {
+    done: bool,
+    text: String,
+    text_lower: String,
+}
+
 struct ParsedNote {
     stamp: FileStamp,
     links: Vec<RawLink>,
@@ -314,14 +323,20 @@ struct ParsedNote {
     body_lower: Arc<str>,
     title_lower: Arc<str>,
     path_lower: Arc<str>,
+    tags: Arc<Vec<String>>,
+    tasks: Arc<Vec<TaskItem>>,
 }
 
 struct SearchEntry {
     file_index: usize,
+    title: Arc<str>,
+    path: Arc<str>,
     title_lower: Arc<str>,
     path_lower: Arc<str>,
     body: Arc<str>,
     body_lower: Arc<str>,
+    tags: Arc<Vec<String>>,
+    tasks: Arc<Vec<TaskItem>>,
 }
 
 struct VaultSnapshot {
@@ -331,6 +346,7 @@ struct VaultSnapshot {
     by_target: HashMap<usize, Vec<usize>>,
     by_source: HashMap<usize, Vec<usize>>,
     search: Vec<SearchEntry>,
+    tags: Vec<(String, usize)>,
     graph_json: OnceLock<Arc<str>>,
     ready: bool,
     revision: u64,
@@ -345,6 +361,7 @@ impl VaultSnapshot {
             by_target: HashMap::new(),
             by_source: HashMap::new(),
             search: Vec::new(),
+            tags: Vec::new(),
             graph_json: OnceLock::new(),
             ready: false,
             revision: 0,
@@ -356,6 +373,7 @@ struct AppState {
     root: PathBuf,
     vault: RwLock<Arc<VaultSnapshot>>,
     index_page: Option<PathBuf>,
+    read_only: bool,
     note_cache: Mutex<NoteCache>,
     note_cache_limit: usize,
     frontmatter_cache: Mutex<FrontmatterCache>,
@@ -365,6 +383,8 @@ struct AppState {
     save_lock: Mutex<()>,
     revision: AtomicU64,
     config_json: RwLock<Arc<str>>,
+    local_url: RwLock<String>,
+    lan_url: RwLock<Option<String>>,
     token: String,
 }
 
@@ -897,6 +917,199 @@ fn parse_raw_links(source: &str) -> Vec<RawLink> {
     links
 }
 
+fn parse_frontmatter_mapping(source: &str) -> Option<serde_yaml::Mapping> {
+    let normalized = source.trim_start_matches('\u{feff}');
+    let mut lines = normalized.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim() != "---" {
+        return None;
+    }
+    let mut raw = String::new();
+    let mut closed = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            closed = true;
+            break;
+        }
+        raw.push_str(line);
+    }
+    if !closed {
+        return None;
+    }
+    let value: serde_yaml::Value = serde_yaml::from_str(&raw).ok()?;
+    value.as_mapping().cloned()
+}
+
+fn yaml_get_ci<'a>(
+    mapping: &'a serde_yaml::Mapping,
+    wanted: &str,
+) -> Option<&'a serde_yaml::Value> {
+    mapping.iter().find_map(|(key, value)| {
+        key.as_str()
+            .filter(|key| key.eq_ignore_ascii_case(wanted))
+            .map(|_| value)
+    })
+}
+
+fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-' | '/'))
+    {
+        return None;
+    }
+    if trimmed.chars().all(|character| character.is_numeric()) {
+        return None;
+    }
+    Some(trimmed.to_lowercase())
+}
+
+fn frontmatter_tags(mapping: Option<&serde_yaml::Mapping>) -> Vec<String> {
+    let mut output = BTreeSet::new();
+    let Some(mapping) = mapping else {
+        return Vec::new();
+    };
+    for key in ["tags", "tag"] {
+        let Some(value) = yaml_get_ci(mapping, key) else {
+            continue;
+        };
+        match value {
+            serde_yaml::Value::Sequence(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        if let Some(tag) = normalize_tag(text) {
+                            output.insert(tag);
+                        }
+                    }
+                }
+            }
+            serde_yaml::Value::String(text) => {
+                for part in
+                    text.split(|character: char| character.is_whitespace() || character == ',')
+                {
+                    if let Some(tag) = normalize_tag(part) {
+                        output.insert(tag);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    output.into_iter().collect()
+}
+
+fn extract_note_tags(source: &str, body: &str) -> Vec<String> {
+    let mapping = parse_frontmatter_mapping(source);
+    let mut tags: BTreeSet<String> = frontmatter_tags(mapping.as_ref()).into_iter().collect();
+    let cleaned = preprocess_obsidian(body);
+    let (masked, _) = mask_markdown_code(&cleaned);
+    let chars: Vec<(usize, char)> = masked.char_indices().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].1 != '#' {
+            index += 1;
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|value| chars[value].1);
+        let allowed_previous = previous.is_none_or(|character| {
+            !character.is_alphanumeric() && !matches!(character, '#' | '/' | '\\' | '&' | ':' | '$')
+        });
+        let markdown_target = index >= 2 && chars[index - 1].1 == '(' && chars[index - 2].1 == ']';
+        if !allowed_previous || markdown_target {
+            index += 1;
+            continue;
+        }
+        let start = chars[index].0 + 1;
+        let mut end_index = index + 1;
+        while end_index < chars.len() {
+            let character = chars[end_index].1;
+            if character.is_alphanumeric() || matches!(character, '_' | '-' | '/') {
+                end_index += 1;
+            } else {
+                break;
+            }
+        }
+        if end_index > index + 1 {
+            let end = chars
+                .get(end_index)
+                .map(|(offset, _)| *offset)
+                .unwrap_or(masked.len());
+            if let Some(tag) = normalize_tag(&masked[start..end]) {
+                tags.insert(tag);
+            }
+        }
+        index = end_index.max(index + 1);
+    }
+    tags.into_iter().collect()
+}
+
+fn task_from_line(line: &str) -> Option<(bool, &str)> {
+    let trimmed = line.trim_start();
+    let rest = if let Some(value) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        value
+    } else {
+        let dot = trimmed.find(". ")?;
+        if dot == 0
+            || !trimmed[..dot]
+                .chars()
+                .all(|character| character.is_ascii_digit())
+        {
+            return None;
+        }
+        &trimmed[dot + 2..]
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'[' || bytes[2] != b']' || !bytes[3].is_ascii_whitespace() {
+        return None;
+    }
+    let done = match bytes[1] {
+        b' ' => false,
+        b'x' | b'X' => true,
+        _ => return None,
+    };
+    Some((done, rest[4..].trim()))
+}
+
+fn extract_note_tasks(body: &str) -> Vec<TaskItem> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let flags = code_line_flags(body);
+    let mut tasks = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if flags.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some((done, text)) = task_from_line(line) {
+            tasks.push(TaskItem {
+                done,
+                text: text.to_string(),
+                text_lower: text.to_lowercase(),
+            });
+        }
+    }
+    tasks
+}
+
+fn build_tag_index(search: &[SearchEntry]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in search {
+        for tag in entry.tags.iter() {
+            *counts.entry(tag.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
+    tags.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    tags
+}
+
 fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> ParsedNote {
     let (_properties, body) = split_frontmatter(source);
     let cleaned = preprocess_obsidian(body);
@@ -906,6 +1119,8 @@ fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> Parse
         .map(normalized_rel)
         .unwrap_or_default();
     let body_lower = body.to_lowercase();
+    let tags = Arc::new(extract_note_tags(source, body));
+    let tasks = Arc::new(extract_note_tasks(body));
     ParsedNote {
         stamp,
         links: parse_raw_links(&cleaned),
@@ -913,6 +1128,8 @@ fn parse_note(root: &Path, path: &Path, stamp: FileStamp, source: &str) -> Parse
         body_lower: Arc::from(body_lower),
         title_lower: Arc::from(title.to_lowercase()),
         path_lower: Arc::from(relative.to_lowercase()),
+        tags,
+        tasks,
     }
 }
 
@@ -935,12 +1152,18 @@ fn build_snapshot_links(
             continue;
         };
         let relative_source = source_path.strip_prefix(root).unwrap_or(source_path);
+        let title = stem_title(source_path);
+        let relative_text = normalized_rel(relative_source);
         search.push(SearchEntry {
             file_index: source_index,
+            title: Arc::from(title.as_str()),
+            path: Arc::from(relative_text.as_str()),
             title_lower: note.title_lower.clone(),
             path_lower: note.path_lower.clone(),
             body: note.body.clone(),
             body_lower: note.body_lower.clone(),
+            tags: note.tags.clone(),
+            tasks: note.tasks.clone(),
         });
 
         let mut targets: Vec<usize> = Vec::with_capacity(note.links.len());
@@ -1047,13 +1270,20 @@ fn json_string(value: &str) -> String {
     format!("\"{}\"", config::json_escape(value))
 }
 
-fn snippet_around(body: &str, match_byte: Option<usize>) -> String {
+fn snippet_around_mode(body: &str, match_byte: Option<usize>, lower_offsets: bool) -> String {
     const BEFORE: usize = 48;
     const AFTER: usize = 160;
     if body.is_empty() {
         return String::new();
     }
     let match_char = match_byte.map(|byte| {
+        if !lower_offsets {
+            let mut boundary = byte.min(body.len());
+            while boundary > 0 && !body.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            return body[..boundary].chars().count();
+        }
         let mut lower_offset = 0usize;
         let mut original_chars = 0usize;
         for character in body.chars() {
@@ -1110,50 +1340,579 @@ fn snippet_around(body: &str, match_byte: Option<usize>) -> String {
     output
 }
 
-fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> String {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut ranked: Vec<(i64, usize, Option<usize>, usize)> = Vec::new();
-    if !tokens.is_empty() {
-        for (entry_index, entry) in snapshot.search.iter().enumerate() {
-            let lower = entry.body_lower.as_ref();
-            let mut score = 0i64;
-            let mut matched = true;
-            let mut earliest_body: Option<usize> = None;
-            for token in &tokens {
-                let title_pos = entry.title_lower.find(token.as_str());
-                let path_pos = entry.path_lower.find(token.as_str());
-                let mut body_pos = None;
-                let mut body_count = 0i64;
-                for (position, _) in lower.match_indices(token.as_str()) {
-                    if body_pos.is_none() {
-                        body_pos = Some(position);
-                    }
-                    body_count += 1;
-                    if body_count >= 25 {
+#[cfg(test)]
+fn snippet_around(body: &str, match_byte: Option<usize>) -> String {
+    snippet_around_mode(body, match_byte, true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchField {
+    Any,
+    Content,
+    File,
+    Path,
+    Tag,
+    Task,
+    TaskTodo,
+    TaskDone,
+}
+
+#[derive(Clone, Debug)]
+enum SearchExpr {
+    And(Vec<SearchExpr>),
+    Or(Vec<SearchExpr>),
+    Not(Box<SearchExpr>),
+    Term(SearchField, String),
+}
+
+#[derive(Clone, Debug)]
+enum SearchTokenKind {
+    LParen,
+    RParen,
+    Word {
+        text: String,
+        quoted: bool,
+        negated: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SearchToken {
+    kind: SearchTokenKind,
+}
+
+#[derive(Debug)]
+struct ParsedSearch {
+    expr: Option<SearchExpr>,
+    match_case: bool,
+    terms: Vec<String>,
+}
+
+fn tokenize_search_query(query: &str) -> Vec<SearchToken> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if chars[index] == '(' {
+            tokens.push(SearchToken {
+                kind: SearchTokenKind::LParen,
+            });
+            index += 1;
+            continue;
+        }
+        if chars[index] == ')' {
+            tokens.push(SearchToken {
+                kind: SearchTokenKind::RParen,
+            });
+            index += 1;
+            continue;
+        }
+        let mut negated = false;
+        if chars[index] == '-'
+            && index + 1 < chars.len()
+            && !chars[index + 1].is_whitespace()
+            && chars[index + 1] != '('
+            && chars[index + 1] != ')'
+        {
+            negated = true;
+            index += 1;
+        }
+        let mut text = String::new();
+        let mut quoted = false;
+        while index < chars.len()
+            && !chars[index].is_whitespace()
+            && chars[index] != '('
+            && chars[index] != ')'
+        {
+            if chars[index] == '"' {
+                quoted = true;
+                index += 1;
+                while index < chars.len() {
+                    if chars[index] == '\\' && index + 1 < chars.len() {
+                        text.push(chars[index + 1]);
+                        index += 2;
+                    } else if chars[index] == '"' {
+                        index += 1;
                         break;
+                    } else {
+                        text.push(chars[index]);
+                        index += 1;
                     }
                 }
-                if title_pos.is_none() && path_pos.is_none() && body_pos.is_none() {
-                    matched = false;
-                    break;
+            } else if chars[index] == '\\' && index + 1 < chars.len() {
+                text.push(chars[index + 1]);
+                index += 2;
+            } else {
+                text.push(chars[index]);
+                index += 1;
+            }
+        }
+        if !text.is_empty() {
+            tokens.push(SearchToken {
+                kind: SearchTokenKind::Word {
+                    text,
+                    quoted,
+                    negated,
+                },
+            });
+        }
+    }
+    tokens
+}
+
+struct SearchParser {
+    tokens: Vec<SearchToken>,
+    index: usize,
+}
+
+impl SearchParser {
+    fn peek(&self) -> Option<&SearchTokenKind> {
+        self.tokens.get(self.index).map(|token| &token.kind)
+    }
+
+    fn next(&mut self) -> Option<SearchTokenKind> {
+        let token = self.tokens.get(self.index).map(|token| token.kind.clone());
+        if token.is_some() {
+            self.index += 1;
+        }
+        token
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Option<SearchExpr> {
+        if depth > 32 {
+            return None;
+        }
+        let mut branches = vec![self.parse_and(depth + 1)?];
+        loop {
+            match self.peek() {
+                Some(SearchTokenKind::Word {
+                    text,
+                    quoted: false,
+                    negated: false,
+                }) if text.eq_ignore_ascii_case("or") || text == "|" => {
+                    self.next();
                 }
-                if title_pos.is_some() {
-                    score += 140;
+                _ => break,
+            }
+            branches.push(self.parse_and(depth + 1)?);
+        }
+        if branches.len() == 1 {
+            Some(
+                branches
+                    .pop()
+                    .unwrap_or_else(|| SearchExpr::And(Vec::new())),
+            )
+        } else {
+            Some(SearchExpr::Or(branches))
+        }
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Option<SearchExpr> {
+        let mut branches = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some(SearchTokenKind::RParen) => break,
+                Some(SearchTokenKind::Word {
+                    text,
+                    quoted: false,
+                    negated: false,
+                }) if text.eq_ignore_ascii_case("or") || text == "|" => break,
+                Some(SearchTokenKind::Word {
+                    text,
+                    quoted: false,
+                    negated: false,
+                }) if text.eq_ignore_ascii_case("and") => {
+                    self.next();
+                    continue;
                 }
-                if path_pos.is_some() {
-                    score += 45;
-                }
-                if let Some(position) = body_pos {
-                    score += 12 + body_count * 4;
-                    earliest_body = Some(earliest_body.map_or(position, |old| old.min(position)));
+                _ => {}
+            }
+            branches.push(self.parse_unary(depth + 1)?);
+        }
+        if branches.is_empty() {
+            None
+        } else if branches.len() == 1 {
+            branches.pop()
+        } else {
+            Some(SearchExpr::And(branches))
+        }
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Option<SearchExpr> {
+        if depth > 32 {
+            return None;
+        }
+        match self.next()? {
+            SearchTokenKind::LParen => {
+                let expr = self.parse_or(depth + 1)?;
+                match self.next()? {
+                    SearchTokenKind::RParen => Some(expr),
+                    _ => None,
                 }
             }
-            if matched {
-                ranked.push((score, entry.file_index, earliest_body, entry_index));
+            SearchTokenKind::RParen => None,
+            SearchTokenKind::Word {
+                text,
+                quoted,
+                negated,
+            } => {
+                let mut field = SearchField::Any;
+                let mut value = text;
+                if let Some((prefix, rest)) = value.split_once(':') {
+                    let mapped = match prefix.to_ascii_lowercase().as_str() {
+                        "file" => Some(SearchField::File),
+                        "path" => Some(SearchField::Path),
+                        "tag" => Some(SearchField::Tag),
+                        "content" => Some(SearchField::Content),
+                        "task" => Some(SearchField::Task),
+                        "task-todo" => Some(SearchField::TaskTodo),
+                        "task-done" => Some(SearchField::TaskDone),
+                        _ => None,
+                    };
+                    if let Some(mapped) = mapped {
+                        field = mapped;
+                        value = rest.to_string();
+                    }
+                }
+                if field == SearchField::Tag {
+                    value = value.trim_start_matches('#').to_lowercase();
+                }
+                if quoted && value.is_empty() {
+                    return None;
+                }
+                let term = SearchExpr::Term(field, value);
+                if negated {
+                    Some(SearchExpr::Not(Box::new(term)))
+                } else {
+                    Some(term)
+                }
+            }
+        }
+    }
+}
+
+fn collect_search_terms(expr: &SearchExpr, terms: &mut Vec<String>) {
+    match expr {
+        SearchExpr::And(items) | SearchExpr::Or(items) => {
+            for item in items {
+                collect_search_terms(item, terms);
+            }
+        }
+        SearchExpr::Not(inner) => collect_search_terms(inner, terms),
+        SearchExpr::Term(field, value) => {
+            if value.is_empty() {
+                return;
+            }
+            if *field == SearchField::Tag {
+                if !terms.iter().any(|existing| existing == value) {
+                    terms.push(value.clone());
+                }
+                return;
+            }
+            if !terms.iter().any(|existing| existing == value) {
+                terms.push(value.clone());
+            }
+        }
+    }
+}
+
+fn parse_search_query(query: &str) -> ParsedSearch {
+    let tokens = tokenize_search_query(query);
+    let mut filtered = Vec::new();
+    let mut match_case = false;
+    for token in tokens {
+        if let SearchTokenKind::Word {
+            text,
+            quoted: false,
+            negated: false,
+        } = &token.kind
+        {
+            let lower = text.to_ascii_lowercase();
+            if lower == "match-case" || lower == "ignore-case" {
+                match_case = lower == "match-case";
+                continue;
+            }
+            if let Some((name, _)) = lower.split_once(':') {
+                if name == "match-case" || name == "ignore-case" {
+                    let (_, raw_value) = text.split_once(':').unwrap_or(("", ""));
+                    let truth = match raw_value.trim().to_ascii_lowercase().as_str() {
+                        "" | "true" | "yes" | "on" | "1" => Some(true),
+                        "false" | "no" | "off" | "0" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(truth) = truth {
+                        match_case = if name == "match-case" { truth } else { !truth };
+                        continue;
+                    }
+                    // Prefix form such as `match-case:Needle`: set the mode and
+                    // search for the remaining text as its own term.
+                    match_case = name == "match-case";
+                    if !raw_value.is_empty() {
+                        filtered.push(SearchToken {
+                            kind: SearchTokenKind::Word {
+                                text: raw_value.to_string(),
+                                quoted: false,
+                                negated: false,
+                            },
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        filtered.push(token);
+    }
+    let mut parser = SearchParser {
+        tokens: filtered,
+        index: 0,
+    };
+    let mut expr = parser.parse_or(0);
+    if parser.index < parser.tokens.len() {
+        expr = None;
+    }
+    if expr.is_none() && !query.trim().is_empty() {
+        expr = Some(SearchExpr::Term(SearchField::Any, query.trim().to_string()));
+    }
+    let mut terms = Vec::new();
+    if let Some(expr) = &expr {
+        collect_search_terms(expr, &mut terms);
+    }
+    ParsedSearch {
+        expr,
+        match_case,
+        terms,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return text.contains(pattern);
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for token in pattern {
+        let mut current = vec![false; text.len() + 1];
+        if token == '*' {
+            current[0] = previous[0];
+            for index in 1..=text.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=text.len() {
+                current[index] = previous[index - 1]
+                    && (token == '?' || token.eq_ignore_ascii_case(&text[index - 1]));
+            }
+        }
+        previous = current;
+    }
+    previous[text.len()]
+}
+
+fn find_term_hits(haystack: &str, needle: &str, limit: usize) -> Option<(Option<usize>, i64)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let first = haystack.find(needle);
+    let first = first?;
+    let mut count = 0i64;
+    for _ in haystack.match_indices(needle).take(limit) {
+        count += 1;
+    }
+    Some((Some(first), count))
+}
+
+#[derive(Clone, Copy)]
+struct SearchMatch {
+    score: i64,
+    earliest_body: Option<usize>,
+}
+
+fn evaluate_search_term(
+    entry: &SearchEntry,
+    field: SearchField,
+    value: &str,
+    match_case: bool,
+) -> Option<SearchMatch> {
+    let title = if match_case {
+        entry.title.as_ref()
+    } else {
+        entry.title_lower.as_ref()
+    };
+    let path = if match_case {
+        entry.path.as_ref()
+    } else {
+        entry.path_lower.as_ref()
+    };
+    let body = if match_case {
+        entry.body.as_ref()
+    } else {
+        entry.body_lower.as_ref()
+    };
+    let needle = if match_case {
+        value.to_string()
+    } else {
+        value.to_lowercase()
+    };
+    let mut score = 0i64;
+    let mut matched = false;
+    let mut earliest_body = None;
+    match field {
+        SearchField::Any | SearchField::Content | SearchField::File | SearchField::Path => {
+            let wildcard = needle.contains(['*', '?']);
+            if (field == SearchField::Any || field == SearchField::File)
+                && ((wildcard && wildcard_match(&needle, title))
+                    || (!wildcard && !needle.is_empty() && title.contains(&needle)))
+            {
+                score += 140;
+                matched = true;
+            }
+            if (field == SearchField::Any
+                || field == SearchField::Path
+                || field == SearchField::File)
+                && ((wildcard && wildcard_match(&needle, path))
+                    || (!wildcard && !needle.is_empty() && path.contains(&needle)))
+            {
+                score += 45;
+                matched = true;
+            }
+            if field == SearchField::Any || field == SearchField::Content {
+                if let Some((position, count)) = find_term_hits(body, &needle, 25) {
+                    score += 12 + count * 4;
+                    earliest_body = position;
+                    matched = true;
+                }
+            }
+        }
+        SearchField::Tag => {
+            if value.is_empty() {
+                if !entry.tags.is_empty() {
+                    score += 60;
+                    matched = true;
+                }
+            } else {
+                let needle = value.trim_start_matches('#').to_lowercase();
+                let mut hits = 0i64;
+                for tag in entry.tags.iter() {
+                    let hit = if needle.contains(['*', '?']) {
+                        wildcard_match(&needle, tag)
+                    } else {
+                        tag == &needle || tag.starts_with(&format!("{}/", needle))
+                    };
+                    if hit {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    score += 60 + hits.min(25) * 4;
+                    matched = true;
+                }
+            }
+        }
+        SearchField::Task | SearchField::TaskTodo | SearchField::TaskDone => {
+            let mut hits = 0i64;
+            let needle = if match_case {
+                value.to_string()
+            } else {
+                value.to_lowercase()
+            };
+            for task in entry.tasks.iter() {
+                if field == SearchField::TaskTodo && task.done {
+                    continue;
+                }
+                if field == SearchField::TaskDone && !task.done {
+                    continue;
+                }
+                let task_text = if match_case {
+                    task.text.as_str()
+                } else {
+                    task.text_lower.as_str()
+                };
+                if needle.is_empty() || task_text.contains(&needle) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                score += 35 + hits.min(25) * 4;
+                matched = true;
+            }
+        }
+    }
+    if matched {
+        Some(SearchMatch {
+            score,
+            earliest_body,
+        })
+    } else {
+        None
+    }
+}
+
+fn evaluate_search_expr(
+    entry: &SearchEntry,
+    expr: &SearchExpr,
+    match_case: bool,
+) -> Option<SearchMatch> {
+    match expr {
+        SearchExpr::And(items) => {
+            let mut score = 0i64;
+            let mut earliest_body = None;
+            for item in items {
+                let result = evaluate_search_expr(entry, item, match_case)?;
+                score += result.score;
+                if let Some(position) = result.earliest_body {
+                    earliest_body =
+                        Some(earliest_body.map_or(position, |old: usize| old.min(position)));
+                }
+            }
+            Some(SearchMatch {
+                score,
+                earliest_body,
+            })
+        }
+        SearchExpr::Or(items) => {
+            let mut best: Option<SearchMatch> = None;
+            for item in items {
+                if let Some(result) = evaluate_search_expr(entry, item, match_case) {
+                    let replace = best.is_none_or(|current| result.score > current.score);
+                    if replace {
+                        best = Some(result);
+                    }
+                }
+            }
+            best
+        }
+        SearchExpr::Not(inner) => {
+            if evaluate_search_expr(entry, inner, match_case).is_some() {
+                None
+            } else {
+                Some(SearchMatch {
+                    score: 0,
+                    earliest_body: None,
+                })
+            }
+        }
+        SearchExpr::Term(field, value) => evaluate_search_term(entry, *field, value, match_case),
+    }
+}
+
+fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> String {
+    let parsed_query = parse_search_query(query);
+    let mut ranked: Vec<(i64, usize, Option<usize>, usize)> = Vec::new();
+    if let Some(expr) = &parsed_query.expr {
+        for (entry_index, entry) in snapshot.search.iter().enumerate() {
+            if let Some(result) = evaluate_search_expr(entry, expr, parsed_query.match_case) {
+                ranked.push((
+                    result.score,
+                    entry.file_index,
+                    result.earliest_body,
+                    entry_index,
+                ));
             }
         }
     }
@@ -1174,7 +1933,7 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
             .map(normalized_rel)
             .unwrap_or_default();
         let title = stem_title(path);
-        let mut snippet = snippet_around(&entry.body, earliest_body);
+        let mut snippet = snippet_around_mode(&entry.body, earliest_body, !parsed_query.match_case);
         if snippet.is_empty() {
             snippet = relative.clone();
         }
@@ -1188,7 +1947,14 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
     }
     let mut output = String::from("{\"query\":");
     output.push_str(&json_string(query));
-    output.push_str(",\"results\":[");
+    output.push_str(",\"terms\":[");
+    for (index, term) in parsed_query.terms.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(&json_string(term));
+    }
+    output.push_str("],\"results\":[");
     for (index, item) in results.iter().enumerate() {
         if index > 0 {
             output.push(',');
@@ -1198,6 +1964,79 @@ fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> S
     output.push_str("]}");
     output
 }
+fn qr_svg_for(text: &str) -> Option<String> {
+    use qrcode::{Color, EcLevel, QrCode};
+    let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M)
+        .or_else(|_| QrCode::new(text.as_bytes()))
+        .ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let size = width + quiet * 2;
+    let mut path = String::new();
+    for (index, color) in code.to_colors().into_iter().enumerate() {
+        if color == Color::Dark {
+            let x = index % width + quiet;
+            let y = index / width + quiet;
+            let _ = write!(path, "M{x} {y}h1v1h-1z");
+        }
+    }
+    Some(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {size} {size}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code\"><rect width=\"{size}\" height=\"{size}\" fill=\"#fff\"/><path d=\"{path}\" fill=\"#000\"/></svg>"
+    ))
+}
+
+fn network_info_json(state: &AppState) -> String {
+    let local = state
+        .local_url
+        .read()
+        .map(|value| value.clone())
+        .unwrap_or_default();
+    let lan = state.lan_url.read().ok().and_then(|value| value.clone());
+    format!(
+        "{{\"localUrl\":{},\"lanUrl\":{},\"readOnly\":{}}}",
+        json_string(&local),
+        lan.as_deref()
+            .map(json_string)
+            .unwrap_or_else(|| "null".into()),
+        if state.read_only { "true" } else { "false" }
+    )
+}
+
+fn qr_target(state: &AppState) -> Option<String> {
+    let lan = state
+        .lan_url
+        .read()
+        .ok()
+        .and_then(|value| value.clone())
+        .filter(|value| !value.is_empty());
+    if lan.is_some() {
+        return lan;
+    }
+    state
+        .local_url
+        .read()
+        .ok()
+        .map(|value| value.clone())
+        .filter(|value| !value.is_empty())
+}
+
+fn tags_snapshot_json(snapshot: &VaultSnapshot) -> String {
+    let mut output = String::from("{\"tags\":[");
+    for (index, (tag, count)) in snapshot.tags.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        let _ = write!(
+            output,
+            "{{\"tag\":{},\"count\":{}}}",
+            json_string(tag),
+            count
+        );
+    }
+    output.push_str("]}");
+    output
+}
+
 fn parse_query_parameter(query: &str, wanted: &str) -> Option<String> {
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1281,6 +2120,7 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         *cache = next;
         build_snapshot_links(&state.root, &index, &cache)
     };
+    let tags = build_tag_index(&search);
     let revision = if bump_revision {
         previous.revision.saturating_add(1)
     } else {
@@ -1293,6 +2133,7 @@ fn rebuild_snapshot(state: &AppState, bump_revision: bool, force: bool) -> bool 
         by_target,
         by_source,
         search,
+        tags,
         graph_json: OnceLock::new(),
         ready: true,
         revision,
@@ -1361,6 +2202,7 @@ fn refresh_after_save(state: &AppState, path: &Path) {
             .unwrap_or_else(|error| error.into_inner());
         build_snapshot_links(&state.root, &previous.index, &cache)
     };
+    let tags = build_tag_index(&search);
     let revision = previous.revision.saturating_add(1);
     let snapshot = Arc::new(VaultSnapshot {
         index: Arc::clone(&previous.index),
@@ -1369,6 +2211,7 @@ fn refresh_after_save(state: &AppState, path: &Path) {
         by_target,
         by_source,
         search,
+        tags,
         graph_json: OnceLock::new(),
         ready: true,
         revision,
@@ -1392,27 +2235,38 @@ fn spawn_vault_watcher(state: &Arc<AppState>) {
         let Some(state) = weak.upgrade() else {
             break;
         };
+        cleanup_archive_jobs(&state);
         if !state.snapshot().ready {
             continue;
         }
         if rebuild_snapshot(&state, true, false) {
             eprintln!("Vault changes detected; index updated");
         }
-        cleanup_archive_jobs(&state);
     });
 }
 
-fn build_app_state(root: PathBuf, index_page: Option<PathBuf>) -> Arc<AppState> {
+fn build_app_state(root: PathBuf, index_page: Option<PathBuf>, read_only: bool) -> Arc<AppState> {
     let token = session_token();
-    let config_json = UiConfig::load().to_json_with(&vault_name(&root), &token);
-    build_app_state_with_config(root, index_page, token, config_json)
+    let config_json = UiConfig::load().to_json_with_options(&vault_name(&root), &token, read_only);
+    build_app_state_with_config_options(root, index_page, token, config_json, read_only)
 }
 
+#[cfg(test)]
 fn empty_app_state(
     root: PathBuf,
     index_page: Option<PathBuf>,
     token: String,
     config_json: String,
+) -> Arc<AppState> {
+    empty_app_state_with_options(root, index_page, token, config_json, false)
+}
+
+fn empty_app_state_with_options(
+    root: PathBuf,
+    index_page: Option<PathBuf>,
+    token: String,
+    config_json: String,
+    read_only: bool,
 ) -> Arc<AppState> {
     let (index, stamps) = VaultIndex::build_with_stamps(&root);
     let nav_html = nav(&root, Path::new(""));
@@ -1425,6 +2279,7 @@ fn empty_app_state(
         root,
         vault: RwLock::new(snapshot),
         index_page,
+        read_only,
         note_cache: Mutex::new(NoteCache::default()),
         note_cache_limit: env_cache_limit("VAULTLITE_NOTE_CACHE_MB", 8 * 1024 * 1024),
         frontmatter_cache: Mutex::new(frontmatter_cache),
@@ -1434,17 +2289,20 @@ fn empty_app_state(
         save_lock: Mutex::new(()),
         revision: AtomicU64::new(0),
         config_json: RwLock::new(Arc::from(config_json)),
+        local_url: RwLock::new(String::new()),
+        lan_url: RwLock::new(None),
         token,
     })
 }
 
-fn build_app_state_with_config(
+fn build_app_state_with_config_options(
     root: PathBuf,
     index_page: Option<PathBuf>,
     token: String,
     config_json: String,
+    read_only: bool,
 ) -> Arc<AppState> {
-    let state = empty_app_state(root, index_page, token, config_json);
+    let state = empty_app_state_with_options(root, index_page, token, config_json, read_only);
     let initial = Arc::clone(&state);
     thread::spawn(move || {
         if rebuild_snapshot(&initial, false, true) {
@@ -1453,6 +2311,15 @@ fn build_app_state_with_config(
     });
     spawn_vault_watcher(&state);
     state
+}
+
+fn set_server_urls(state: &AppState, local_url: String, lan_url: Option<String>) {
+    if let Ok(mut local) = state.local_url.write() {
+        *local = local_url;
+    }
+    if let Ok(mut lan) = state.lan_url.write() {
+        *lan = lan_url;
+    }
 }
 
 const LOCAL_GRAPH_MAX_NEIGHBORS: usize = 80;
@@ -3307,20 +4174,49 @@ fn frontmatter_properties(path: &Path) -> Vec<(String, String)> {
     }
 }
 
-fn cached_frontmatter(
+fn frontmatter_values_from_file(path: &Path) -> serde_yaml::Mapping {
+    let Ok(file) = fs::File::open(path) else {
+        return serde_yaml::Mapping::new();
+    };
+    let mut reader = BufReader::new(file);
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() || first.trim() != "---" {
+        return serde_yaml::Mapping::new();
+    }
+    let mut raw = String::new();
+    let mut total = first.len();
+    for line in reader.lines().map_while(Result::ok) {
+        total += line.len() + 1;
+        if total > 512 * 1024 {
+            return serde_yaml::Mapping::new();
+        }
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            let value: serde_yaml::Value =
+                serde_yaml::from_str(&raw).unwrap_or(serde_yaml::Value::Null);
+            return value.as_mapping().cloned().unwrap_or_default();
+        }
+        raw.push_str(&line);
+        raw.push('\n');
+    }
+    serde_yaml::Mapping::new()
+}
+
+fn cached_frontmatter_data(
     path: &Path,
     cache: &Mutex<FrontmatterCache>,
     len: u64,
     modified: Option<SystemTime>,
-) -> Arc<Vec<(String, String)>> {
+) -> (Arc<Vec<(String, String)>>, Arc<serde_yaml::Mapping>) {
     if let Ok(cache) = cache.lock() {
         if let Some(entry) = cache.entries.get(path) {
             if entry.len == len && entry.modified == modified {
-                return entry.properties.clone();
+                return (entry.properties.clone(), entry.values.clone());
             }
         }
     }
     let properties = Arc::new(frontmatter_properties(path));
+    let values = Arc::new(frontmatter_values_from_file(path));
     let limit = cache
         .lock()
         .map(|guard| guard.limit)
@@ -3330,6 +4226,7 @@ fn cached_frontmatter(
             .iter()
             .map(|(key, value)| key.len() + value.len() + 32)
             .sum::<usize>()
+        + values.len() * 64
         + 64;
     if limit > 0 && size <= limit {
         if let Ok(mut cache) = cache.lock() {
@@ -3353,234 +4250,28 @@ fn cached_frontmatter(
                     len,
                     modified,
                     properties: properties.clone(),
+                    values: values.clone(),
                     bytes: size,
                 },
             );
         }
     }
-    properties
+    (properties, values)
 }
 
-struct BaseFile<'a> {
-    path: &'a Path,
-    relative: String,
-    folder: String,
-    label: String,
-    href: String,
-    target: &'static str,
-    metadata: Option<fs::Metadata>,
-    properties: Option<Arc<Vec<(String, String)>>>,
+#[cfg(test)]
+fn cached_frontmatter(
+    path: &Path,
+    cache: &Mutex<FrontmatterCache>,
+    len: u64,
+    modified: Option<SystemTime>,
+) -> Arc<Vec<(String, String)>> {
+    cached_frontmatter_data(path, cache, len, modified).0
 }
 
-impl<'a> BaseFile<'a> {
-    fn new(root: &Path, path: &'a Path) -> Self {
-        let relative = path
-            .strip_prefix(root)
-            .map(normalized_rel)
-            .unwrap_or_default();
-        let folder = path
-            .parent()
-            .and_then(|parent| parent.strip_prefix(root).ok())
-            .map(normalized_rel)
-            .unwrap_or_default();
-        let encoded = url_path(&relative);
-        let label = path
-            .file_stem()
-            .or_else(|| path.file_name())
-            .map(|value| value.to_string_lossy().to_string())
-            .unwrap_or_default();
-        Self {
-            path,
-            href: format!("/{}/{}", content_route(path), encoded),
-            relative,
-            folder,
-            label,
-            target: if is_pdf(path) {
-                " target=\"_blank\" rel=\"noopener\""
-            } else {
-                ""
-            },
-            metadata: fs::metadata(path).ok(),
-            properties: None,
-        }
-    }
-
-    fn property(&mut self, field: &str, cache: &Mutex<FrontmatterCache>) -> String {
-        match field.trim() {
-            "file.name" => self.label.clone(),
-            "file.path" => self.relative.clone(),
-            "file.folder" => self.folder.clone(),
-            "file.ext" => self
-                .path
-                .extension()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            "file.size" => self
-                .metadata
-                .as_ref()
-                .map(|metadata| metadata.len().to_string())
-                .unwrap_or_default(),
-            "file.mtime" => self
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs().to_string())
-                .unwrap_or_default(),
-            value if value.starts_with("note.") => self.frontmatter(&value[5..], cache),
-            value if !value.contains('.') => self.frontmatter(value, cache),
-            _ => String::new(),
-        }
-    }
-
-    fn frontmatter(&mut self, wanted: &str, cache: &Mutex<FrontmatterCache>) -> String {
-        if !is_markdown(self.path) {
-            return String::new();
-        }
-        if self.properties.is_none() {
-            let len = self
-                .metadata
-                .as_ref()
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            let modified = self
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok());
-            self.properties = Some(cached_frontmatter(self.path, cache, len, modified));
-        }
-        self.properties
-            .as_ref()
-            .and_then(|properties| {
-                properties
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
-                    .map(|(_, value)| value.clone())
-            })
-            .unwrap_or_default()
-    }
-}
-
-fn render_base(state: &AppState, path: &Path) -> String {
-    let root = &state.root;
-    let snapshot = state.snapshot();
-    let index = &snapshot.index;
-    let title = stem_title(path);
-    let source = fs::read_to_string(path).unwrap_or_default();
-    let base: serde_yaml::Value = serde_yaml::from_str(&source).unwrap_or(serde_yaml::Value::Null);
-    let first_view = base
-        .get("views")
-        .and_then(serde_yaml::Value::as_sequence)
-        .and_then(|views| views.first());
-    let view_name = first_view
-        .and_then(|view| view.get("name"))
-        .and_then(serde_yaml::Value::as_str)
-        .unwrap_or("All files");
-    let view_type = first_view
-        .and_then(|view| view.get("type"))
-        .and_then(serde_yaml::Value::as_str)
-        .unwrap_or("table");
-    let fields: Vec<String> = first_view
-        .and_then(|view| view.get("order"))
-        .and_then(serde_yaml::Value::as_sequence)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(serde_yaml::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .filter(|values: &Vec<String>| !values.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                "file.name".into(),
-                "file.path".into(),
-                "file.ext".into(),
-                "file.size".into(),
-            ]
-        });
-    let limit = first_view
-        .and_then(|view| view.get("limit"))
-        .and_then(serde_yaml::Value::as_u64)
-        .unwrap_or(200)
-        .clamp(1, 500) as usize;
-    let has_filters =
-        base.get("filters").is_some() || first_view.and_then(|view| view.get("filters")).is_some();
-    let mut html_out = format!("<div class=\"layout\"><main><h1 class=\"note-title\">{}</h1><section class=\"base-view\"><p class=\"base-note\">{} · Showing up to {} files</p>", esc(&title), esc(view_name), limit);
-    if has_filters {
-        html_out.push_str("<p class=\"base-note\">This lightweight viewer displays the base columns but does not evaluate Bases filter expressions or formulas.</p>");
-    }
-    let mut files: Vec<BaseFile> = index
-        .files
-        .iter()
-        .filter(|candidate| candidate.as_path() != path)
-        .take(limit)
-        .map(|file| BaseFile::new(root, file))
-        .collect();
-    if view_type.eq_ignore_ascii_case("list") {
-        html_out.push_str("<ul class=\"base-list\">");
-        for file in &files {
-            html_out.push_str(&format!(
-                "<li><a href=\"{}\"{}>{}</a></li>",
-                file.href,
-                file.target,
-                esc(&file.label)
-            ));
-        }
-        html_out.push_str("</ul>");
-    } else if view_type.eq_ignore_ascii_case("cards") || view_type.eq_ignore_ascii_case("kanban") {
-        html_out.push_str("<div class=\"base-cards\">");
-        for file in &files {
-            html_out.push_str(&format!(
-                "<div class=\"base-card\"><a href=\"{}\"{}>{}</a><div class=\"base-note\">{}</div></div>",
-                file.href,
-                file.target,
-                esc(&file.label),
-                esc(&file.relative)
-            ));
-        }
-        html_out.push_str("</div>");
-    } else {
-        html_out.push_str("<div style=\"overflow-x:auto\"><table class=\"base-table\"><thead><tr>");
-        for field in &fields {
-            html_out.push_str(&format!(
-                "<th>{}</th>",
-                esc(field.strip_prefix("note.").unwrap_or(field))
-            ));
-        }
-        html_out.push_str("</tr></thead><tbody>");
-        for file in &mut files {
-            html_out.push_str("<tr>");
-            for (column_index, field) in fields.iter().enumerate() {
-                let value = file.property(field, &state.frontmatter_cache);
-                if field == "file.name" || column_index == 0 {
-                    let label = if value.is_empty() {
-                        file.path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string()
-                    } else {
-                        value
-                    };
-                    html_out.push_str(&format!(
-                        "<td><a href=\"{}\"{}>{}</a></td>",
-                        file.href,
-                        file.target,
-                        esc(&label)
-                    ));
-                } else {
-                    html_out.push_str(&format!("<td>{}</td>", esc(&value)));
-                }
-            }
-            html_out.push_str("</tr>");
-        }
-        html_out.push_str("</tbody></table></div>");
-    }
-    html_out.push_str("</section></main>");
-    html_out.push_str(&toc_aside(""));
-    html_out.push_str("</div>");
-    html_out
+fn render_base_view(state: &AppState, path: &Path, query: &str) -> String {
+    let view = parse_query_parameter(query, "view").and_then(|value| value.parse::<usize>().ok());
+    bases::render_base(state, path, view)
 }
 
 fn backlinks_placeholder(route: &str) -> String {
@@ -3834,9 +4525,10 @@ fn nav(root: &Path, current: &Path) -> String {
                 let relative_text = normalized_rel(relative);
                 if file_type.is_dir() {
                     output.push_str(&format!(
-                        "<details class=\"folder\" data-name=\"{}\" data-path=\"{}\"><summary><span class=\"entry-icon\"><svg class=\"icon folder-closed\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><svg class=\"icon folder-open\" aria-hidden=\"true\"><use href=\"#i-folder-open\"/></svg></span><span class=\"entry-label\">{}</span></summary><div class=\"folder-children\">",
+                        "<details class=\"folder\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\"><summary><span class=\"entry-icon\"><svg class=\"icon folder-closed\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><svg class=\"icon folder-open\" aria-hidden=\"true\"><use href=\"#i-folder-open\"/></svg></span><span class=\"entry-label\">{}</span></summary><div class=\"folder-children\">",
                         esc(&name.to_lowercase()),
                         esc(&relative_text.to_lowercase()),
+                        esc(&relative_text),
                         esc(&name)
                     ));
                     walk(root, &path, current, output);
@@ -3861,10 +4553,11 @@ fn nav(root: &Path, current: &Path) -> String {
                         name.clone()
                     };
                     output.push_str(&format!(
-                        "<a class=\"file{}\" data-name=\"{}\" data-path=\"{}\" href=\"{}\"{}><span class=\"entry-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#{}\"/></svg></span><span class=\"entry-label\">{}</span></a>",
+                        "<a class=\"file{}\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\" href=\"{}\"{}><span class=\"entry-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#{}\"/></svg></span><span class=\"entry-label\">{}</span></a>",
                         if is_current { " active" } else { "" },
                         esc(&label.to_lowercase()),
                         esc(&relative_text.to_lowercase()),
+                        esc(&relative_text),
                         destination,
                         target_attr,
                         file_icon(&path),
@@ -5360,6 +6053,481 @@ fn archive_cancel_request(mut request: tiny_http::Request, state: &Arc<AppState>
     );
 }
 
+fn is_protected_relative(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".obsidian") | Some(".git")
+        )
+    })
+}
+
+fn payload_relative(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Path is empty".into());
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Path must stay inside the vault".into());
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(value) => clean.push(value),
+            _ => return Err("Path must stay inside the vault".into()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Path is empty".into());
+    }
+    if is_protected_relative(&clean) {
+        return Err("VaultLite protects .obsidian and .git directories".into());
+    }
+    Ok(clean)
+}
+
+fn validate_entry_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Name is empty or invalid".into());
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("Name cannot start or end with a dot or end with a space".into());
+    }
+    if trimmed.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+            )
+    }) {
+        return Err("Name contains characters that are not allowed".into());
+    }
+    if trimmed.len() > 200 {
+        return Err("Name is too long".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn markdown_name(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        name.to_string()
+    } else {
+        format!("{name}.md")
+    }
+}
+
+fn vault_existing_path(root: &Path, raw: &str) -> Result<(PathBuf, PathBuf), String> {
+    let relative = payload_relative(raw)?;
+    let joined = root.join(&relative);
+    let metadata =
+        fs::symlink_metadata(&joined).map_err(|_| "File or folder not found".to_string())?;
+    if metadata.file_type().is_symlink() {
+        return Err("Symlinks cannot be managed here".into());
+    }
+    let canonical = joined
+        .canonicalize()
+        .map_err(|_| "File or folder not found".to_string())?;
+    if !canonical.starts_with(root) || canonical == root {
+        return Err("Path must stay inside the vault".into());
+    }
+    Ok((canonical, relative))
+}
+
+fn vault_folder_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.trim() == "." {
+        return Ok(root.to_path_buf());
+    }
+    let (canonical, _) = vault_existing_path(root, raw)?;
+    if !canonical.is_dir() {
+        return Err("Destination folder does not exist".into());
+    }
+    Ok(canonical)
+}
+
+fn ensure_destination_free(source: &Path, destination: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            let same = source
+                .canonicalize()
+                .ok()
+                .zip(destination.canonicalize().ok())
+                .map(|(left, right)| left == right)
+                .unwrap_or(false);
+            if !same {
+                Err("A file or folder with that name already exists".into())
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Cannot check the destination".into()),
+    }
+}
+
+fn create_vault_entry(
+    root: &Path,
+    kind: &str,
+    folder_raw: &str,
+    name_raw: &str,
+    content: Option<&str>,
+) -> Result<PathBuf, String> {
+    let folder = vault_folder_path(root, folder_raw)?;
+    let name = validate_entry_name(name_raw)?;
+    match kind {
+        "folder" => {
+            let destination = folder.join(&name);
+            ensure_destination_free(&folder, &destination)?;
+            fs::create_dir(&destination)
+                .map_err(|error| format!("Unable to create folder: {error}"))?;
+            Ok(destination)
+        }
+        "note" => {
+            let name = markdown_name(&name);
+            let destination = folder.join(&name);
+            ensure_destination_free(&folder, &destination)?;
+            let text = content.map(str::to_string).unwrap_or_else(|| {
+                let title = Path::new(&name)
+                    .file_stem()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Untitled".into());
+                format!("# {title}\n\n")
+            });
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options
+                .open(&destination)
+                .map_err(|error| format!("Unable to create note: {error}"))?;
+            if let Err(error) = file.write_all(text.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(&destination);
+                return Err(format!("Unable to write note: {error}"));
+            }
+            Ok(destination)
+        }
+        _ => Err("Unknown entry kind".into()),
+    }
+}
+
+fn rename_vault_entry(root: &Path, raw_path: &str, new_name_raw: &str) -> Result<PathBuf, String> {
+    let (source, relative) = vault_existing_path(root, raw_path)?;
+    let new_name = validate_entry_name(new_name_raw)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| "Cannot rename the vault root".to_string())?;
+    let final_name = if source.is_dir() {
+        new_name
+    } else if is_markdown(&source) {
+        markdown_name(&new_name)
+    } else if Path::new(&new_name).extension().is_some() {
+        new_name
+    } else if let Some(extension) = source.extension().and_then(|value| value.to_str()) {
+        format!("{new_name}.{extension}")
+    } else {
+        new_name
+    };
+    let destination = parent.join(final_name);
+    ensure_destination_free(&source, &destination)?;
+    if destination == source {
+        return Ok(source);
+    }
+    fs::rename(&source, &destination)
+        .map_err(|error| format!("Unable to rename {}: {error}", relative.display()))?;
+    Ok(destination.canonicalize().unwrap_or(destination))
+}
+
+fn move_vault_entry(root: &Path, raw_path: &str, folder_raw: &str) -> Result<PathBuf, String> {
+    let (source, relative) = vault_existing_path(root, raw_path)?;
+    let folder = vault_folder_path(root, folder_raw)?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| "Cannot move the vault root".to_string())?;
+    let destination = folder.join(name);
+    if source.is_dir() && folder.starts_with(&source) {
+        return Err("Cannot move a folder inside itself".into());
+    }
+    ensure_destination_free(&source, &destination)?;
+    if destination == source {
+        return Ok(source);
+    }
+    fs::rename(&source, &destination)
+        .map_err(|error| format!("Unable to move {}: {error}", relative.display()))?;
+    Ok(destination.canonicalize().unwrap_or(destination))
+}
+
+fn copy_entry_recursive(source: &Path, destination: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_entry_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, destination)?;
+        Ok(())
+    }
+}
+
+fn trash_vault_entry(root: &Path, raw_path: &str, trash_root: &Path) -> Result<PathBuf, String> {
+    let (source, relative) = vault_existing_path(root, raw_path)?;
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut sequence = 0u64;
+    let destination = loop {
+        let base = trash_root.join(if sequence == 0 {
+            format!("{stamp:020}")
+        } else {
+            format!("{stamp:020}-{sequence:04}")
+        });
+        let candidate = base.join(&relative);
+        if !candidate.exists() {
+            break candidate;
+        }
+        sequence += 1;
+    };
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("Unable to prepare trash: {error}"))?;
+    }
+    if fs::rename(&source, &destination).is_err() {
+        copy_entry_recursive(&source, &destination)
+            .map_err(|error| format!("Unable to move to trash: {error}"))?;
+        if source.is_dir() {
+            fs::remove_dir_all(&source)
+                .map_err(|error| format!("Unable to remove folder after trash copy: {error}"))?;
+        } else {
+            fs::remove_file(&source)
+                .map_err(|error| format!("Unable to remove file after trash copy: {error}"))?;
+        }
+    }
+    Ok(destination)
+}
+
+fn trash_directory() -> PathBuf {
+    env::var_os("VAULTLITE_TRASH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config::config_dir().join("trash"))
+}
+
+fn send_api_error(request: tiny_http::Request, status: u16, message: &str) {
+    send_text(
+        request,
+        status,
+        format!("{{\"ok\":false,\"error\":{}}}", json_string(message)),
+        "application/json; charset=utf-8",
+    );
+}
+
+fn read_file_request(request: &mut tiny_http::Request) -> Result<serde_yaml::Value, (u16, String)> {
+    let body = match read_limited_body(request, 256 * 1024) {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge) => {
+            return Err((413, "Request is too large".into()));
+        }
+        Err(BodyReadError::Invalid) => {
+            return Err((400, "Invalid request".into()));
+        }
+    };
+    serde_yaml::from_str(&body).map_err(|_| (400, "Invalid JSON request".into()))
+}
+
+fn relative_result(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(normalized_rel)
+        .unwrap_or_else(|_| normalized_rel(path))
+}
+
+fn file_create_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let value = match read_file_request(&mut request) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            send_api_error(request, status, &message);
+            return;
+        }
+    };
+    let kind = value
+        .get("kind")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("note");
+    let folder = value
+        .get("folder")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let name = value
+        .get("name")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let content = value.get("content").and_then(serde_yaml::Value::as_str);
+    let _guard = state
+        .save_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match create_vault_entry(&state.root, kind, folder, name, content) {
+        Ok(path) => {
+            let relative = relative_result(&state.root, &path);
+            rebuild_snapshot(state, true, true);
+            send_text(
+                request,
+                200,
+                format!("{{\"ok\":true,\"path\":{}}}", json_string(&relative)),
+                "application/json; charset=utf-8",
+            );
+        }
+        Err(error) => {
+            let status = if error.contains("already exists") {
+                409
+            } else {
+                400
+            };
+            send_api_error(request, status, &error);
+        }
+    }
+}
+
+fn file_rename_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let value = match read_file_request(&mut request) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            send_api_error(request, status, &message);
+            return;
+        }
+    };
+    let path = value
+        .get("path")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let name = value
+        .get("name")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let _guard = state
+        .save_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match rename_vault_entry(&state.root, path, name) {
+        Ok(path) => {
+            let relative = relative_result(&state.root, &path);
+            rebuild_snapshot(state, true, true);
+            send_text(
+                request,
+                200,
+                format!("{{\"ok\":true,\"path\":{}}}", json_string(&relative)),
+                "application/json; charset=utf-8",
+            );
+        }
+        Err(error) => {
+            let status = if error.contains("already exists") {
+                409
+            } else if error.contains("not found") {
+                404
+            } else {
+                400
+            };
+            send_api_error(request, status, &error);
+        }
+    }
+}
+
+fn file_move_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let value = match read_file_request(&mut request) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            send_api_error(request, status, &message);
+            return;
+        }
+    };
+    let path = value
+        .get("path")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let folder = value
+        .get("folder")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let _guard = state
+        .save_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match move_vault_entry(&state.root, path, folder) {
+        Ok(path) => {
+            let relative = relative_result(&state.root, &path);
+            rebuild_snapshot(state, true, true);
+            send_text(
+                request,
+                200,
+                format!("{{\"ok\":true,\"path\":{}}}", json_string(&relative)),
+                "application/json; charset=utf-8",
+            );
+        }
+        Err(error) => {
+            let status = if error.contains("already exists") {
+                409
+            } else if error.contains("not found") {
+                404
+            } else {
+                400
+            };
+            send_api_error(request, status, &error);
+        }
+    }
+}
+
+fn file_delete_request(mut request: tiny_http::Request, state: &Arc<AppState>) {
+    let value = match read_file_request(&mut request) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            send_api_error(request, status, &message);
+            return;
+        }
+    };
+    let path = value
+        .get("path")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let _guard = state
+        .save_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match trash_vault_entry(&state.root, path, &trash_directory()) {
+        Ok(_) => {
+            rebuild_snapshot(state, true, true);
+            send_text(
+                request,
+                200,
+                "{\"ok\":true,\"trashed\":true}".into(),
+                "application/json; charset=utf-8",
+            );
+        }
+        Err(error) => {
+            let status = if error.contains("not found") {
+                404
+            } else {
+                400
+            };
+            send_api_error(request, status, &error);
+        }
+    }
+}
+
 /// Result of saving an edited note, separated from HTTP handling for tests.
 enum SaveOutcome {
     Saved { etag: String },
@@ -5577,7 +6745,8 @@ fn update_commands_request(mut request: tiny_http::Request, state: &Arc<AppState
         return;
     }
     let ui = UiConfig::from_bindings(bindings);
-    let config_json = ui.to_json_with(&vault_name(&state.root), &state.token);
+    let config_json =
+        ui.to_json_with_options(&vault_name(&state.root), &state.token, state.read_only);
     if let Ok(mut guard) = state.config_json.write() {
         *guard = Arc::from(config_json.clone());
     }
@@ -5628,6 +6797,15 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         );
         return;
     }
+    if state.read_only && (route.starts_with("/api/note/") || route.starts_with("/api/files/")) {
+        send_text(
+            request,
+            403,
+            "Vault is read-only".into(),
+            "text/plain; charset=utf-8",
+        );
+        return;
+    }
     if let Some(encoded_path) = route.strip_prefix("/api/note/") {
         save_note_content(request, state, encoded_path);
         return;
@@ -5638,6 +6816,10 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         "/api/archive/status" => archive_status_request(request, state),
         "/api/archive/download" => archive_download_request(request, state),
         "/api/archive/cancel" => archive_cancel_request(request, state),
+        "/api/files/create" => file_create_request(request, state),
+        "/api/files/rename" => file_rename_request(request, state),
+        "/api/files/move" => file_move_request(request, state),
+        "/api/files/delete" => file_delete_request(request, state),
         "/api/open-config-folder" => {
             let folder = config::config_dir();
             let result = fs::create_dir_all(&folder).and_then(|_| open_folder(&folder));
@@ -5753,8 +6935,8 @@ fn send_note_page(request: tiny_http::Request, state: &AppState, path: &Path) {
     }
 }
 
-fn send_base_page(request: tiny_http::Request, state: &AppState, path: &Path) {
-    let content = render_base(state, path);
+fn send_base_page(request: tiny_http::Request, state: &AppState, path: &Path, query: &str) {
+    let content = render_base_view(state, path, query);
     send_page(request, state, &stem_title(path), &content);
 }
 
@@ -5804,6 +6986,53 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
             ),
             "application/json; charset=utf-8",
         );
+        return;
+    }
+
+    if url == "/network-info" {
+        send_text(
+            request,
+            200,
+            network_info_json(state),
+            "application/json; charset=utf-8",
+        );
+        return;
+    }
+
+    if url == "/tags-data" {
+        let snapshot = state.snapshot();
+        send_text(
+            request,
+            200,
+            tags_snapshot_json(&snapshot),
+            "application/json; charset=utf-8",
+        );
+        return;
+    }
+
+    if url == "/qr.svg" {
+        let Some(target) = qr_target(state) else {
+            send_not_found(request);
+            return;
+        };
+        match qr_svg_for(&target) {
+            Some(svg) => send_text(request, 200, svg, "image/svg+xml; charset=utf-8"),
+            None => send_error(request, 500, "Unable to generate QR code"),
+        }
+        return;
+    }
+
+    if url == "/qr" {
+        let Some(target) = qr_target(state) else {
+            send_not_found(request);
+            return;
+        };
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>VaultLite QR</title><style>body{{font-family:system-ui,sans-serif;background:#171819;color:#e6e6e6;display:grid;place-items:center;min-height:100vh;margin:0}}main{{text-align:center;padding:24px}}img{{width:min(78vw,320px);height:auto;background:#fff;padding:12px;border-radius:12px}}a{{color:#9aafff;word-break:break-all}}</style></head><body><main><h1>Scan to open VaultLite</h1><img src=\"/qr.svg\" alt=\"QR code for vault URL\"><p><a href=\"{}\">{}</a></p></main></body></html>",
+            esc(&target),
+            esc(&target)
+        );
+        send_html(request, html);
         return;
     }
 
@@ -5981,7 +7210,7 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
                 Err(_) => send_error(request, 500, "Unable to render note"),
             },
             "image" if is_image(&path) => send_html(request, render_image(&state.root, &path)),
-            "base" if is_base(&path) => send_html(request, render_base(state, &path)),
+            "base" if is_base(&path) => send_html(request, render_base_view(state, &path, &query)),
             "canvas" if is_canvas(&path) => send_html(request, render_canvas(&state.root, &path)),
             "file" => send_html(request, render_file_view(&state.root, &path)),
             _ => send_not_found(request),
@@ -6048,7 +7277,7 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
         if is_markdown(&path) {
             send_note_page(request, state, &path);
         } else if is_base(&path) {
-            send_base_page(request, state, &path);
+            send_base_page(request, state, &path, &query);
         } else if is_canvas(&path) {
             send_canvas_page(request, state, &path);
         } else {
@@ -6087,7 +7316,7 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
 
     if let Some(encoded_path) = url.strip_prefix("/base/") {
         match safe_join(&state.root, encoded_path) {
-            Some(path) if is_base(&path) => send_base_page(request, state, &path),
+            Some(path) if is_base(&path) => send_base_page(request, state, &path, &query),
             Some(_) => send_error(request, 404, "Not a Bases file"),
             None => send_not_found(request),
         }
@@ -6244,6 +7473,7 @@ fn run_cli() {
     let mut index_arg: Option<String> = None;
     let mut port = 0u16;
     let mut allow_lan = false;
+    let mut read_only = false;
     let mut open_browser = env::var_os("VAULTLITE_NO_OPEN").is_none();
 
     while let Some(argument) = arguments.next() {
@@ -6270,10 +7500,11 @@ fn run_cli() {
                 }
             }
             "--lan" => allow_lan = true,
+            "--read-only" => read_only = true,
             "--no-open" => open_browser = false,
             "--help" | "-h" => {
                 println!(
-                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--no-open]"
+                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--read-only] [--no-open]"
                 );
                 return;
             }
@@ -6306,7 +7537,7 @@ fn run_cli() {
         None => None,
     };
 
-    let state = build_app_state(root.clone(), index);
+    let state = build_app_state(root.clone(), index, read_only);
     eprintln!("Indexed {} vault files", state.snapshot().index.files.len());
 
     let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan).unwrap_or_else(|error| {
@@ -6315,6 +7546,7 @@ fn run_cli() {
     });
     let url = format!("http://127.0.0.1:{}/", bound_port);
     let lan_link = lan_ip.map(|ip| lan_url(ip, bound_port));
+    set_server_urls(&state, url.clone(), lan_link.clone());
     if allow_lan {
         eprintln!("{LAN_WARNING}");
         if lan_link.is_none() {
@@ -6391,6 +7623,17 @@ fn start_server_for_vault(
     allow_lan: bool,
     port: u16,
 ) -> Result<RunningServer, String> {
+    start_server_for_vault_with_options(vault, index_page, allow_lan, port, false)
+}
+
+#[cfg(test)]
+fn start_server_for_vault_with_options(
+    vault: &Path,
+    index_page: Option<&str>,
+    allow_lan: bool,
+    port: u16,
+    read_only: bool,
+) -> Result<RunningServer, String> {
     let root = vault
         .canonicalize()
         .map_err(|e| format!("Cannot open vault: {e}"))?;
@@ -6404,13 +7647,16 @@ fn start_server_for_vault(
     };
 
     let token = "test-token".to_string();
-    let config_json = UiConfig::default().to_json_with(&vault_name(&root), &token);
-    let state = build_app_state_with_config(root.clone(), index, token, config_json);
+    let config_json =
+        UiConfig::default().to_json_with_options(&vault_name(&root), &token, read_only);
+    let state =
+        build_app_state_with_config_options(root.clone(), index, token, config_json, read_only);
 
     // Bind the requested port; zero lets the OS choose a free port.
     let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan)?;
     let url = format!("http://127.0.0.1:{}/", bound_port);
     let lan_url = lan_ip.map(|ip| lan_url(ip, bound_port));
+    set_server_urls(&state, url.clone(), lan_url.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
     let worker = thread::spawn(move || {
@@ -6583,6 +7829,7 @@ fn start_server_process(
     vault: &Path,
     index_page: Option<&str>,
     allow_lan: bool,
+    read_only: bool,
     port: u16,
 ) -> Result<ChildServer, String> {
     use std::io::{BufRead, BufReader};
@@ -6600,6 +7847,9 @@ fn start_server_process(
     command.arg("--port").arg(port.to_string());
     if allow_lan {
         command.arg("--lan");
+    }
+    if read_only {
+        command.arg("--read-only");
     }
     command.arg("--no-open");
     command.env("VAULTLITE_HEADLESS", "1");
@@ -6712,6 +7962,7 @@ struct VaultLiteDesktop {
     homepage: String,
     port: String,
     allow_lan: bool,
+    read_only: bool,
     server: Option<ChildServer>,
     status: String,
     preferences: LauncherPreferences,
@@ -6727,6 +7978,7 @@ impl Default for VaultLiteDesktop {
             homepage,
             port: "0".into(),
             allow_lan: false,
+            read_only: false,
             server: None,
             status: "Choose an Obsidian vault or select a recent one.".into(),
             preferences,
@@ -6867,6 +8119,10 @@ impl eframe::App for VaultLiteDesktop {
                 !running,
                 egui::Checkbox::new(&mut self.allow_lan, "Allow LAN access (0.0.0.0)"),
             );
+            ui.add_enabled(
+                !running,
+                egui::Checkbox::new(&mut self.read_only, "Read-only mode (disable editing and file changes)"),
+            );
             if self.allow_lan {
                 ui.add(
                     egui::Label::new(
@@ -6884,7 +8140,13 @@ impl eframe::App for VaultLiteDesktop {
                             Ok(port) => {
                                 self.preferences.remember_vault(vault.clone());
                                 self.preferences.remember_homepage(self.homepage.clone());
-                                match start_server_process(vault, Some(&self.homepage), self.allow_lan, port) {
+                                match start_server_process(
+                                    vault,
+                                    Some(&self.homepage),
+                                    self.allow_lan,
+                                    self.read_only,
+                                    port,
+                                ) {
                                     Ok(server) => {
                                         open_default_browser(&server.url);
                                         self.status = match &server.lan_url {

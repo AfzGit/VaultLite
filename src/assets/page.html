@@ -78,6 +78,7 @@ __CSS__
 <nav id="vault-sidebar" aria-label="File navigator">
   <div class="nav-top">
     <a class="brand" href="/">VaultLite</a>
+    <span class="read-only-badge" id="read-only-badge" hidden>Read-only</span>
     <button class="icon-button" id="hide-sidebar" type="button" title="Hide left sidebar" aria-label="Hide left sidebar" data-command="toggle-left-sidebar"><svg class="icon" aria-hidden="true"><use href="#i-panel-left-close"/></svg></button>
   </div>
   <div class="nav-tools" role="toolbar" aria-label="Navigator controls">
@@ -87,6 +88,8 @@ __CSS__
     <button class="icon-button" data-wrap-control="left" type="button" title="Toggle wrapping in file navigator" aria-label="Toggle wrapping in file navigator" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-wrap"/></svg></button>
     <button class="icon-button" id="font-smaller" type="button" title="Decrease note text size" aria-label="Decrease note text size"><svg class="icon" aria-hidden="true"><use href="#i-type-minus"/></svg></button>
     <button class="icon-button" id="font-larger" type="button" title="Increase note text size" aria-label="Increase note text size"><svg class="icon" aria-hidden="true"><use href="#i-type-plus"/></svg></button>
+    <button class="icon-button file-manage-tool" type="button" title="New note" aria-label="New note" data-command="create-note"><svg class="icon" aria-hidden="true"><use href="#i-file-text"/></svg></button>
+    <button class="icon-button file-manage-tool" type="button" title="New folder" aria-label="New folder" data-command="create-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></button>
     <button class="icon-button" id="open-command-palette-nav" type="button" title="Open command palette (Ctrl+P)" aria-label="Open command palette" data-command="open-command-palette"><svg class="icon" aria-hidden="true"><use href="#i-command"/></svg></button>
     <button class="icon-button" id="open-graph" type="button" title="Open graph view" aria-label="Open graph view" data-command="open-graph"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></button>
   </div>
@@ -96,6 +99,10 @@ __CSS__
     <kbd class="search-hint" id="search-hint" aria-hidden="true">Ctrl+O</kbd>
   </div>
   <div class="search-results" id="content-search-results" hidden aria-live="polite"></div>
+  <details class="tag-panel" id="tag-panel">
+    <summary>Tags</summary>
+    <div class="tag-list" id="tag-list"><span class="muted">Loading tags…</span></div>
+  </details>
   <div class="tree" id="vault-tree">__NAV__</div>
 </nav>
 <div class="content" id="content">__CONTENT__</div>
@@ -124,6 +131,17 @@ __CSS__
 <div class="nav-backdrop" id="nav-backdrop" hidden></div>
 <div class="nav-backdrop" id="toc-backdrop" hidden></div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="qr-overlay" id="qr-dialog" hidden>
+  <div class="qr-dialog" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+    <h2 id="qr-title">LAN QR code</h2>
+    <img id="qr-image" src="/qr.svg" alt="QR code for VaultLite URL">
+    <p class="qr-url" id="qr-url"></p>
+    <p class="qr-hint" id="qr-hint"></p>
+    <div class="archive-actions">
+      <button type="button" class="note-editor-button primary" id="qr-close">Close</button>
+    </div>
+  </div>
+</div>
 <div class="archive-overlay" id="archive-dialog" hidden>
   <div class="archive-dialog" role="dialog" aria-modal="true" aria-labelledby="archive-title">
     <h2 id="archive-title">Archive vault</h2>

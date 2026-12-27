@@ -6,7 +6,8 @@ VaultLite is a single Rust binary crate: a native launcher and local HTTP server
 
 | Path | Purpose |
 | --- | --- |
-| `src/main.rs` | Server, vault index/snapshot, renderers, archive jobs, file viewers, CLI/GUI launcher. |
+| `src/main.rs` | Server, vault index/snapshot, renderers, archive jobs, file viewers, file-management helpers, tags/search, QR/network endpoints, CLI/GUI launcher. |
+| `src/bases.rs` | Obsidian Bases YAML parser, expression evaluator, filters/formulas/sorting/grouping, and table/list/card/kanban renderer. |
 | `src/config.rs` | Palette command IDs/default bindings, `commands.conf` parsing/saving/validation. |
 | `src/assets/page.html` | HTML shell, SVG sprite, dialog markup, `__TITLE__`/`__CSS__`/`__NAV__`/`__CONTENT__`/`__CONFIG__`/`__JS__` placeholders. |
 | `src/assets/app.js` | Browser behaviour: navigation, search, TOC, graph, editing, archive, shortcuts. |
@@ -16,15 +17,15 @@ VaultLite is a single Rust binary crate: a native launcher and local HTTP server
 | `scripts/check.sh` | Local/CI check entry point (Rust + JS syntax + docs contracts). |
 | `scripts/verify-docs.mjs` | Executable checks for commands, env vars, routes, invariants, toolchain pins and workflow constraints. |
 | `scripts/prepare-release.mjs`, `verify-release.mjs`, `changelog-section.mjs` | Dependency-free release helpers. |
-| `android/` | Gradle WebView app launching the bundled Rust server binary. |
+| `android/` | Gradle WebView app launching the bundled Rust server binary; foreground server service and SAF mirror. |
 | `.github/workflows/` | CI, Android APK, and tag/manual Release workflows. |
 | `docs/agent-context-audit.md` | Context-cost inventory and prose-to-guardrail audit. |
 
 ## Runtime modes
 
-- **No arguments:** `run_gui()` starts the eframe launcher, remembers vaults/homepages in `launcher.conf`, warns for folders without `.obsidian/`, and runs the server as a child process (`--vault`, `--index`, optional `--lan`, `--port`, `--no-open`, `VAULTLITE_HEADLESS=1`). `ChildServer` kills and waits for the child on stop/drop.
-- **CLI arguments:** `run_cli()` serves until interrupted. `--lan` binds `0.0.0.0`, prints `LAN_WARNING` and the detected LAN URL; the default bind is `127.0.0.1`. `TCP_NODELAY` is set on the listener.
-- **Android:** CLI-only server embedded as `libvaultlite.so`; `MainActivity` starts it for a chosen folder/port, shows the launcher panel until the URL is ready, and exposes the `vaultliteAndroid.toggleLauncher()` bridge for the web UI. Relaunch never auto-opens the last vault.
+- **No arguments:** `run_gui()` starts the eframe launcher, remembers vaults/homepages in `launcher.conf`, warns for folders without `.obsidian/`, and runs the server as a child process (`--vault`, `--index`, optional `--lan`, `--read-only`, `--port`, `--no-open`, `VAULTLITE_HEADLESS=1`). `ChildServer` kills and waits for the child on stop/drop.
+- **CLI arguments:** `run_cli()` serves until interrupted. `--lan` binds `0.0.0.0`, prints `LAN_WARNING` and the detected LAN URL; the default bind is `127.0.0.1`. `--read-only` sets `AppState.read_only`, embeds `"readOnly":true` in the page config, and rejects `/api/note/*` and `/api/files/*` mutations with `403 Vault is read-only`. `TCP_NODELAY` is set on the listener.
+- **Android:** CLI-only server embedded as `libvaultlite.so`. `MainActivity` shows the launcher panel (folder/port, LAN, read-only), exposes the `vaultliteAndroid.toggleLauncher()` bridge, and hands server ownership to `VaultLiteServerService`: a foreground service with a low-importance notification channel, ongoing URL notification, and Stop action that keeps the child process alive in the background. Local-storage SAF trees resolve to filesystem paths; other SAF trees are mirrored under app-private storage by `SafVault` and written back with **Sync SAF**. Relaunch reconnects if the service is active but otherwise never auto-opens the last vault.
 
 ## HTTP surface
 
@@ -36,24 +37,32 @@ VaultLite is a single Rust binary crate: a native launcher and local HTTP server
 | `/note/<path>` | Full note page (Markdown only). |
 | `/file/<path>` | Type-aware viewer: Markdown/Base/Canvas pages; PDF/video/audio/code viewers; unsupported-file fallback with Download/View in browser. |
 | `/image/<path>` | Standalone image page. |
-| `/base/<path>` | Obsidian Bases table/list/card preview. |
+| `/base/<path>?view=N` | Obsidian Bases viewer with view tabs (`?view=N`), filters, formulas, properties/display names, sorting, grouping, limits, and table/list/card/kanban rendering. |
 | `/canvas/<path>` | Canvas board shell; board data comes from `/canvas-data/<path>`. |
 | `/media/<path>` | Raw inline file stream with `Content-Disposition: inline` and single-range `206` support. |
 | `/download/<path>` | Attachment download with a safe UTF-8 `Content-Disposition` filename. |
 | `/asset/<path>` | Inline image bytes for embeds and previews. |
 | `/graph` | Full graph page shell. |
-| `/fragment/<kind>/<path>` | Content-only fragment for in-page navigation (`kind` is note/image/base/canvas/file). |
+| `/fragment/<kind>/<path>?view=N` | Content-only fragment for in-page navigation (`kind` is note/image/base/canvas/file); Bases fragments preserve `?view=N`. |
 | `/fragment/graph` | Content-only graph fragment. |
 | `/fragment/nav` | Content-only navigator tree for live refresh. |
 | `/canvas-data/<path>` | Raw `.canvas` JSON. |
 | `/graph-data` | Cached full graph JSON (`202` while indexing). |
 | `/local-graph/<path>?depth=1..3` | Local graph JSON, clamped depth, max 80 neighbors (`202` while indexing). |
-| `/search?q=...` | Full-text JSON search (`202` while indexing). |
+| `/search?q=...` | JSON search (`202` while indexing) with operators (`file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:`, `task-done:`, quotes, `-`, `OR`/`|`, `AND`, parentheses, `*`/`?`, `match-case`/`ignore-case`) and highlight `terms`. |
+| `/tags-data` | JSON `{tags:[{tag,count}]}` from the live snapshot. |
+| `/network-info` | JSON `{localUrl,lanUrl,readOnly}` for the active server. |
+| `/qr.svg` | SVG QR code for the LAN URL when LAN is enabled, otherwise the local URL. |
+| `/qr` | HTML page showing the QR code and target URL. |
 | `/revision` | JSON `{revision, ready}` for live refresh polling. |
 | `/raw/<path>` | Raw Markdown with `ETag` (used by Copy note and edit mode). |
 | `/backlinks/<path>` | Backlink/outgoing-link HTML (`202` while indexing). |
 | `/archive-download/<job_id>` | Loopback-only one-time archive download for Android/system-browser handoff. |
-| `/api/note/<path>` | Save existing Markdown (ETag/`If-Match` conflict checks, atomic write, backup, snapshot refresh). |
+| `/api/note/<path>` | Save existing Markdown (ETag/`If-Match` conflict checks, atomic write, backup, snapshot refresh); rejected in read-only mode. |
+| `/api/files/create` | JSON `{kind:"note"\|"folder",folder,name,content?}`; creates a Markdown note or folder. |
+| `/api/files/rename` | JSON `{path,name}`; renames a vault file or folder. |
+| `/api/files/move` | JSON `{path,folder}`; moves a vault file or folder. |
+| `/api/files/delete` | JSON `{path}`; moves a file or folder to the trash (`VAULTLITE_TRASH_DIR` or `<config dir>/trash`). |
 | `/api/archive` | Start background ZIP archive job. |
 | `/api/archive/status` | Poll archive stage/progress (`scanning`/`archiving`/`finalizing`/`ready`/`error`). |
 | `/api/archive/download` | Stream completed ZIP and remove the job/temp file. |
@@ -66,7 +75,7 @@ All vault paths pass through `safe_join`: decode percent escapes, reject absolut
 
 ### API safety
 
-Every `/api/*` route is POST-only, accepts only loopback remote addresses, requires the per-session `X-VaultLite-Token` matching `session_token()`, rejects cross-origin `Origin` headers, and every request requires a valid `Host` header (loopback name or IP literal) to block DNS rebinding. Note saves enforce an existing Markdown path inside the vault, `MAX_EDIT_BYTES`, optional ETag match, and `X-VaultLite-Force: 1` override; saves are serialized in-process. Archive jobs stay in memory with process-unique `0600` temp ZIP files, stop cooperatively on cancel, and are removed on download/cancel/one-hour expiry.
+Every `/api/*` route is POST-only, accepts only loopback remote addresses, requires the per-session `X-VaultLite-Token` matching `session_token()`, rejects cross-origin `Origin` headers, and every request requires a valid `Host` header (loopback name or IP literal) to block DNS rebinding. Read-only mode rejects note and file mutations with `403`. Note saves enforce an existing Markdown path inside the vault, `MAX_EDIT_BYTES`, optional ETag match, and `X-VaultLite-Force: 1` override; saves are serialized in-process with file operations through `save_lock`. File management validates vault-relative JSON paths, rejects `.obsidian`, `.git`, symlinks, traversal, NUL/control/forbidden name characters, protected destinations, and overwrites, and rebuilds the snapshot after each change. Archive jobs stay in memory with process-unique `0600` temp ZIP files, stop cooperatively on cancel, and are removed on download/cancel/one-hour expiry. QR SVG generation uses only static module paths derived from the configured URL.
 
 ### Archive writer
 
@@ -76,11 +85,11 @@ Every `/api/*` route is POST-only, accepts only loopback remote addresses, requi
 
 `AppState` owns one `RwLock<Arc<VaultSnapshot>>`. A snapshot bundles the `VaultIndex`, prebuilt navigator HTML, file stamps (length + mtime), compact backlink maps keyed by file indices, search entries, lazy `OnceLock` graph JSON, readiness flag and monotonic revision. Requests use one snapshot so indices never mix across file-set changes.
 
-- `rebuild_snapshot` scans metadata once, reuses `ParsedNote` entries (links, body, lowercased body/title/path) for unchanged stamps, then rebuilds maps/search from the cache. It reuses the index/nav data when the file set is unchanged. A file-set change invalidates `NoteCache` because cached HTML can contain links/embeds that resolve differently after additions/removals/renames.
-- `refresh_after_save` is the save fast path: parse only the saved note, update its stamp and rebuild the link/search maps with a new revision.
+- `rebuild_snapshot` scans metadata once, reuses `ParsedNote` entries (links, body, lowercased body/title/path, extracted frontmatter/inline tags, and task items) for unchanged stamps, then rebuilds maps/search/tags from the cache. It reuses the index/nav data when the file set is unchanged. A file-set change invalidates `NoteCache` because cached HTML can contain links/embeds that resolve differently after additions/removals/renames.
+- `refresh_after_save` is the save fast path: parse only the saved note, update its stamp and rebuild the link/search/tag maps with a new revision. Tags mask fenced/inline code and skip markdown link fragments; frontmatter `tags`/`tag` values and inline `#tag` values are normalized lowercase and counted into `VaultSnapshot.tags`.
 - The watcher polls every `VAULTLITE_WATCH_MS` (clamped minimum 100 ms, default 1000 ms) and calls `rebuild_snapshot`. The browser polls `/revision` and refreshes nav/current view.
 - `NoteCache` (default 8 MiB, `VAULTLITE_NOTE_CACHE_MB`, FIFO) stores shared title/html `Arc<str>` entries keyed by path+stamp. Notes with Markdown embeds bypass the cache. `FrontmatterCache` (default 1 MiB, `VAULTLITE_FRONTMATTER_CACHE_MB`, FIFO) caches parsed frontmatter. Setting a limit to `0` disables that cache.
-- Search requires every whitespace-separated lowercased token to match title, path, or lowercased body; it ranks title/path/body hits, truncates to 60 results before building snippets/JSON, and returns escaped JSON with simplified-match snippets.
+- Search parses a bounded AST with implicit/`AND`, `OR`/`|`, `-` negation, parentheses, quoted phrases, field operators (`file`, `path`, `tag`, `content`, `task`, `task-todo`, `task-done`), wildcards, and case flags. It ranks matches, truncates to 60 results before building snippets/JSON, and returns escaped JSON with match `terms`. Frontmatter YAML is cached as both rendered properties and parsed mappings (`cached_frontmatter_data`) for Bases.
 
 ## Rendering pipeline
 
@@ -96,9 +105,11 @@ Every `/api/*` route is POST-only, accepts only loopback remote addresses, requi
 
 `EmbedScope` enforces canonical-path recursion detection, `MAX_EMBED_DEPTH = 8`, and shared `MAX_EMBED_BYTES = 4 MiB`; failures render notices such as “Recursive embed stopped.” / “Embed depth limit reached.” / “Embed size limit reached.”.
 
+`bases.rs` parses `.base` YAML views/formulas/properties/filters and evaluates a small expression language over `file`, `note`, and `formula` roots (comparisons, arithmetic, booleans, `if`, string/list methods, date helpers) with formula cycle/depth guards. Invalid YAML/filters/formulas render warnings instead of failing the request; every cell is escaped.
+
 ## Front-end architecture
 
-`app.js` is a single IIFE organized by sections: storage/theme, sidebars/TOC controls, tree/fuzzy search + server content search, backlinks, canvas, graph (main-thread layout or Web Worker for larger graphs, filters, cleanups via `AbortController`/observers), local graph, edit mode (formatting toolbar, ETag conflicts, dirty guards, live refresh), archive dialog, code highlighting, shortcut editor, command palette/shortcuts, in-page navigation and live updates.
+`app.js` is a single IIFE organized by sections: storage/theme, sidebars/TOC controls, tree/fuzzy search + server content search (server `terms` highlighting), tags panel/clickable inline tags, read-only UI guards, QR dialog, file-management context menu/commands, backlinks, canvas, graph (main-thread layout or Web Worker for larger graphs, filters, cleanups via `AbortController`/observers), local graph, edit mode (formatting toolbar, ETag conflicts, dirty guards, live refresh), archive dialog, code highlighting, shortcut editor, command palette/shortcuts, in-page navigation and live updates.
 
 - `setupToc` owns outline collapse/active-heading state and removes its window/document/ResizeObserver listeners on every re-run; fragment navigation must keep listener counts bounded.
 - Graph/local-graph initializers clean up observers/workers/listeners; note/search/canvas snippets are built with DOM text APIs, not `innerHTML`.
@@ -124,6 +135,7 @@ Releases use semantic tags `vX.Y.Z`. `scripts/prepare-release.mjs <version>` ato
 | Caches | File-set changes invalidate rendered notes; caches stay within configured byte limits; stamp changes reload entries. | `property_note_and_frontmatter_caches_invalidate_and_stay_bounded`, `vault_refresh_updates_links_search_and_revision` |
 | Files/API | Range requests stay in bounds; download headers contain no raw CR/LF/quotes; archive ZIPs and filters round-trip; preferences/ports/backups/atomic writes are safe; all API routes reject non-POST/missing tokens. | `property_range_parser_and_disposition_headers_are_safe`, `property_archive_filters_and_stored_zip_round_trip`, `property_preferences_ports_backups_and_atomic_writes`, `property_shortcuts_and_template_round_trip`, `property_api_routes_reject_non_post_and_missing_tokens`, `http_routes_serve_search_refresh_and_protect_editing_api` |
 | Hardening | Code spans/fences stay literal; headings/fragments/entities stay consistent; `.markdown` links work; callout nesting is bounded; snippets, host validation, archive cancellation, and host/origin checks hold. | `property_markdown_code_masking_headings_and_fragments_hold`, `property_markdown_extension_links_and_frontmatter_hold`, `property_callouts_ignore_code_and_bound_recursion`, `property_snippets_host_validation_and_archive_cancel_are_safe`, `property_http_host_origin_and_archive_get_routes` |
+| Workflow tools | Read-only mode blocks mutations/config; search operators, tags, tasks, file-management safeguards/trash, and Bases expressions/views/sorting/escaping hold. | `read_only_mode_blocks_vault_mutations_and_reports_config`, `search_operators_tags_and_tasks_filter_correctly`, `file_management_safety_and_trash_round_trip`, `file_management_api_create_rename_move_and_conflicts`, `bases_filters_formulas_views_sorting_and_escaping` |
 
 ## Remaining manual constraints
 

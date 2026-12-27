@@ -67,6 +67,9 @@ await writeFile(path.join(vault, 'Folder', 'Deep.md'), '# Deep\n\nNested folder 
 await writeFile(path.join(vault, 'Media.md'), '# Media\n\n![[photo.png]]\n');
 await writeFile(path.join(vault, 'OutlineA.md'), '# Outline A\n\nIntro.\n\n## Child A\n\nBody A.\n\n### Grandchild A\n\nDeep A.\n');
 await writeFile(path.join(vault, 'OutlineB.md'), '# Outline B\n\nIntro B.\n\n## Child B\n\nBody B.\n');
+await writeFile(path.join(vault, 'Tags.md'), '---\ntags: [Project, Alpha]\nstatus: active\npriority: 2\n---\n# Tags\n\nOperator phrase lives here. #inline-tag\n\n- [ ] Open task alpha\n- [x] Done task beta\n');
+await writeFile(path.join(vault, 'Project.md'), '---\ntags: [project]\nstatus: done\npriority: 1\ntitle: Project One\n---\n# Project\n\nAnother operator phrase note.\n');
+await writeFile(path.join(vault, 'Work.base'), 'filters:\n  and:\n    - file.ext == "md"\nformulas:\n  score: priority * 10\nviews:\n  - type: table\n    name: All notes\n    filters: status == "active"\n    order: [file.name, note.status, formula.score]\n    sort:\n      - property: formula.score\n        direction: DESC\n  - type: list\n    name: Grouped\n    filters: file.hasTag("project")\n    order: [file.name, note.status]\n    sort: file.name\n    groupBy: status\n');
 await writeFile(path.join(vault, 'excluded.pdf'), 'PDFSENTINEL-EXCLUDED');
 const scriptContent = '# greeting module\ndef greet(name):\n    """Say hello."""\n    return "Hello, " + name\n';
 await writeFile(path.join(vault, 'script.py'), scriptContent);
@@ -105,7 +108,7 @@ try {
   });
   const deadline = Date.now() + 15000;
   while (!serverUrl && Date.now() < deadline) {
-    if (server.status !== null) throw new Error('server exited early: ' + serverLog);
+    if (server.exitCode !== null || server.signalCode !== null) throw new Error('server exited early: ' + serverLog);
     await sleep(40);
   }
   if (!serverUrl) throw new Error('server did not print its URL: ' + serverLog);
@@ -177,6 +180,118 @@ try {
   await page.waitForFunction(() => document.querySelector('.layout > main > article')?.textContent.includes('xylophone'));
   await page.fill('#vault-search', '');
   await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+
+  // Search operators, tags panel, and clickable inline tags.
+  await page.fill('#vault-search', 'tag:#project');
+  await page.waitForSelector('#content-search-results .search-result');
+  let searchResultsText = await page.locator('#content-search-results').innerText();
+  assert(searchResultsText.includes('Tags'), 'tag search should include Tags.md');
+  assert(searchResultsText.includes('Project'), 'tag search should include Project.md');
+  await page.fill('#vault-search', 'file:Tags content:"operator phrase"');
+  await page.waitForSelector('#content-search-results .search-result');
+  searchResultsText = await page.locator('#content-search-results').innerText();
+  assert(searchResultsText.includes('Tags'));
+  assert(!searchResultsText.includes('Project'));
+  await page.fill('#vault-search', 'task-todo:alpha');
+  await page.waitForSelector('#content-search-results .search-result');
+  assert((await page.locator('#content-search-results').innerText()).includes('Tags'));
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+  await page.click('#tag-panel > summary');
+  await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
+  await page.locator('#tag-list .tag-item[data-tag="project"]').click();
+  await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
+  await page.waitForSelector('#content-search-results .search-result');
+
+  // QR dialog uses the server network info and SVG endpoint.
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'qr');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option').first().click();
+  await page.waitForSelector('#qr-dialog:not([hidden])');
+  assert((await page.locator('#qr-url').innerText()).startsWith('http://127.0.0.1:'));
+  assert((await page.locator('#qr-image').getAttribute('src')).startsWith('/qr.svg'));
+  const qrStatus = await page.evaluate(async () => {
+    const response = await fetch('/qr.svg');
+    return { status: response.status, type: response.headers.get('content-type'), body: await response.text() };
+  });
+  assert.equal(qrStatus.status, 200);
+  assert(qrStatus.type.startsWith('image/svg+xml'));
+  assert(qrStatus.body.startsWith('<svg'));
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('qr-dialog').hidden);
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+
+  // Clickable inline tags on a note update search.
+  await page.goto(serverUrl + 'note/Tags%2Emd');
+  await page.waitForSelector('.layout article .tag-link');
+  const inlineTag = page.locator('.layout article .tag-link', { hasText: '#inline-tag' }).first();
+  await inlineTag.click();
+  await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#inline-tag');
+  await page.waitForSelector('#content-search-results .search-result');
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+
+  // Bases views, filters, formulas, sorting, and view links.
+  await page.goto(serverUrl + 'base/Work%2Ebase');
+  await page.waitForSelector('.base-table');
+  assert((await page.locator('.base-view').innerText()).includes('Tags'));
+  assert(!(await page.locator('.base-view').innerText()).includes('Project One'));
+  await page.click('.base-views a[href*="view=1"]');
+  await page.waitForFunction(() => location.search.includes('view=1'));
+  await page.waitForSelector('.base-list');
+  assert((await page.locator('.base-view').innerText()).includes('Project'));
+  assert((await page.locator('.base-view').innerText()).includes('Grouped'));
+
+  // File management via commands and context menu: create, rename, delete to trash.
+  const runPromptDialogs = async (answers, action) => {
+    const queue = [...answers];
+    const handler = async dialog => {
+      if (dialog.type() === 'prompt') {
+        await dialog.accept(queue.shift() ?? '');
+      } else {
+        await dialog.accept();
+      }
+    };
+    page.on('dialog', handler);
+    try {
+      await action();
+    } finally {
+      page.off('dialog', handler);
+    }
+  };
+  await page.goto(serverUrl + 'note/Other%2Emd');
+  await page.waitForSelector('.note-title');
+  await runPromptDialogs(['', 'BrowserNote'], async () => {
+    await page.click('[data-command="create-note"]');
+    await page.waitForSelector('#vault-tree a.file[href*="BrowserNote"]');
+  });
+  await page.waitForFunction(() => location.pathname.includes('BrowserNote'));
+  assert((await readFile(path.join(vault, 'BrowserNote.md'), 'utf8')).startsWith('# BrowserNote'));
+  const createdLink = page.locator('#vault-tree a.file', { hasText: 'BrowserNote' }).first();
+  await createdLink.click({ button: 'right' });
+  await page.waitForSelector('#tree-menu:not([hidden])');
+  await runPromptDialogs(['BrowserRenamed'], async () => {
+    await page.locator('#tree-menu button', { hasText: 'Rename' }).click();
+    await page.waitForSelector('#vault-tree a.file[href*="BrowserRenamed"]');
+  });
+  await page.waitForFunction(() => location.pathname.includes('BrowserRenamed'));
+  assert(existsSync(path.join(vault, 'BrowserRenamed.md')));
+  assert(!existsSync(path.join(vault, 'BrowserNote.md')));
+  const renamedLink = page.locator('#vault-tree a.file', { hasText: 'BrowserRenamed' }).first();
+  await renamedLink.click({ button: 'right' });
+  await page.waitForSelector('#tree-menu:not([hidden])');
+  await runPromptDialogs([], async () => {
+    await page.locator('#tree-menu button', { hasText: 'Delete' }).click();
+    await page.waitForFunction(() => !document.querySelector('#vault-tree a.file[href*="BrowserRenamed"]'));
+  });
+  assert(!existsSync(path.join(vault, 'BrowserRenamed.md')));
+  assert(existsSync(path.join(configDir, 'trash')));
+  await page.waitForFunction(() => location.pathname === '/');
+  await page.goto(serverUrl + 'note/Home%2Emd');
+  await page.waitForSelector('.note-title');
 
   // Edit mode: formatting toolbar, atomic save, and conflict confirmation.
   await page.click('[data-edit-mode-toggle]');
@@ -419,6 +534,61 @@ try {
   await mobile.locator('.toc-link').first().click();
   await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
   await mobileContext.close();
+
+  // Read-only mode disables editing and file tools and rejects guarded actions.
+  const readOnlyServer = spawn(binaryPath, ['--vault', vault, '--port', '0', '--no-open', '--read-only'], {
+    env: {
+      ...process.env,
+      VAULTLITE_COMMANDS_FILE: path.join(configDir, 'commands.conf'),
+      VAULTLITE_CONFIG_DIR: configDir,
+      VAULTLITE_BACKUP_DIR: backupsDir,
+      VAULTLITE_WATCH_MS: '150',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let readOnlyUrl = null;
+  let readOnlyLog = '';
+  readOnlyServer.stdout.on('data', chunk => {
+    const match = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+\//);
+    if (match) readOnlyUrl = match[0];
+  });
+  readOnlyServer.stderr.on('data', chunk => { readOnlyLog += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 15000;
+    while (!readOnlyUrl && Date.now() < deadline) {
+      if (readOnlyServer.exitCode !== null || readOnlyServer.signalCode !== null) {
+        throw new Error('read-only server exited early (code ' + readOnlyServer.exitCode + ', signal ' + readOnlyServer.signalCode + '): ' + readOnlyLog);
+      }
+      await sleep(40);
+    }
+    if (!readOnlyUrl) throw new Error('read-only server did not print its URL: ' + readOnlyLog);
+    const readOnlyContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const readOnlyPage = await readOnlyContext.newPage();
+    readOnlyPage.on('pageerror', error => errors.push(String(error)));
+    await readOnlyPage.goto(readOnlyUrl + 'note/Tags%2Emd');
+    await readOnlyPage.waitForSelector('.note-title');
+    assert(await readOnlyPage.locator('#read-only-badge').isVisible());
+    assert.equal(await readOnlyPage.locator('.file-manage-tool').first().isVisible(), false);
+    assert(await readOnlyPage.locator('[data-edit-mode-toggle]').first().isDisabled());
+    const pageConfig = await readOnlyPage.evaluate(() => window.__VAULTLITE_CONFIG__);
+    assert.equal(pageConfig.readOnly, true);
+    const readOnlyInfo = await readOnlyPage.evaluate(async () => {
+      const response = await fetch('/network-info');
+      return response.json();
+    });
+    assert.equal(readOnlyInfo.readOnly, true);
+    await readOnlyPage.goto(readOnlyUrl + 'note/Tags%2Emd');
+    await readOnlyPage.click('#open-command-palette');
+    await readOnlyPage.waitForSelector('#command-palette:not([hidden])');
+    await readOnlyPage.fill('#command-input', 'new note');
+    await readOnlyPage.waitForSelector('.command-option');
+    await readOnlyPage.locator('.command-option').first().click();
+    await readOnlyPage.waitForSelector('.toast');
+    assert((await readOnlyPage.locator('.toast').innerText()).includes('read-only'));
+    await readOnlyContext.close();
+  } finally {
+    readOnlyServer.kill();
+  }
 
   assert.deepEqual(errors, [], 'no uncaught page errors');
   console.log('Browser tests passed.');

@@ -1293,3 +1293,115 @@ body.edit-mode .backlinks { display: none; }
   .shortcut-input { width: 120px; }
   .archive-overlay, .shortcuts-overlay { padding: 12px 8px; }
 }
+
+/* Read-only mode, tags, QR, file menus, and richer Bases output */
+.read-only-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.tag-panel { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.tag-panel > summary { cursor: pointer; padding: 6px 9px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px; max-height: 180px; overflow: auto; }
+.tag-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  padding: 2px 7px;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.tag-item:hover { color: var(--fg); border-color: var(--accent); background: var(--hover); }
+.tag-count { color: var(--muted); font-size: 9.5px; }
+.tag-link {
+  display: inline;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 3px;
+  margin: 0 1px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--link-color);
+  font: inherit;
+  cursor: pointer;
+}
+.tag-link:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.tree-menu {
+  position: fixed;
+  z-index: 160;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 12px 32px #0004;
+}
+.tree-menu button {
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+.tree-menu button:hover { background: var(--hover); }
+.tree-menu button.danger { color: #d44; }
+body.qr-open { overflow: hidden; }
+.qr-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 8vh 12px 12px;
+  background: #0006;
+  backdrop-filter: blur(2px);
+  overscroll-behavior: contain;
+}
+.qr-dialog {
+  width: min(420px, 100%);
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--fg);
+  box-shadow: 0 24px 64px #0004;
+  text-align: center;
+}
+.qr-dialog h2 { margin: 0 0 12px; font-size: 17px; }
+.qr-dialog img { display: block; width: min(280px, 100%); height: auto; margin: 0 auto 10px; padding: 10px; border-radius: 10px; background: #fff; }
+.qr-url { margin: 4px 0; font: 11px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; color: var(--link-color); }
+.qr-hint { margin: 6px 0 12px; color: var(--muted); font-size: 12px; }
+.base-views { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 12px; }
+.base-views a {
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 12px;
+}
+.base-views a:hover { background: var(--hover); color: var(--fg); }
+.base-views a.active { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.base-group-title { font-size: 13px; margin: 18px 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.base-warning { margin: 10px 0; padding: 8px 10px; border: 1px solid color-mix(in srgb, #d99a16 55%, var(--line)); border-radius: 8px; background: color-mix(in srgb, #d99a16 8%, var(--panel)); color: var(--muted); font-size: 12px; }
+.base-warning p { margin: 2px 0; }
+.base-pill { display: inline-block; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--link-color); font-size: 11px; }
+.base-card-field, .base-list-field { margin-top: 4px; color: var(--muted); font-size: 11.5px; }
+.base-card-field span, .base-list-field b { color: var(--fg); font-weight: 600; margin-right: 4px; }

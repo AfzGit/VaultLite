@@ -7,7 +7,7 @@ The desktop launcher lets you choose a vault, optionally select a homepage note,
 - **CLI memory usage:** around `8 MB` for typical vaults; see [Benchmarks](#benchmarks) for large-vault tradeoffs
 - **Desktop launcher memory usage:** approximately `70 MB` for the eframe GUI process; the vault server runs as a separate lightweight child process
 - **Access:** local machine only by default (`127.0.0.1`); opt-in LAN mode (`--lan` or **Allow LAN access**) binds `0.0.0.0` and prints the LAN link
-- **Mode:** read-only by default, with optional raw Markdown edit mode, live refresh, and full-text note search
+- **Mode:** read-only vault viewing by default, with optional raw Markdown edit mode, live refresh, full-text note search, tags, and Obsidian-style search operators; add `--read-only` (or the launcher checkbox) to disable all vault edits and file changes
 
 ![VaultLite screenshot](https://github.com/user-attachments/assets/450f3c16-a64e-45bc-aee8-c884c14b8fd2)
 
@@ -35,6 +35,7 @@ The launcher includes the following controls:
 | **Port** | Optional server port; `0` selects a free port automatically. |
 | **Start server** | Start the local vault server and open the vault in your default browser. |
 | **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
+| **Read-only mode** | Disable editing, file creation/rename/move/delete, and other vault mutations while serving. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
 
@@ -48,12 +49,12 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
-3. Tap **Pick…** to choose a folder from Android’s document picker (local-storage folders are resolved to their filesystem path), or enter the path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
-4. Optionally set a custom port (`0` picks a free port automatically). The app starts the bundled server, hides the vault/port launcher controls, and loads the vault full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
+3. Tap **Pick…** to choose a folder from Android’s Storage Access Framework document picker. Local-storage folders are resolved to their filesystem path; other providers (cloud drives, third-party document providers) are imported into an app-private mirror under the VaultLite files directory and can be written back with the **Sync SAF** button. You can also enter a path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
+4. Optionally set a custom port (`0` picks a free port automatically) and enable **Read-only mode** to disable all vault edits. The app starts the bundled server in a foreground service with an ongoing notification (URL plus a **Stop** action) so the server keeps running when the WebView is backgrounded. The vault/port launcher controls are hidden and the vault loads full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
 5. After opening a vault, use the Android-only folder button on the left side or the **Show or hide vault selector** command in the command palette to bring the vault/port controls back at any time.
-6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link and a **Share LAN link** button.
+6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link, a **Share LAN link** button, and the in-app **Show LAN QR code** command works there too. Stop the server from the notification’s **Stop** action.
 
-On relaunch, the Android app always shows the vault selector again and does not automatically reopen the last vault. The last vault path and port are remembered in the input fields for convenience.
+On relaunch, the Android app always shows the vault selector again, but if the foreground service is still active it reconnects to the running server. The last vault path and port are remembered in the input fields for convenience. For SAF-imported folders, edits made in VaultLite update the local mirror immediately; tap **Sync SAF** to write the mirror back to the selected document tree (deletions are not propagated to the provider).
 
 The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build does not include the desktop eframe launcher. Release builds can be signed by setting `VAULTLITE_KEYSTORE_FILE`, `VAULTLITE_KEYSTORE_PASSWORD`, `VAULTLITE_KEY_ALIAS`, and `VAULTLITE_KEY_PASSWORD` (the Release workflow accepts a base64-encoded keystore in the `VAULTLITE_KEYSTORE_BASE64` secret plus the other values as secrets). Without a keystore the workflow builds the debug APK.
 
@@ -87,8 +88,9 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Bases and Canvas
 
-- Opens `.base` files as in-browser previews rather than downloads. The first configured view is displayed as a table, list, or card grid.
-- Supports common file fields and simple `note.<property>` frontmatter columns in Bases previews.
+- Opens `.base` files as in-browser previews rather than downloads, with view tabs for every configured view (`?view=N`). Renders table, list, card, and kanban-style views with optional limits and `groupBy` sections.
+- Evaluates Bases filters (`and`/`or`/`not`, expression strings, `file.ext`, `file.hasTag`, `file.inFolder`, `file.hasLink`, `file.name`/`path`/`folder`/`tags`/`links`, `note.<property>`, `note["property"]`, and `formula.<name>`) and formulas with arithmetic, comparisons, boolean logic, string/list methods, `if()`, and date helpers. Cycle detection reports recursive formulas as warnings.
+- Supports property `displayName` mappings, multi-property sorting (`ASC`/`DESC`), grouping, expression columns, and safe HTML escaping of cell values; invalid filters or formulas render warnings without breaking the page.
 - Opens `.canvas` files in a read-only board viewer. Text, group, file, and link nodes are drawn at their saved coordinates, with connecting edges.
 - Supports Canvas board dragging, zooming, and fit-to-window controls. `Ctrl` + scroll zooms around the point beneath the cursor.
 - Renders basic Markdown in Canvas text nodes, including headings, lists, **bold**, *italic*, `code`, strikethrough, and highlights.
@@ -97,7 +99,9 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 - Provides a compact, nested file navigator with icons for folders, Markdown notes, Bases, canvases, images, and other files.
 - Uses fuzzy filename search with typo tolerance, subsequence matching, and multi-word queries. Closer filename matches rank higher than folder-name matches, and matching files remain visible in their folder hierarchy.
-- Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel; press `Enter` to open the first match.
+- Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel with server-provided highlight terms; press `Enter` to open the first match.
+- Supports Obsidian-style search operators: `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:` / `task-done:`, quoted phrases, `-` negation, `OR` / `|`, `AND`, parentheses, wildcards `*`/`?`, and `match-case`/`ignore-case` (global flags or `match-case:term`).
+- Extracts YAML frontmatter `tags`/`tag` values and inline `#tags` (ignoring code spans/fences) into a **Tags** panel in the navigator. Clicking a tag or an inline tag searches `tag:#name`; tag counts come from the live snapshot.
 - Watches the vault for external changes and refreshes the file tree, current view, backlinks, local graph, and search index automatically. Edits made outside VaultLite appear without restarting the server.
 - Includes a separate search field for headings in the current note.
 - Press `/` or `Ctrl+O` to focus file search. Press `Escape` to clear the active search.
@@ -124,7 +128,15 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Detects external modifications with an ETag from `/raw/`: if the file changed on disk, saving asks before overwriting the newer version.
 - Saves a backup of the previous content to the VaultLite config directory under `backups/` (overridable with `VAULTLITE_BACKUP_DIR`) before overwriting, keeping the newest 50 backups.
 - Saving refreshes the rendered note, frontmatter cache, backlinks, local graph, full graph data, navigator, and search index automatically.
-- Only existing Markdown files inside the vault can be edited; creating, renaming, or deleting files is not supported.
+- Only existing Markdown files inside the vault can be edited. Use the file-management commands or right-click a navigator item to create notes/folders, rename, move, or delete to trash.
+
+### File management, tags, and QR codes
+
+- Create notes and folders from the navigator toolbar, command palette (`New note`, `New folder`), or right-click menu. Rename, move, and delete current files or right-click a navigator item; actions refresh the tree, tags, and current view.
+- File operations validate vault-relative paths, reject `.obsidian`, `.git`, symlinks, traversal, and overwrites, and serialize with note saves. Deleting moves items to `<config dir>/trash/` (or `VAULTLITE_TRASH_DIR`) with a timestamped folder instead of permanently removing them.
+- In read-only mode (`--read-only`, launcher checkbox, Android checkbox), the server rejects note saves and file mutations with `403 Vault is read-only`; the UI hides file tools and edit buttons, shows a **Read-only** badge, and reports a toast when a guarded action is attempted.
+- Show a QR code for the current LAN URL (or local URL when LAN is off) from the **Show LAN QR code** command or open `/qr` / `/qr.svg`; `/network-info` returns the active URLs and read-only flag.
+- The navigator right-click menu and file-management commands offer rename/move/delete-to-trash with confirmation; mobile users can use the command palette commands (`create-note`, `create-folder`, `rename-current`, `move-current`, `delete-current`).
 
 ### Reading and layout
 
@@ -231,6 +243,12 @@ The following commands are available from the palette and have no default shortc
 - Archive and download vault — `archive-vault`
 - Edit keyboard shortcuts — `edit-shortcuts`
 - Show or hide vault selector (Android app only) — `toggle-android-launcher`
+- Show LAN QR code — `show-qr`
+- New note — `create-note`
+- New folder — `create-folder`
+- Rename current file — `rename-current`
+- Move current file — `move-current`
+- Delete current file to trash — `delete-current`
 - Open the VaultLite configuration folder — `open-config-folder`
 - Exit VaultLite and stop the server — `exit-app`
 
@@ -283,6 +301,7 @@ vaultlite --vault /path/to/vault
 | `--index <path>` | Optional homepage note path relative to the vault, such as `Home.md`. |
 | `--port <port>` | Use a fixed port, for example `8080`. The default `0` selects an available local port. |
 | `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
+| `--read-only` | Disable editing and file-management mutations; matching `/api/note/*` and `/api/files/*` requests return `403`. |
 | `--no-open` | Do not launch the default browser automatically (also controlled by `VAULTLITE_NO_OPEN=1`). Used by the desktop launcher's child server process. |
 | `--help` | Display command-line usage. |
 
@@ -296,6 +315,7 @@ vaultlite --vault /path/to/vault
 | `VAULTLITE_FRONTMATTER_CACHE_MB` | Frontmatter cache limit in MiB (default `1`; `0` disables the cache). |
 | `VAULTLITE_WATCH_MS` | File-watch polling interval in milliseconds (minimum `100`, default `1000`). |
 | `VAULTLITE_BACKUP_DIR` | Directory for pre-save note backups (default: `<config dir>/backups`). |
+| `VAULTLITE_TRASH_DIR` | Directory for deleted files/folders (default: `<config dir>/trash`). |
 | `VAULTLITE_FSYNC_SAVES` | Set to any value to fsync the temporary file before the atomic rename on save (durable against power loss, slower on some filesystems). |
 | `VAULTLITE_NO_OPEN` | Set to skip automatic browser launch. |
 | `VAULTLITE_HEADLESS` | Internal flag used by the desktop launcher so its child server does not attach a console on Windows. |
@@ -326,7 +346,7 @@ sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
 
 ### Browser tests
 
-Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search, editing, live refresh, graph controls, media viewers, archive downloads, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
+Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search and operators, tags, editing, read-only mode, file management, Bases, QR, live refresh, graph controls, media viewers, archive downloads, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
 
 ```sh
 cargo build --locked
@@ -412,12 +432,11 @@ Keyboard shortcut overrides are stored separately in `commands.conf` in the same
 VaultLite is designed to be a lightweight local viewer, not a complete Obsidian replacement. The following are not implemented:
 
 - Rich-text/WYSIWYG editing (edit mode edits raw Markdown only)
-- Creating, renaming, or deleting vault files and folders
 - Obsidian plugins
 - Dataview
-- Full Obsidian Bases expression evaluation, including filters, formulas, grouping, and sorting
+- Full Obsidian Bases feature parity (map views, embeddings/HTML in expressions, and every plugin-specific function are not implemented)
 - Graph groups/color rules and force-tuning sliders (type/folder/orphan filters and local-graph depth are supported)
-- Tag pages/tag panes and clickable `#tag` links
+- Dedicated tag pages (tags are navigable through the tags panel and `tag:` search)
 - LaTeX math typesetting and Mermaid diagram rendering (code blocks are shown as code)
 - OS-event filesystem watching (changes are detected by polling metadata; default interval 1 second)
 

@@ -11,6 +11,8 @@
   const BINDINGS = config.bindings || {};
   const vaultName = config.vaultName || '';
   const runtimeToken = config.token || '';
+  const readOnly = !!config.readOnly;
+  if (readOnly) body.classList.add('read-only');
   const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
   const mobileQuery = window.matchMedia('(max-width: 760px)');
   // Present only inside the Android WebView wrapper (MainActivity's JS bridge).
@@ -131,6 +133,13 @@
     },
     body: body ? JSON.stringify(body) : undefined
   });
+  const apiJson = async (path, body) => {
+    const response = await apiPost(path, body);
+    let data = {};
+    try { data = await response.json(); } catch (_) { /* plain error */ }
+    if (!response.ok) throw new Error(data.error || ('Request failed (' + response.status + ')'));
+    return data;
+  };
 
   const copyText = async text => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -537,6 +546,7 @@
   let contentSearchToken = 0;
   let contentSearchTimer = 0;
   let contentSearchResults = [];
+  let contentSearchTerms = [];
   const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const appendHighlighted = (parent, text, tokens) => {
     if (!tokens.length) {
@@ -560,6 +570,7 @@
     contentSearchToken++;
     window.clearTimeout(contentSearchTimer);
     contentSearchResults = [];
+    contentSearchTerms = [];
     if (contentSearchPanel) {
       contentSearchPanel.hidden = true;
       contentSearchPanel.replaceChildren();
@@ -568,6 +579,9 @@
   const renderContentSearch = (query, data) => {
     if (!contentSearchPanel) return;
     contentSearchResults = Array.isArray(data.results) ? data.results : [];
+    contentSearchTerms = Array.isArray(data.terms)
+      ? data.terms.map(String).filter(Boolean)
+      : normalizeSearchTokens(query);
     contentSearchPanel.replaceChildren();
     if (!contentSearchResults.length) {
       const empty = document.createElement('div');
@@ -581,7 +595,7 @@
     heading.className = 'search-results-heading';
     heading.textContent = contentSearchResults.length + (contentSearchResults.length === 1 ? ' content match' : ' content matches');
     contentSearchPanel.append(heading);
-    const tokens = normalizeSearchTokens(query);
+    const tokens = contentSearchTerms;
     for (const result of contentSearchResults) {
       const link = document.createElement('a');
       link.className = 'search-result';
@@ -664,6 +678,47 @@
     syncActiveFile();
     if (search.value.trim()) applySearch();
   };
+  const tagPanel = document.getElementById('tag-panel');
+  const tagList = document.getElementById('tag-list');
+  const loadTags = async () => {
+    if (!tagList) return;
+    try {
+      const response = await fetch('/tags-data', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Unable to load tags');
+      const data = await response.json();
+      const tags = Array.isArray(data.tags) ? data.tags : [];
+      tagList.replaceChildren();
+      if (!tags.length) {
+        const empty = document.createElement('span');
+        empty.className = 'muted';
+        empty.textContent = 'No tags yet';
+        tagList.append(empty);
+        return;
+      }
+      for (const item of tags) {
+        const tag = String(item.tag || '');
+        if (!tag) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tag-item';
+        button.dataset.tag = tag;
+        button.title = 'Search tag #' + tag;
+        const label = document.createElement('span');
+        label.textContent = '#' + tag;
+        const count = document.createElement('span');
+        count.className = 'tag-count';
+        count.textContent = String(item.count || 0);
+        button.append(label, count);
+        tagList.append(button);
+      }
+    } catch (_) {
+      tagList.replaceChildren();
+      const empty = document.createElement('span');
+      empty.className = 'muted';
+      empty.textContent = 'Unable to load tags';
+      tagList.append(empty);
+    }
+  };
   const refreshTree = async () => {
     try {
       const response = await fetch('/fragment/nav', { cache: 'no-store' });
@@ -671,9 +726,51 @@
       const html = await response.text();
       tree.innerHTML = html;
       setupTree();
+      loadTags();
     } catch (_) { /* keep the current tree */ }
   };
+  const decorateTags = rootNode => {
+    if (!rootNode) return;
+    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('a, code, pre, script, style, textarea, button, svg, .tag-link, .toc-label, .note-embed-title, .properties, .search-results')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return node.nodeValue && node.nodeValue.includes('#') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      }
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const pattern = /(^|[\s([{>])#([\p{L}\p{N}_\-/]*[\p{L}_\-][\p{L}\p{N}_\-/]*)/gu;
+    for (const node of nodes) {
+      const text = node.nodeValue;
+      let match;
+      let last = 0;
+      let changed = false;
+      const fragment = document.createDocumentFragment();
+      while ((match = pattern.exec(text))) {
+        if (match.index > last) fragment.append(document.createTextNode(text.slice(last, match.index)));
+        if (match[1]) fragment.append(document.createTextNode(match[1]));
+        const tag = match[2].replace(/^\/+|\/+$/g, '');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tag-link';
+        button.dataset.tag = tag.toLowerCase();
+        button.textContent = '#' + tag;
+        button.title = 'Search tag #' + tag.toLowerCase();
+        fragment.append(button);
+        changed = true;
+        last = match.index + match[0].length;
+      }
+      if (!changed) continue;
+      if (last < text.length) fragment.append(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(fragment, node);
+    }
+  };
   setupTree();
+  loadTags();
 
   let searchTimer = 0;
   search.addEventListener('input', () => {
@@ -2727,14 +2824,14 @@
   });
 
   const syncEditModeButtons = () => {
-    const noteAvailable = !!currentNotePath();
+    const noteAvailable = !!currentNotePath() && !readOnly;
     const shortcut = formatShortcut(BINDINGS['toggle-edit-mode'] || '');
     document.querySelectorAll('[data-edit-mode-toggle]').forEach(button => {
-      const label = editModeActive ? 'Stop editing' : (noteAvailable ? 'Edit note' : 'Open a note to edit');
+      const label = readOnly ? 'Read-only mode' : editModeActive ? 'Stop editing' : (noteAvailable ? 'Edit note' : 'Open a note to edit');
       button.title = shortcut ? `${label} (${shortcut})` : label;
       button.setAttribute('aria-label', button.title);
       button.setAttribute('aria-pressed', String(editModeActive));
-      button.disabled = !noteAvailable && !editModeActive;
+      button.disabled = readOnly || (!noteAvailable && !editModeActive);
     });
   };
 
@@ -2929,6 +3026,7 @@
         showToast('Note saved.');
         await navigateNote(location.pathname + location.search + location.hash, false);
         await syncRevisionFromServer();
+        loadTags();
       } catch (error) {
         if (editSession === session) {
           textarea.readOnly = false;
@@ -2967,6 +3065,10 @@
   };
 
   const toggleEditMode = async () => {
+    if (readOnly) {
+      showToast('Vault is open in read-only mode.', true);
+      return;
+    }
     if (editSaving()) {
       showToast('Wait for the current save to finish.', true);
       return;
@@ -3050,7 +3152,9 @@
       const encodedPath = isGraph
         ? ''
         : rootIndexPath || path.replace(/^\/(note|image|base|canvas|file)\//, '');
-      const fragmentUrl = isGraph ? '/fragment/graph' : '/fragment/' + kind + '/' + encodedPath;
+      const fragmentUrl = isGraph
+        ? '/fragment/graph'
+        : '/fragment/' + kind + '/' + encodedPath + (kind === 'base' ? target.search : '');
       const response = await fetch(fragmentUrl, { signal: navigationController.signal, cache: 'default' });
       if (!response.ok) throw new Error('Unable to load view');
       if (cleanupGraph) {
@@ -3063,6 +3167,7 @@
       }
       if (editModeActive) leaveNoteEdit(false);
       content.innerHTML = await response.text();
+      decorateTags(content);
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
       currentLocation = location.pathname + location.search + location.hash;
@@ -3922,6 +4027,235 @@
     shortcutsElements.save.addEventListener('click', saveShortcuts);
   }
 
+  /* Network QR code ------------------------------------------------------- */
+
+  const qrDialog = document.getElementById('qr-dialog');
+  const qrImage = document.getElementById('qr-image');
+  const qrUrl = document.getElementById('qr-url');
+  const qrHint = document.getElementById('qr-hint');
+  const qrClose = document.getElementById('qr-close');
+  let qrPreviousFocus = null;
+  const closeQrDialog = () => {
+    if (!qrDialog || qrDialog.hidden) return;
+    qrDialog.hidden = true;
+    body.classList.remove('qr-open');
+    if (qrPreviousFocus && qrPreviousFocus.isConnected) qrPreviousFocus.focus();
+    qrPreviousFocus = null;
+  };
+  const showQrDialog = async () => {
+    if (!qrDialog || !qrImage) return;
+    try {
+      const response = await fetch('/network-info', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Unable to load network information');
+      const info = await response.json();
+      const target = info.lanUrl || info.localUrl || '';
+      if (!target) throw new Error('No server URL is available');
+      qrPreviousFocus = document.activeElement;
+      qrImage.src = '/qr.svg?t=' + Date.now();
+      if (qrUrl) qrUrl.textContent = target;
+      if (qrHint) {
+        qrHint.textContent = info.lanUrl
+          ? 'Scan this code on a device connected to the same local network.'
+          : 'LAN access is off. Enable LAN access and restart the server to scan from another device; this code points to the local URL.';
+      }
+      qrDialog.hidden = false;
+      body.classList.add('qr-open');
+      if (qrClose) qrClose.focus();
+    } catch (error) {
+      showToast(error.message || 'Unable to show QR code.', true);
+    }
+  };
+  if (qrClose) qrClose.addEventListener('click', closeQrDialog);
+  if (qrDialog) {
+    qrDialog.addEventListener('mousedown', event => {
+      if (event.target === qrDialog) closeQrDialog();
+    });
+  }
+
+  /* File management with safety rails -------------------------------------- */
+
+  const currentRelativePath = () => {
+    const encoded = currentFilePath();
+    return encoded ? decodeFragment(encoded) : null;
+  };
+  const currentRoutePrefix = () => {
+    const match = location.pathname.match(/^\/(note|image|base|canvas|file)\//);
+    return match ? '/' + match[1] + '/' : '/note/';
+  };
+  const refreshAfterFileOperation = async () => {
+    await refreshTree();
+    await loadTags();
+    await syncRevisionFromServer();
+  };
+  const navigateAfterMutation = async (oldPath, newPath, deleted) => {
+    const previous = currentRelativePath();
+    await refreshAfterFileOperation();
+    if (!previous) return;
+    const affected = previous === oldPath || previous.startsWith(oldPath + '/');
+    if (!affected) return;
+    if (deleted || !newPath) {
+      location.assign('/');
+      return;
+    }
+    const updated = previous === oldPath ? newPath : newPath + previous.slice(oldPath.length);
+    await navigateNote(currentRoutePrefix() + serverUrlPath(updated), true);
+  };
+  const requireWritable = () => {
+    if (readOnly) {
+      showToast('Vault is open in read-only mode.', true);
+      return false;
+    }
+    return true;
+  };
+  const createNoteCommand = async () => {
+    if (!requireWritable()) return;
+    const current = currentRelativePath();
+    const defaultFolder = current && current.includes('/') ? current.slice(0, current.lastIndexOf('/')) : '';
+    const folder = window.prompt('Folder for the new note (leave empty for vault root)', defaultFolder);
+    if (folder === null) return;
+    const name = window.prompt('New note name (Markdown extension is added automatically)', 'Untitled');
+    if (name === null || !name.trim()) return;
+    try {
+      const data = await apiJson('/api/files/create', { kind: 'note', folder: folder.trim(), name });
+      await refreshAfterFileOperation();
+      await navigateNote('/note/' + serverUrlPath(data.path), true);
+      showToast('Note created.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+  const createFolderCommand = async () => {
+    if (!requireWritable()) return;
+    const current = currentRelativePath();
+    const defaultFolder = current && current.includes('/') ? current.slice(0, current.lastIndexOf('/')) : '';
+    const folder = window.prompt('Parent folder (leave empty for vault root)', defaultFolder);
+    if (folder === null) return;
+    const name = window.prompt('New folder name', 'New folder');
+    if (name === null || !name.trim()) return;
+    try {
+      await apiJson('/api/files/create', { kind: 'folder', folder: folder.trim(), name });
+      await refreshAfterFileOperation();
+      showToast('Folder created.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+  const renameEntry = async (path, suggestedName) => {
+    if (!requireWritable()) return;
+    const name = window.prompt('New name', suggestedName || path.split('/').pop() || '');
+    if (name === null || !name.trim()) return;
+    try {
+      const data = await apiJson('/api/files/rename', { path, name });
+      await navigateAfterMutation(path, data.path, false);
+      showToast('Renamed.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+  const moveEntry = async path => {
+    if (!requireWritable()) return;
+    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    const folder = window.prompt('Destination folder (leave empty for vault root)', parent);
+    if (folder === null) return;
+    try {
+      const data = await apiJson('/api/files/move', { path, folder: folder.trim() });
+      await navigateAfterMutation(path, data.path, false);
+      showToast('Moved.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+  const deleteEntry = async path => {
+    if (!requireWritable()) return;
+    if (!window.confirm('Move "' + path + '" to the VaultLite trash? You can recover it from the trash folder.')) return;
+    try {
+      await apiJson('/api/files/delete', { path });
+      await navigateAfterMutation(path, null, true);
+      showToast('Moved to trash.');
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  };
+  const renameCurrentCommand = async () => {
+    const path = currentRelativePath();
+    if (!path) { showToast('Open a note or file before renaming it.', true); return; }
+    await renameEntry(path, path.split('/').pop());
+  };
+  const moveCurrentCommand = async () => {
+    const path = currentRelativePath();
+    if (!path) { showToast('Open a note or file before moving it.', true); return; }
+    await moveEntry(path);
+  };
+  const deleteCurrentCommand = async () => {
+    const path = currentRelativePath();
+    if (!path) { showToast('Open a note or file before deleting it.', true); return; }
+    await deleteEntry(path);
+  };
+
+  let treeMenu = document.getElementById('tree-menu');
+  if (!treeMenu) {
+    treeMenu = document.createElement('div');
+    treeMenu.id = 'tree-menu';
+    treeMenu.className = 'tree-menu';
+    treeMenu.setAttribute('role', 'menu');
+    treeMenu.hidden = true;
+    document.body.append(treeMenu);
+  }
+  const hideTreeMenu = () => { treeMenu.hidden = true; };
+  const showTreeMenu = (x, y, path, kind) => {
+    if (readOnly) return;
+    treeMenu.replaceChildren();
+    const addItem = (label, action, danger = false) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitem');
+      if (danger) button.className = 'danger';
+      button.textContent = label;
+      button.addEventListener('click', event => {
+        event.stopPropagation();
+        hideTreeMenu();
+        action();
+      });
+      treeMenu.append(button);
+    };
+    addItem('Rename…', () => renameEntry(path, path.split('/').pop()));
+    addItem('Move…', () => moveEntry(path));
+    addItem('Delete to trash…', () => deleteEntry(path), true);
+    treeMenu.hidden = false;
+    const width = 170;
+    const height = 110;
+    treeMenu.style.left = Math.min(x, Math.max(4, window.innerWidth - width - 4)) + 'px';
+    treeMenu.style.top = Math.min(y, Math.max(4, window.innerHeight - height - 4)) + 'px';
+    treeMenu.dataset.kind = kind;
+  };
+  tree.addEventListener('contextmenu', event => {
+    if (readOnly) return;
+    const file = event.target.closest && event.target.closest('a.file');
+    const folder = event.target.closest && event.target.closest('details.folder > summary')?.parentElement;
+    const entry = file || folder;
+    if (!entry || !entry.dataset.relativePath) return;
+    event.preventDefault();
+    showTreeMenu(event.clientX, event.clientY, entry.dataset.relativePath, file ? 'file' : 'folder');
+  });
+  document.addEventListener('click', event => {
+    if (!treeMenu.hidden && !treeMenu.contains(event.target)) hideTreeMenu();
+  });
+  window.addEventListener('resize', hideTreeMenu);
+  tree.addEventListener('scroll', hideTreeMenu, true);
+
+  document.addEventListener('click', event => {
+    const tagButton = event.target.closest && event.target.closest('.tag-item, .tag-link');
+    if (!tagButton) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const tag = tagButton.dataset.tag || '';
+    if (!tag) return;
+    hideTreeMenu();
+    search.value = 'tag:#' + tag;
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    openSearch();
+  });
+
   /* Commands and keyboard shortcuts ---------------------------------------- */
 
   const commands = [
@@ -3950,6 +4284,12 @@
     { id: 'edit-shortcuts', title: 'Edit keyboard shortcuts', keywords: 'shortcuts keybindings keys bindings commands edit settings', run: openShortcutsDialog },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
+    { id: 'show-qr', title: 'Show LAN QR code', keywords: 'qr code lan mobile scan share network', run: showQrDialog },
+    { id: 'create-note', title: 'New note', keywords: 'create add markdown file', run: createNoteCommand },
+    { id: 'create-folder', title: 'New folder', keywords: 'create add directory', run: createFolderCommand },
+    { id: 'rename-current', title: 'Rename current file', keywords: 'rename move name file note', run: renameCurrentCommand },
+    { id: 'move-current', title: 'Move current file', keywords: 'move relocate file note folder', run: moveCurrentCommand },
+    { id: 'delete-current', title: 'Delete current file to trash', keywords: 'delete remove trash file note', run: deleteCurrentCommand },
     { id: 'exit-app', title: 'Exit VaultLite and stop server', keywords: 'quit close shutdown terminate', run: exitApp }
   ];
   if (androidBridge) {
@@ -4206,8 +4546,19 @@
       editSession.save();
       return;
     }
+    if (qrDialog && !qrDialog.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeQrDialog();
+      }
+      return;
+    }
     if (event.key === 'Escape' && !paletteMenu.hidden) {
       setPaletteMenu(false);
+      return;
+    }
+    if (event.key === 'Escape' && treeMenu && !treeMenu.hidden) {
+      hideTreeMenu();
       return;
     }
     if (event.key === '/' && !isEditing(event.target)) {
@@ -4262,7 +4613,13 @@
 
   /* Initial view ----------------------------------------------------------- */
 
+  if (readOnly) {
+    const badge = document.getElementById('read-only-badge');
+    if (badge) badge.hidden = false;
+    document.querySelectorAll('.file-manage-tool').forEach(button => { button.hidden = true; });
+  }
   syncActiveFile();
+  decorateTags(content);
   setupCanvas();
   setupGraph();
   setupLocalGraph();

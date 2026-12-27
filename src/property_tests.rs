@@ -1502,6 +1502,10 @@ fn property_api_routes_reject_non_post_and_missing_tokens() {
         "/api/archive/download",
         "/api/archive/cancel",
         "/api/commands",
+        "/api/files/create",
+        "/api/files/rename",
+        "/api/files/move",
+        "/api/files/delete",
     ];
     for route in routes {
         let (status, _, _) = http_request_for_property(port, "GET", route, &[], "");
@@ -1757,5 +1761,650 @@ fn property_http_host_origin_and_archive_get_routes() {
         http_request_for_property(port, "GET", "/archive-download/not-a-job", &[], "");
     assert_eq!(status, 404);
     drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_only_mode_blocks_vault_mutations_and_reports_config() {
+    let root = temp_vault("read-only");
+    create_file(&root, "Note.md", b"# Note\n\nOriginal body.\n");
+    create_file(&root, ".obsidian/app.json", b"{}");
+    let read_only_config = UiConfig::default().to_json_with_options("Test", "tok", true);
+    assert!(read_only_config.contains("\"readOnly\":true"));
+    let writable_config = UiConfig::default().to_json_with_options("Test", "tok", false);
+    assert!(writable_config.contains("\"readOnly\":false"));
+
+    let server = start_server_for_vault_with_options(&root, None, false, 0, true).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let (status, _, body) = http_request_for_property(port, "GET", "/note/Note%2Emd", &[], "");
+    assert_eq!(status, 200);
+    assert!(body.contains("Original body."));
+    assert!(body.contains("\"readOnly\":true"));
+
+    let (status, _, body) = http_request_for_property(port, "GET", "/network-info", &[], "");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"readOnly\":true"));
+    assert!(body.contains("\"localUrl\":\"http://127.0.0.1:"));
+    assert!(body.contains("\"lanUrl\":null"));
+
+    let (status, headers, body) = http_request_for_property(port, "GET", "/qr.svg", &[], "");
+    assert_eq!(status, 200);
+    assert!(headers
+        .get("content-type")
+        .is_some_and(|value| value.starts_with("image/svg+xml")));
+    assert!(body.starts_with("<svg"));
+    assert!(body.contains("<path"));
+    let (status, _, body) = http_request_for_property(port, "GET", "/qr", &[], "");
+    assert_eq!(status, 200);
+    assert!(body.contains("Scan to open VaultLite"));
+    assert!(body.contains("http://127.0.0.1:"));
+
+    let (status, _, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/note/Note%2Emd",
+        &[
+            ("X-VaultLite-Token", "test-token"),
+            ("Content-Type", "text/plain"),
+        ],
+        "# Changed\n",
+    );
+    assert_eq!(status, 403);
+    assert!(body.contains("Vault is read-only"));
+    assert!(fs::read_to_string(root.join("Note.md"))
+        .unwrap()
+        .contains("Original body."));
+
+    let (status, _, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/files/create",
+        &[
+            ("X-VaultLite-Token", "test-token"),
+            ("Content-Type", "application/json"),
+        ],
+        "{\"kind\":\"note\",\"name\":\"Blocked\"}",
+    );
+    assert_eq!(status, 403);
+    assert!(body.contains("Vault is read-only"));
+    assert!(!root.join("Blocked.md").exists());
+
+    let (status, _, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/files/delete",
+        &[
+            ("X-VaultLite-Token", "test-token"),
+            ("Content-Type", "application/json"),
+        ],
+        "{\"path\":\"Note.md\"}",
+    );
+    assert_eq!(status, 403);
+    assert!(body.contains("Vault is read-only"));
+    assert!(root.join("Note.md").exists());
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn search_operators_tags_and_tasks_filter_correctly() {
+    let root = temp_vault("search-ops");
+    create_file(
+        &root,
+        "Alpha.md",
+        br#"---
+tags: [Project, Alpha]
+---
+# Alpha
+
+Needle phrase Here.
+
+- [ ] Todo item alpha
+- [x] Done item beta
+#inline-tag **#bold-tag** `#code-tag` [[Beta]]
+
+```
+#fenced-tag
+- [ ] fenced todo
+```
+"#,
+    );
+    create_file(
+        &root,
+        "Folder/Beta.md",
+        b"# Beta\n\nneedle phrase lower only\n\n- [x] Finished Alpha\n\n#project/sub\n",
+    );
+    create_file(&root, "Gamma.md", b"# Gamma\n\nCaseneedle body.\n");
+    create_file(
+        &root,
+        "Tasks.md",
+        b"# Tasks\n\n> - [ ] quoted task not parsed\n\n1. [ ] ordered todo gamma\n",
+    );
+    let state = ready_state(&root);
+    let snapshot = state.snapshot();
+
+    let alpha = snapshot
+        .search
+        .iter()
+        .find(|entry| entry.path.as_ref() == "Alpha.md")
+        .unwrap();
+    assert!(alpha.tags.iter().any(|tag| tag == "project"));
+    assert!(alpha.tags.iter().any(|tag| tag == "alpha"));
+    assert!(alpha.tags.iter().any(|tag| tag == "inline-tag"));
+    assert!(alpha.tags.iter().any(|tag| tag == "bold-tag"));
+    assert!(!alpha.tags.iter().any(|tag| tag == "code-tag"));
+    assert!(!alpha.tags.iter().any(|tag| tag == "fenced-tag"));
+    assert_eq!(alpha.tasks.len(), 2);
+    assert!(!alpha.tasks[0].done);
+    assert!(alpha.tasks[1].done);
+    let beta = snapshot
+        .search
+        .iter()
+        .find(|entry| entry.path.as_ref() == "Folder/Beta.md")
+        .unwrap();
+    assert!(beta.tags.iter().any(|tag| tag == "project/sub"));
+    assert_eq!(beta.tasks.len(), 1);
+    let tasks_entry = snapshot
+        .search
+        .iter()
+        .find(|entry| entry.path.as_ref() == "Tasks.md")
+        .unwrap();
+    assert_eq!(tasks_entry.tasks.len(), 1);
+    assert!(tasks_entry.tasks[0]
+        .text_lower
+        .contains("ordered todo gamma"));
+    assert!(snapshot
+        .tags
+        .iter()
+        .any(|(tag, count)| tag == "project" && *count == 1));
+    assert!(snapshot
+        .tags
+        .iter()
+        .any(|(tag, count)| tag == "project/sub" && *count == 1));
+
+    let paths = |query: &str| -> Vec<String> {
+        let json = parse_json(&search_snapshot_json(&root, &snapshot, query));
+        json.get("results")
+            .and_then(|value| value.as_sequence())
+            .map(|results| {
+                results
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("path")
+                            .and_then(|path| path.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let contains = |list: &[String], path: &str| list.iter().any(|item| item == path);
+
+    let results = paths("file:alpha");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(!contains(&results, "Folder/Beta.md"));
+
+    let results = paths("path:folder beta");
+    assert_eq!(results, vec!["Folder/Beta.md"]);
+
+    let results = paths("tag:#project");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Folder/Beta.md"));
+    assert!(!contains(&results, "Gamma.md"));
+
+    let results = paths("tag:project/sub");
+    assert_eq!(results, vec!["Folder/Beta.md"]);
+
+    let results = paths("content:\"Needle phrase\"");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Folder/Beta.md"));
+    assert!(!contains(&results, "Gamma.md"));
+
+    let results = paths("-tag:alpha");
+    assert!(!contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Folder/Beta.md"));
+
+    let results = paths("task:alpha");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Folder/Beta.md"));
+    assert!(!contains(&results, "Gamma.md"));
+
+    let results = paths("task-todo:todo");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Tasks.md"));
+    assert!(!contains(&results, "Folder/Beta.md"));
+
+    let results = paths("task-done:alpha");
+    assert!(contains(&results, "Folder/Beta.md"));
+    assert!(!contains(&results, "Alpha.md"));
+
+    let results = paths("file:alpha OR file:gamma");
+    assert!(contains(&results, "Alpha.md"));
+    assert!(contains(&results, "Gamma.md"));
+    assert!(!contains(&results, "Folder/Beta.md"));
+
+    let results = paths("(file:alpha OR file:gamma) -tag:project");
+    assert_eq!(results, vec!["Gamma.md"]);
+    let results = paths("(file:alpha OR file:beta) -tag:project");
+    assert!(results.is_empty());
+
+    let results = paths("file:Al*");
+    assert_eq!(results, vec!["Alpha.md"]);
+
+    let results = paths("match-case:Needle");
+    assert_eq!(results, vec!["Alpha.md"]);
+    let json = parse_json(&search_snapshot_json(&root, &snapshot, "match-case:Needle"));
+    let terms = json
+        .get("terms")
+        .and_then(|value| value.as_sequence())
+        .unwrap();
+    assert_eq!(terms.len(), 1);
+    assert_eq!(terms[0].as_str(), Some("Needle"));
+
+    let tag_json = parse_json(&tags_snapshot_json(&snapshot));
+    let tags = tag_json
+        .get("tags")
+        .and_then(|value| value.as_sequence())
+        .unwrap();
+    assert!(tags.iter().any(|item| {
+        item.get("tag").and_then(|tag| tag.as_str()) == Some("project")
+            && item.get("count").and_then(|count| count.as_u64()) == Some(1)
+    }));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_management_safety_and_trash_round_trip() {
+    let root = temp_vault("files");
+    create_file(&root, ".obsidian/app.json", b"{}");
+    create_file(&root, "Folder/Inner.md", b"# Inner\n");
+    create_file(&root, "Note.md", b"# Note\n");
+
+    assert!(payload_relative("../escape").is_err());
+    assert!(payload_relative("/absolute").is_err());
+    assert!(payload_relative(".obsidian/app.json").is_err());
+    assert!(payload_relative(".git/config").is_err());
+    assert!(payload_relative("Folder/../Note.md").is_err());
+    assert_eq!(
+        payload_relative("./Folder/x.md").unwrap(),
+        PathBuf::from("Folder/x.md")
+    );
+    assert!(payload_relative("").is_err());
+
+    assert!(validate_entry_name(".hidden").is_err());
+    assert!(validate_entry_name("../bad").is_err());
+    assert!(validate_entry_name("a/b").is_err());
+    assert!(validate_entry_name("bad:name").is_err());
+    assert!(validate_entry_name("Good name-1").is_ok());
+
+    let created = create_vault_entry(&root, "note", "Folder", "New", None).unwrap();
+    assert_eq!(created, root.join("Folder/New.md"));
+    assert!(fs::read_to_string(&created).unwrap().contains("# New"));
+    assert!(create_vault_entry(&root, "note", "Folder", "New", None)
+        .unwrap_err()
+        .contains("already exists"));
+    assert!(create_vault_entry(&root, "note", ".obsidian", "Blocked", None).is_err());
+    assert!(create_vault_entry(&root, "note", "../outside", "Blocked", None).is_err());
+    assert!(create_vault_entry(&root, "folder", "", ".hidden", None).is_err());
+    let folder = create_vault_entry(&root, "folder", "", "Projects", None).unwrap();
+    assert!(folder.is_dir());
+
+    let renamed = rename_vault_entry(&root, "Folder/New.md", "Renamed").unwrap();
+    assert_eq!(renamed, root.join("Folder/Renamed.md"));
+    assert!(rename_vault_entry(&root, "Folder/Renamed.md", "../Bad").is_err());
+    assert!(rename_vault_entry(&root, ".obsidian/app.json", "bad").is_err());
+    assert!(rename_vault_entry(&root, "Folder/Renamed.md", "Renamed").is_ok());
+
+    create_file(&root, "Folder/Taken.md", b"taken");
+    assert!(rename_vault_entry(&root, "Folder/Renamed.md", "Taken")
+        .unwrap_err()
+        .contains("already exists"));
+
+    let moved = move_vault_entry(&root, "Folder/Taken.md", "Projects").unwrap();
+    assert_eq!(moved, root.join("Projects/Taken.md"));
+    assert!(move_vault_entry(&root, "Projects/Taken.md", "Projects").is_ok());
+    assert!(move_vault_entry(&root, "Projects", "Projects").is_err());
+    assert!(move_vault_entry(&root, "Projects/Taken.md", ".obsidian").is_err());
+    create_file(&root, "Projects/Taken.md", b"taken");
+    assert!(move_vault_entry(&root, "Folder/Inner.md", ".obsidian").is_err());
+
+    let trash = temp_vault("files-trash");
+    let trashed = trash_vault_entry(&root, "Note.md", &trash).unwrap();
+    assert!(!root.join("Note.md").exists());
+    assert!(trashed.starts_with(&trash));
+    assert_eq!(fs::read_to_string(&trashed).unwrap(), "# Note\n");
+    let trashed_folder = trash_vault_entry(&root, "Folder", &trash).unwrap();
+    assert!(!root.join("Folder").exists());
+    assert_eq!(
+        fs::read_to_string(trashed_folder.join("Inner.md")).unwrap(),
+        "# Inner\n"
+    );
+    assert!(trash_vault_entry(&root, "Missing.md", &trash)
+        .unwrap_err()
+        .contains("not found"));
+    assert!(trash_vault_entry(&root, ".obsidian", &trash).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = temp_vault("files-outside");
+        create_file(&outside, "Secret.md", b"secret");
+        symlink(outside.join("Secret.md"), root.join("Link.md")).unwrap();
+        assert!(vault_existing_path(&root, "Link.md")
+            .unwrap_err()
+            .contains("Symlinks"));
+        assert!(trash_vault_entry(&root, "Link.md", &trash).is_err());
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&trash);
+}
+
+#[test]
+fn file_management_api_create_rename_move_and_conflicts() {
+    let root = temp_vault("files-api");
+    create_file(&root, "Existing.md", b"# Existing\n");
+    create_file(&root, "Other.md", b"# Other\n");
+    let server = start_server_for_vault(&root, None, false, 0).unwrap();
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    for _ in 0..300 {
+        let (status, _, body) = http_request_for_property(port, "GET", "/revision", &[], "");
+        if status == 200 && body.contains("\"ready\":true") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let post = |route: &str, body: &str| {
+        http_request_for_property(
+            port,
+            "POST",
+            route,
+            &[
+                ("X-VaultLite-Token", "test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            body,
+        )
+    };
+
+    let (status, _, body) = post(
+        "/api/files/create",
+        "{\"kind\":\"folder\",\"folder\":\"\",\"name\":\"Work\"}",
+    );
+    assert_eq!(status, 200, "create folder failed: {body}");
+    assert!(root.join("Work").is_dir());
+
+    let (status, _, body) = post(
+        "/api/files/create",
+        "{\"kind\":\"note\",\"folder\":\"Work\",\"name\":\"Plan\"}",
+    );
+    assert_eq!(status, 200, "create note failed: {body}");
+    let created = parse_json(&body);
+    assert_eq!(
+        created.get("path").and_then(|value| value.as_str()),
+        Some("Work/Plan.md")
+    );
+    assert!(root.join("Work/Plan.md").is_file());
+
+    let (status, _, body) = post(
+        "/api/files/create",
+        "{\"kind\":\"note\",\"folder\":\"Work\",\"name\":\"Plan\"}",
+    );
+    assert_eq!(status, 409, "duplicate create should conflict: {body}");
+    assert!(body.contains("already exists"));
+
+    let (status, _, body) = post(
+        "/api/files/rename",
+        "{\"path\":\"Work/Plan.md\",\"name\":\"Roadmap\"}",
+    );
+    assert_eq!(status, 200, "rename failed: {body}");
+    assert!(root.join("Work/Roadmap.md").is_file());
+    assert!(!root.join("Work/Plan.md").exists());
+
+    let (status, _, body) = post(
+        "/api/files/rename",
+        "{\"path\":\"Work/Roadmap.md\",\"name\":\"../Escape\"}",
+    );
+    assert_eq!(status, 400, "invalid rename should fail: {body}");
+
+    let (status, _, body) = post(
+        "/api/files/move",
+        "{\"path\":\"Work/Roadmap.md\",\"folder\":\"\"}",
+    );
+    assert_eq!(status, 200, "move failed: {body}");
+    assert!(root.join("Roadmap.md").is_file());
+    assert!(!root.join("Work/Roadmap.md").exists());
+
+    let (status, _, body) = post(
+        "/api/files/move",
+        "{\"path\":\"Roadmap.md\",\"folder\":\"Work\"}",
+    );
+    assert_eq!(status, 200, "move back failed: {body}");
+    let (status, _, body) = post(
+        "/api/files/move",
+        "{\"path\":\"Existing.md\",\"folder\":\"Work\"}",
+    );
+    assert_eq!(status, 200, "move existing failed: {body}");
+
+    let (status, _, body) = post(
+        "/api/files/create",
+        "{\"kind\":\"note\",\"folder\":\"Work\",\"name\":\"Existing\"}",
+    );
+    assert_eq!(status, 409, "collision create should conflict: {body}");
+
+    let (status, _, body) = post(
+        "/api/files/rename",
+        "{\"path\":\"Work/Existing.md\",\"name\":\"Other\"}",
+    );
+    assert_eq!(
+        status, 200,
+        "rename into Work/Other.md should succeed: {body}"
+    );
+    let (status, _, body) = post(
+        "/api/files/move",
+        "{\"path\":\"Work/Other.md\",\"folder\":\".obsidian\"}",
+    );
+    assert_eq!(status, 400, "protected destination should fail: {body}");
+
+    let (status, _, body) = post("/api/files/delete", "{\"path\":\".obsidian\"}");
+    assert_eq!(status, 400, "deleting protected folder should fail: {body}");
+
+    let (status, _, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/files/create",
+        &[("Content-Type", "application/json")],
+        "{\"name\":\"NoToken\"}",
+    );
+    assert_eq!(status, 403, "missing token should fail: {body}");
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bases_filters_formulas_views_sorting_and_escaping() {
+    let root = temp_vault("bases");
+    create_file(
+        &root,
+        "Alpha.md",
+        br#"---
+title: Alpha
+status: active
+priority: 2
+tags: [book, sci-fi]
+---
+# Alpha
+"#,
+    );
+    create_file(
+        &root,
+        "Beta.md",
+        br#"---
+title: Beta
+status: done
+priority: 1
+tags: [book]
+---
+# Beta
+"#,
+    );
+    create_file(
+        &root,
+        "Folder/Gamma.md",
+        br#"---
+title: <img src=x onerror=alert(1)>
+status: active
+priority: 3
+---
+# Gamma
+"#,
+    );
+    create_file(
+        &root,
+        "Board.base",
+        br#"filters:
+  and:
+    - file.ext == "md"
+formulas:
+  score: 'priority * 10 + 5'
+  label: 'note["title"] + " (" + status + ")"'
+  high: 'if(priority >= 3, "high", "low")'
+  cycle: 'formula.cycle + 1'
+properties:
+  formula.label:
+    displayName: Label
+  formula.score:
+    displayName: Score
+  note.status:
+    displayName: Status
+views:
+  - type: table
+    name: Active limited
+    filters:
+      and:
+        - status == "active"
+        - '!file.hasTag("sci-fi")'
+    order:
+      - file.name
+      - formula.label
+      - formula.score
+      - formula.high
+      - note.status
+    sort:
+      - property: formula.score
+        direction: DESC
+    limit: 1
+  - type: list
+    name: Books by status
+    filters: 'file.hasTag("book")'
+    order:
+      - file.name
+      - note.status
+    sort: file.name
+    groupBy: status
+  - type: cards
+    name: In folder
+    filters: 'file.inFolder("Folder") && file.name.contains("Gam")'
+    order:
+      - file.name
+      - formula.label
+      - file.folder
+  - type: table
+    name: List methods
+    filters: 'file.tags.contains("book") && "Alpha".startsWith("Al") && file.name.lower().contains("a")'
+    order:
+      - file.name
+      - formula.score
+  - type: table
+    name: Broken
+    filters: 'formula.cycle > 0'
+"#,
+    );
+    let state = ready_state(&root);
+    let base_path = root.join("Board.base");
+
+    let active = bases::render_base(&state, &base_path, Some(0));
+    assert!(active.contains("Active limited"));
+    assert!(active.contains("Showing 1 file"));
+    assert!(active.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(!active.contains("<img src=x"));
+    assert!(active.contains("Label"));
+    assert!(active.contains("Score"));
+    assert!(active.contains("35"));
+    assert!(active.contains("high"));
+    assert!(!active.contains("Alpha"));
+
+    let books = bases::render_base(&state, &base_path, Some(1));
+    assert!(books.contains("base-views"));
+    assert!(books.contains("?view=0"));
+    assert!(books.contains("?view=1"));
+    assert!(books.contains("Books by status"));
+    assert!(books.contains("base-list"));
+    assert!(books.contains("base-group-title"));
+    assert!(books.contains("active"));
+    assert!(books.contains("done"));
+    assert!(books.contains("Alpha"));
+    assert!(books.contains("Beta"));
+    assert!(!books.contains("Gamma"));
+    let alpha_index = books.find("Alpha").unwrap();
+    let beta_index = books.find("Beta").unwrap();
+    assert!(
+        alpha_index < beta_index,
+        "sort should order Alpha before Beta"
+    );
+
+    let cards = render_base_view(&state, &base_path, "view=2");
+    assert!(cards.contains("base-cards"));
+    assert!(cards.contains("In folder"));
+    assert!(cards.contains("Gamma"));
+    assert!(cards.contains("class=\"base-card\""));
+    assert!(cards.contains("&lt;img src=x"));
+    assert!(!cards.contains("<img src=x"));
+
+    let methods = bases::render_base(&state, &base_path, Some(3));
+    assert!(methods.contains("List methods"));
+    assert!(methods.contains("Alpha"));
+    assert!(methods.contains("25"));
+
+    let broken = bases::render_base(&state, &base_path, Some(4));
+    assert!(broken.contains("base-warning"));
+    assert!(broken.contains("Recursive formula"));
+
+    fs::write(
+        root.join("Broken.base"),
+        "filters: '!!!'\nviews:\n  - type: table\n",
+    )
+    .unwrap();
+    let broken_base = bases::render_base(&state, &root.join("Broken.base"), None);
+    assert!(broken_base.contains("base-warning"));
+    assert!(broken_base.contains("Invalid filter expression"));
+    assert!(broken_base.contains("No files match this Base."));
+
+    fs::write(root.join("Invalid.base"), "views: [\n").unwrap();
+    let invalid_base = bases::render_base(&state, &root.join("Invalid.base"), None);
+    assert!(invalid_base.contains("Invalid Base YAML"));
+
     let _ = fs::remove_dir_all(&root);
 }

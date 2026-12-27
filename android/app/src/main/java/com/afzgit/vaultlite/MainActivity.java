@@ -4,7 +4,10 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -28,21 +31,12 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStreamReader;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final int STORAGE_REQUEST = 1001;
     private static final int FOLDER_PICK_REQUEST = 1002;
-    private static final Pattern LOCAL_URL =
-            Pattern.compile("http://127\\.0\\.0\\.1:\\d+/");
-    private static final Pattern LAN_URL =
-            Pattern.compile("http://\\d+\\.\\d+\\.\\d+\\.\\d+:\\d+/");
+    private static final int NOTIFICATION_REQUEST = 1003;
 
     private EditText vaultPathInput;
     private EditText portInput;
@@ -50,15 +44,18 @@ public class MainActivity extends Activity {
     private Button pickFolderButton;
     private Button browserButton;
     private Button shareButton;
+    private Button safSyncButton;
     private CheckBox lanCheckBox;
+    private CheckBox readOnlyCheckBox;
     private TextView lanWarningView;
     private TextView statusView;
     private LinearLayout launcherPanel;
     private WebView webView;
     private SharedPreferences preferences;
-    private volatile Process serverProcess;
     private volatile String lastLocalUrl;
     private volatile String lastLanUrl;
+    private String loadedLocalUrl;
+    private BroadcastReceiver statusReceiver;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -123,8 +120,13 @@ public class MainActivity extends Activity {
         shareButton.setText("Share LAN link");
         shareButton.setVisibility(View.GONE);
         shareButton.setOnClickListener(view -> shareLanLink());
+        safSyncButton = new Button(this);
+        safSyncButton.setText("Sync SAF");
+        safSyncButton.setVisibility(View.GONE);
+        safSyncButton.setOnClickListener(view -> syncSafToFolder());
         actionsRow.addView(browserButton);
         actionsRow.addView(shareButton);
+        actionsRow.addView(safSyncButton);
 
         lanCheckBox = new CheckBox(this);
         lanCheckBox.setText("Allow LAN access (0.0.0.0)");
@@ -139,6 +141,14 @@ public class MainActivity extends Activity {
             preferences.edit().putBoolean("lan", checked).apply();
             lanWarningView.setVisibility(checked ? View.VISIBLE : View.GONE);
         });
+        readOnlyCheckBox = new CheckBox(this);
+        readOnlyCheckBox.setText("Read-only mode (disable editing and file changes)");
+        readOnlyCheckBox.setChecked(preferences.getBoolean("read_only", false));
+        readOnlyCheckBox.setOnCheckedChangeListener((button, checked) ->
+                preferences.edit().putBoolean("read_only", checked).apply());
+        if (!preferences.getString("saf_uri", "").isEmpty()) {
+            safSyncButton.setVisibility(View.VISIBLE);
+        }
 
         statusView = new TextView(this);
         statusView.setPadding(padding, 0, padding, padding);
@@ -202,6 +212,7 @@ public class MainActivity extends Activity {
         launcherPanel.addView(actionsRow);
         launcherPanel.addView(lanCheckBox);
         launcherPanel.addView(lanWarningView);
+        launcherPanel.addView(readOnlyCheckBox);
         launcherPanel.addView(statusView);
 
         webView.setVisibility(View.GONE);
@@ -209,6 +220,69 @@ public class MainActivity extends Activity {
         root.addView(webView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+        registerStatusReceiver();
+        if (VaultLiteServerService.isActive()) {
+            applyServerState(
+                    "running",
+                    VaultLiteServerService.getLocalUrl(),
+                    VaultLiteServerService.getLanUrl(),
+                    true);
+        }
+    }
+
+    private void registerStatusReceiver() {
+        statusReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String status = intent.getStringExtra(VaultLiteServerService.EXTRA_STATUS);
+                String local = intent.getStringExtra(VaultLiteServerService.EXTRA_LOCAL_URL);
+                String lan = intent.getStringExtra(VaultLiteServerService.EXTRA_LAN_URL);
+                boolean active = intent.getBooleanExtra(VaultLiteServerService.EXTRA_ACTIVE, false);
+                runOnUiThread(() -> applyServerState(status, local, lan, active));
+            }
+        };
+        IntentFilter filter = new IntentFilter(VaultLiteServerService.ACTION_STATUS);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(statusReceiver, filter);
+        }
+    }
+
+    private void applyServerState(String status, String local, String lan, boolean active) {
+        if ("stopped".equals(status) || "error".equals(status) || (!active && local == null)) {
+            lastLocalUrl = null;
+            lastLanUrl = null;
+            loadedLocalUrl = null;
+            browserButton.setEnabled(false);
+            shareButton.setVisibility(View.GONE);
+            if (webView != null) webView.setVisibility(View.GONE);
+            statusView.setText(VaultLiteServerService.getStatusText());
+            setControlsEnabled(true);
+            setLauncherVisible(true);
+            return;
+        }
+        if (local != null) lastLocalUrl = local;
+        if (lan != null) lastLanUrl = lan;
+        if (lastLanUrl != null) shareButton.setVisibility(View.VISIBLE);
+        if (lastLocalUrl != null) {
+            browserButton.setEnabled(true);
+            String text = status != null && !"running".equals(status)
+                    ? VaultLiteServerService.getStatusText()
+                    : (lastLanUrl != null
+                            ? "Serving " + vaultPathInput.getText() + "\nLAN link: " + lastLanUrl
+                            : VaultLiteServerService.getStatusText());
+            statusView.setText(text);
+            setLauncherVisible(false);
+            webView.setVisibility(View.VISIBLE);
+            if (!lastLocalUrl.equals(loadedLocalUrl)) {
+                loadedLocalUrl = lastLocalUrl;
+                webView.loadUrl(lastLocalUrl);
+            }
+            setControlsEnabled(true);
+        } else if (active) {
+            statusView.setText(VaultLiteServerService.getStatusText());
+        }
     }
 
     private void setLauncherVisible(boolean visible) {
@@ -224,6 +298,10 @@ public class MainActivity extends Activity {
     private String defaultVaultPath() {
         return new File(Environment.getExternalStorageDirectory(), "Documents/Obsidian")
                 .getAbsolutePath();
+    }
+
+    private File safMirrorDir() {
+        return new File(getFilesDir(), "saf-vault");
     }
 
     private boolean isVaultLiteUrl(Uri uri) {
@@ -250,11 +328,15 @@ public class MainActivity extends Activity {
 
     private void pickFolder() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        intent.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try {
             startActivityForResult(intent, FOLDER_PICK_REQUEST);
         } catch (ActivityNotFoundException ignored) {
-            statusView.setText("Folder picker is unavailable on this device; enter the path manually.");
+            statusView.setText(
+                    "Folder picker is unavailable on this device; enter the path manually.");
         }
     }
 
@@ -283,13 +365,85 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != FOLDER_PICK_REQUEST || resultCode != RESULT_OK || data == null) return;
         Uri uri = data.getData();
-        String path = uri == null ? null : treeUriToPath(uri);
-        if (path == null) {
-            statusView.setText("That folder is not on local storage; enter the path manually.");
+        if (uri == null) return;
+        int takeFlags = data.getFlags()
+                & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        try {
+            getContentResolver().takePersistableUriPermission(uri, takeFlags);
+        } catch (SecurityException ignored) {
+            // Some providers do not support persistable grants; keep the transient grant.
+        }
+        String path = treeUriToPath(uri);
+        if (path != null) {
+            preferences.edit().putString("saf_uri", "").apply();
+            safSyncButton.setVisibility(View.GONE);
+            vaultPathInput.setText(path);
+            openVault();
             return;
         }
-        vaultPathInput.setText(path);
-        openVault();
+        importSafVault(uri);
+    }
+
+    private void importSafVault(Uri uri) {
+        statusView.setText("Copying vault from the selected folder…");
+        setControlsEnabled(false);
+        final File mirror = safMirrorDir();
+        new Thread(() -> {
+            try {
+                SafVault.importTree(this, uri, mirror);
+                preferences.edit().putString("saf_uri", uri.toString()).apply();
+                runOnUiThread(() -> {
+                    safSyncButton.setVisibility(View.VISIBLE);
+                    vaultPathInput.setText(mirror.getAbsolutePath());
+                    setControlsEnabled(true);
+                    statusView.setText(
+                            "SAF vault copied locally. Use Sync SAF to write edits back to the selected folder.");
+                    openVault();
+                });
+            } catch (Exception error) {
+                final String message = error.getMessage() == null
+                        ? error.getClass().getSimpleName()
+                        : error.getMessage();
+                runOnUiThread(() -> {
+                    statusView.setText("Unable to copy SAF folder: " + message);
+                    setControlsEnabled(true);
+                });
+            }
+        }, "vaultlite-saf-import").start();
+    }
+
+    private void syncSafToFolder() {
+        String saved = preferences.getString("saf_uri", "");
+        if (saved.isEmpty()) {
+            statusView.setText("No SAF folder has been selected on this device.");
+            return;
+        }
+        Uri uri = Uri.parse(saved);
+        File mirror = safMirrorDir();
+        if (!mirror.isDirectory()) {
+            statusView.setText("The local SAF copy is missing; pick the vault folder again.");
+            return;
+        }
+        statusView.setText("Writing local changes back to the SAF folder…");
+        setControlsEnabled(false);
+        new Thread(() -> {
+            try {
+                int count = SafVault.exportTree(this, uri, mirror);
+                runOnUiThread(() -> {
+                    statusView.setText("Synced " + count + (count == 1 ? " file" : " files")
+                            + " back to the SAF folder.");
+                    setControlsEnabled(true);
+                });
+            } catch (Exception error) {
+                final String message = error.getMessage() == null
+                        ? error.getClass().getSimpleName()
+                        : error.getMessage();
+                runOnUiThread(() -> {
+                    statusView.setText("Unable to sync SAF folder: " + message);
+                    setControlsEnabled(true);
+                });
+            }
+        }, "vaultlite-saf-export").start();
     }
 
     private void openInBrowser() {
@@ -349,19 +503,35 @@ public class MainActivity extends Activity {
         startVault(path, port);
     }
 
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                    NOTIFICATION_REQUEST);
+        }
+    }
+
     private void startVault(String path, int port) {
         preferences.edit()
                 .putString("vault", path)
                 .putString("port", String.valueOf(port))
+                .putBoolean("read_only", readOnlyCheckBox.isChecked())
                 .apply();
+        requestNotificationPermissionIfNeeded();
         setControlsEnabled(false);
         lastLocalUrl = null;
         lastLanUrl = null;
         browserButton.setEnabled(false);
         shareButton.setVisibility(View.GONE);
         statusView.setText("Starting VaultLite server…");
-        final boolean allowLan = lanCheckBox.isChecked();
-        new Thread(() -> startServer(path, allowLan, port), "vaultlite-launcher").start();
+        VaultLiteServerService.start(
+                this,
+                path,
+                port,
+                lanCheckBox.isChecked(),
+                readOnlyCheckBox.isChecked());
     }
 
     private void setControlsEnabled(boolean enabled) {
@@ -370,6 +540,8 @@ public class MainActivity extends Activity {
         vaultPathInput.setEnabled(enabled);
         portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);
+        readOnlyCheckBox.setEnabled(enabled);
+        if (safSyncButton.getVisibility() == View.VISIBLE) safSyncButton.setEnabled(enabled);
         if (!enabled) browserButton.setEnabled(false);
     }
 
@@ -432,120 +604,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startServer(String vaultPath, boolean allowLan, int port) {
-        stopServer();
-        final Process process;
-        try {
-            File binary = new File(getApplicationInfo().nativeLibraryDir, "libvaultlite.so");
-            if (!binary.canExecute()) {
-                throw new IllegalStateException("Bundled server binary is missing: " + binary);
-            }
-            List<String> command = new ArrayList<>();
-            command.add(binary.getAbsolutePath());
-            command.add("--vault");
-            command.add(vaultPath);
-            command.add("--port");
-            command.add(String.valueOf(port));
-            if (allowLan) {
-                command.add("--lan");
-            }
-            ProcessBuilder builder = new ProcessBuilder(command);
-            builder.redirectErrorStream(true);
-            File home = getFilesDir();
-            builder.environment().put("HOME", home.getAbsolutePath());
-            builder.environment().put(
-                    "XDG_CONFIG_HOME", new File(home, "config").getAbsolutePath());
-            builder.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
-            process = builder.start();
-            serverProcess = process;
-        } catch (Exception error) {
-            final String message = error.getMessage() == null
-                    ? error.getClass().getSimpleName()
-                    : error.getMessage();
-            runOnUiThread(() -> {
-                statusView.setText("Unable to start VaultLite: " + message);
-                setControlsEnabled(true);
-                setLauncherVisible(true);
-            });
-            return;
-        }
-
-        final StringBuilder tail = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream()))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (tail.length() < 4000) {
-                    tail.append(line).append('\n');
-                }
-                if (line.startsWith("LAN link")) {
-                    Matcher lanMatcher = LAN_URL.matcher(line);
-                    if (lanMatcher.find()) {
-                        final String lanUrl = lanMatcher.group();
-                        runOnUiThread(() -> {
-                            if (serverProcess == process) {
-                                lastLanUrl = lanUrl;
-                                shareButton.setVisibility(View.VISIBLE);
-                                statusView.setText("Serving " + vaultPath + "\nLAN link: " + lanUrl);
-                            }
-                        });
-                    }
-                }
-                Matcher matcher = LOCAL_URL.matcher(line);
-                if (matcher.find()) {
-                    final String url = matcher.group();
-                    runOnUiThread(() -> {
-                        if (serverProcess == process) {
-                            lastLocalUrl = url;
-                            browserButton.setEnabled(true);
-                            statusView.setText("Serving " + vaultPath);
-                            setLauncherVisible(false);
-                            webView.setVisibility(View.VISIBLE);
-                            webView.loadUrl(url);
-                            setControlsEnabled(true);
-                        }
-                    });
-                }
-            }
-            int exitCode = process.waitFor();
-            if (serverProcess == process) {
-                serverProcess = null;
-                final String detail = tail.length() == 0
-                        ? "exit " + exitCode
-                        : "exit " + exitCode + ": " + tail.toString().trim();
-                runOnUiThread(() -> {
-                    lastLocalUrl = null;
-                    lastLanUrl = null;
-                    browserButton.setEnabled(false);
-                    shareButton.setVisibility(View.GONE);
-                    statusView.setText("VaultLite server stopped (" + detail + ")");
-                    setControlsEnabled(true);
-                    setLauncherVisible(true);
-                });
-            }
-        } catch (Exception error) {
-            if (serverProcess == process) {
-                serverProcess = null;
-                final String message = error.getMessage() == null
-                        ? error.getClass().getSimpleName()
-                        : error.getMessage();
-                runOnUiThread(() -> {
-                    statusView.setText("VaultLite server error: " + message);
-                    setControlsEnabled(true);
-                    setLauncherVisible(true);
-                });
-            }
-        }
-    }
-
-    private synchronized void stopServer() {
-        Process running = serverProcess;
-        if (running != null) {
-            serverProcess = null;
-            running.destroy();
-        }
-    }
-
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
@@ -557,7 +615,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        stopServer();
+        if (statusReceiver != null) {
+            try {
+                unregisterReceiver(statusReceiver);
+            } catch (IllegalArgumentException ignored) {
+                // Already unregistered.
+            }
+            statusReceiver = null;
+        }
         if (webView != null) {
             webView.destroy();
         }
