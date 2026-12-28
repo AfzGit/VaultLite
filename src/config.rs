@@ -40,6 +40,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("edit-shortcuts", ""),
     ("toggle-android-launcher", ""),
     ("show-qr", ""),
+    ("show-download-qr", ""),
     ("create-note", ""),
     ("create-folder", ""),
     ("rename-current", ""),

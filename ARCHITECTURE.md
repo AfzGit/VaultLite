@@ -15,8 +15,8 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 ## Runtime modes
 
 - **Desktop launcher:** `run_gui()` remembers recent vaults/homepages in `launcher.conf`, warns on folders without `.obsidian/`, and runs the server child with `--vault`, `--index`, optional `--lan`/`--read-only`/`--allow-remote-write`/`--https`, `--port`, `--no-open`, `VAULTLITE_HEADLESS=1`.
-- **CLI:** `run_cli()` serves until interrupted. Default bind is `127.0.0.1`; `--lan` binds `0.0.0.0`, prints a warning and LAN URL. `--read-only` embeds `"readOnly":true` and returns `403 Vault is read-only` for note/file mutations. `--allow-remote-write` lets LAN clients use note/file APIs with the page token; `--https` serves self-signed TLS. Listener sets `TCP_NODELAY`.
-- **Android:** `MainActivity` hosts the WebView and JS bridge, starts `VaultLiteServerService` (foreground notification with Start/Stop actions, QR dialog on LAN start), and mirrors non-local SAF trees under app-private storage; **Sync SAF** writes the mirror back.
+- **CLI:** `run_cli()` serves until interrupted. Default bind is `127.0.0.1`; `--lan` binds `0.0.0.0`, prints a warning and LAN URL, and supports `--qr`/TTY terminal QR output. `--read-only` embeds `"readOnly":true` and returns `403 Vault is read-only` for note/file mutations. `--allow-remote-write` lets LAN clients use note/file APIs with the page token; `--https` serves self-signed TLS. Listener sets `TCP_NODELAY`.
+- **Android:** `MainActivity` hosts the WebView and JS bridge, starts `VaultLiteServerService` (foreground notification with Start/Stop actions; the web UI handles the one-time LAN QR dialog), and mirrors non-local SAF trees under app-private storage; **Sync SAF** writes the mirror back.
 
 ## HTTP surface
 
@@ -43,8 +43,8 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 | `/search?q=...` | JSON search (`202` while indexing): `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:`, `task-done:`, scoped `line:`/`block:`/`section:`, `/regex/`, quotes, `-`, `OR`/`|`, parentheses, `*`/`?`, case modes; returns highlight `terms`. |
 | `/tags-data` | JSON tag counts. |
 | `/network-info` | JSON `{localUrl,lanUrl,readOnly,allowRemoteWrite}`. |
-| `/qr.svg` | QR SVG for LAN URL (or local URL). |
-| `/qr` | QR HTML page. |
+| `/qr.svg` | QR SVG for LAN URL only (`404` without LAN); `?download=<path>` emits a LAN download-link QR. |
+| `/qr` | QR HTML page for LAN URL only (`404` without LAN). |
 | `/revision` | `{revision, ready}` for live refresh. |
 | `/raw/<path>` | Raw Markdown with ETag. |
 | `/backlinks/<path>` | Backlink/outgoing HTML (`202` while indexing). |
@@ -59,6 +59,7 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 | `/api/archive/download` | Download completed ZIP and remove job. |
 | `/api/archive/cancel` | Cancel job and remove temp file. |
 | `/api/commands` | Validate/save shortcut bindings, return config JSON. |
+| `/api/startup-qr` | Atomically return `{show:true}` once per server run for the local device when LAN is enabled. |
 | `/api/open-config-folder` | Open config directory in OS file manager. |
 | `/api/quit` | Respond then exit. |
 
@@ -66,21 +67,21 @@ Vault paths pass through `safe_join`: percent-decode, reject absolute/`..`/NUL/s
 
 ### API safety
 
-Every `/api/*` route is POST-only, session-token checked, Origin/Host checked, and loopback-only except `/api/note/*` and `/api/files/*` when `--allow-remote-write` is enabled. Read-only blocks note/file mutations. File management validates vault-relative paths and rejects `.obsidian`/`.git` (case-insensitively), symlinks, traversal, forbidden names, destination overwrites/symlinks, and serializes with saves via `save_lock`; mirror/path operations rebuild directory-aware snapshots. Archive filters support extension/folder regexes and selected paths; jobs use private `0600` temp files deleted on download/cancel/error/expiry. QR SVG paths are static.
+Every `/api/*` route is POST-only, session-token checked, Origin/Host checked, and loopback-only except `/api/note/*` and `/api/files/*` when `--allow-remote-write` is enabled. `/api/startup-qr` is loopback-only/token-protected and consumes a one-time startup flag. Read-only blocks note/file mutations. File management validates vault-relative paths and rejects `.obsidian`/`.git` (case-insensitively), symlinks, traversal, forbidden names, destination overwrites/symlinks, and serializes with saves via `save_lock`; mirror/path operations rebuild directory-aware snapshots. Archive filters support extension/folder regexes and selected paths; jobs use private `0600` temp files deleted on download/cancel/error/expiry. QR SVG paths are static.
 
 ## Vault snapshots, caches, search, Bases
 
 - `AppState` holds one `RwLock<Arc<VaultSnapshot>>`. A snapshot bundles the `VaultIndex`, directory list, nav HTML, file stamps, link maps, search entries, tag counts, per-file frontmatter mappings, per-file tags, lazy graph JSON, readiness, and revision.
 - `rebuild_snapshot` reuses parsed notes for unchanged stamps and reuses index/nav only when files **and directories** match; file-set changes clear `NoteCache`. `refresh_after_save` reparses one note and rebuilds maps with a new revision.
 - Watcher polls `VAULTLITE_WATCH_MS` (minimum 100 ms, default 1000 ms). `NoteCache` (`VAULTLITE_NOTE_CACHE_MB`, default 8 MiB, FIFO) skips notes with Markdown embeds and rejects stale snapshot inserts. `FrontmatterCache` (`VAULTLITE_FRONTMATTER_CACHE_MB`, default 1 MiB, FIFO) accounts for nested YAML values.
-- Search parses a bounded AST and returns escaped JSON; per-revision query results are cached. Tags/tasks extract frontmatter and inline values while masking all code blocks/spans; tags ignore HTML/link fragments.
+- Search parses a bounded AST and returns escaped JSON; per-revision query results are cached. Tags/tasks extract frontmatter and inline values while masking all code blocks/spans; tags ignore HTML, Markdown links, and wiki-link/embed heading fragments.
 - `bases.rs` reads the `.base` file with a size cap, bounds parser/evaluator/formula recursion, uses a strict total-order comparator, reuses snapshot frontmatter/stamps/tags, lazily builds rows for simple views, and emits warnings for invalid YAML/filters/formulas/cells with all cell HTML escaped.
 
 ## Rendering and frontend
 
 `render_note`: split frontmatter → `preprocess_obsidian` (comments, highlights, block ids, code-aware) → link/embed rewrite (nonce placeholders; code masked) → Markdown/callout rendering → heading slug ids/TOC → embed substitution. `EmbedScope` bounds depth 8, cycles, and 4 MiB shared bytes; callout recursion is bounded and lazy continuation stops at blank quoted lines/block boundaries.
 
-`app.js` is a single IIFE: storage/theme/settings modal, hidden-file toggle, sidebars/TOC (listener cleanup on re-run), tree/fuzzy + server search and quick switcher, tags, read-only guards, QR, print, file-management context menu/commands, backlinks, canvas, graph/local graph (AbortController/observer cleanup; DOM text APIs for untrusted text), edit mode, archive, syntax highlighting, shortcut editor, palette, in-page navigation. Trusted server-rendered fragments use `innerHTML` only at explicit server-template sinks.
+`app.js` is a single IIFE: storage/theme/settings modal, hidden-file toggle, sidebars/TOC (listener cleanup on re-run), tree/fuzzy + server search and quick switcher, right-sidebar tags, read-only guards, LAN-only/startup-once/download QR, A4 classic/theme print dialog, file-management context menu/commands, table stretch/scroll wrapping, backlinks, canvas, graph/local graph (AbortController/observer cleanup; DOM text APIs for untrusted text), edit mode, archive, syntax highlighting, shortcut editor (Alt tracking/duplicate highlight), palette, in-page navigation. Trusted server-rendered fragments use `innerHTML` only at explicit server-template sinks.
 
 ## Commands, releases, constraints
 
