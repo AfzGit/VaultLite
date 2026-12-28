@@ -8,7 +8,7 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 - `src/bases.rs`: Bases YAML parser, bounded expression evaluator, filters/formulas/sorting/grouping, HTML renderer.
 - `src/config.rs`: command IDs, shortcut parsing/validation/persistence.
 - `src/assets/{page.html,app.js,app.css}`: browser shell and UI.
-- `src/property_tests.rs` + inline tests + `tests/browser.mjs`: regression, property, and Playwright suites.
+- `src/property_tests.rs` + inline tests + `tests/browser.mjs` + `tests/sim.mjs`: regression, property, real-binary Playwright, and mock-backend frontend simulation suites.
 - `android/`: Gradle WebView app, foreground server service, SAF mirror.
 - `scripts/`: checks, release helpers; `.github/workflows/`: CI, Android, release.
 
@@ -86,7 +86,7 @@ Every `/api/*` route is POST-only, session-token checked, Origin/Host checked, a
 
 `commands.conf` (`VAULTLITE_COMMANDS_FILE`) loads command IDs; unknown IDs are ignored and invalid shortcuts keep defaults. `POST /api/commands` validates via `UiConfig::validate_bindings`, saves, and updates config JSON. `prepare-release.mjs` validates all inputs before writing `Cargo.toml`, `Cargo.lock`, README, and CHANGELOG; `verify-release.mjs` checks tag/version/changelog agreement.
 
-Browser tests require a rebuilt debug binary (mtime-checked against all binary sources/assets) and Playwright Chromium. Android builds require JDK 17, SDK 35, NDK 27.0.12077973, Gradle 8.9 and are not part of `check.sh`. On Windows, stop a running VaultLite process before rebuilding (file lock).
+Browser tests require a rebuilt debug binary (mtime-checked against all binary sources/assets) and Playwright Chromium; `tests/sim.mjs` runs mocked-backend frontend scenarios without a binary, and `check.sh` runs its pure-Node mock/API check. Android builds require JDK 17, SDK 35, NDK 27.0.12077973, Gradle 8.9 and are not part of `check.sh`. On Windows, stop a running VaultLite process before rebuilding (file lock).
 
 ## Enforced invariants
 

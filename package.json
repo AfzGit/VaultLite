@@ -5,7 +5,9 @@
   "scripts": {
     "check": "bash scripts/check.sh",
     "check:docs": "node scripts/verify-docs.mjs",
-    "test": "node tests/browser.mjs"
+    "test": "node tests/browser.mjs",
+    "test:sim": "node tests/sim.mjs",
+    "test:sim:unit": "node tests/sim.mjs --filter unit"
   },
   "devDependencies": {
     "playwright": "1.66.1"

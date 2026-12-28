@@ -249,7 +249,7 @@ nav {
   overflow-wrap: anywhere;
 }
 .tree a.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--fg); }
-.tree .hidden-entry { display: none; }
+.tree .hidden-entry, .tree a.file.hidden-entry { display: none; }
 body.show-hidden .tree details.folder.hidden-entry { display: block; }
 body.show-hidden .tree a.file.hidden-entry { display: flex; }
 .entry-icon {

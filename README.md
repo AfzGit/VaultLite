@@ -376,9 +376,22 @@ sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
   libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
 ```
 
+### Fast simulation tests (no build required)
+
+For quick frontend debugging without compiling or running the Rust server, `tests/sim.mjs` serves the real `src/assets/` page/CSS/JS against an in-process Node mock backend and drives Chromium with Playwright:
+
+```sh
+npm run test:sim:unit   # pure Node mock/API checks, no Playwright needed (~0.2s)
+npm run test:sim        # mocked backend interaction suite (~5-7s)
+node tests/sim.mjs --filter archive --headed --slow-mo 50   # focused debugging
+node tests/sim.mjs --filter settings --keep-open            # leave mock app open
+```
+
+The simulation mock implements the fixture subset (search operators/regex, tags, fragments, embedded notes, archive filtering/ZIP downloads, file APIs, commands, QR/network/revision, downloads) for fast UI iteration. See `tests/sim/README.md` for flags, extension points, and limitations. It does not replace the real-binary suite below.
+
 ### Browser tests
 
-Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search and operators (including line/block/section/regex), quick switcher, settings, hidden files, tags, editing, read-only mode, remote-write UI, file management, Bases, QR, HTTP and HTTPS, live refresh, graph controls, media viewers, archive filters/cleanup, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
+Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, mock simulation unit checks, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search and operators (including line/block/section/regex), quick switcher, settings, hidden files, tags, editing, read-only mode, remote-write UI, file management, Bases, QR, HTTP and HTTPS, live refresh, graph controls, media viewers, archive filters/cleanup, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
 
 ```sh
 cargo build --locked
