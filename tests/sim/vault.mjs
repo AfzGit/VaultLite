@@ -35,6 +35,7 @@ export const DEFAULT_BINDINGS = {
   'edit-shortcuts': '',
   'toggle-android-launcher': '',
   'show-qr': '',
+  'show-download-qr': '',
   'create-note': '',
   'create-folder': '',
   'rename-current': '',
@@ -194,8 +195,10 @@ function inlineTags(body) {
   for (const line of String(body).split(/\r?\n/)) {
     if (/^\s*```/.test(line)) { fenced = !fenced; continue; }
     if (fenced) continue;
+    // Heading/block fragments inside wiki embeds and links are not tags.
+    const scanLine = line.replace(/!?\[\[[^\]]*\]\]/g, ' ');
     const pattern = /(^|[\s([{>])#([\p{L}\p{N}_\-/]*[\p{L}_\-][\p{L}\p{N}_\-/]*)/gu;
-    for (const match of line.matchAll(pattern)) {
+    for (const match of scanLine.matchAll(pattern)) {
       const tag = match[2].replace(/^\/+|\/+$/g, '').toLowerCase();
       if (tag) tags.push(tag);
     }
@@ -1484,11 +1487,13 @@ export class Vault {
       const guides = '<i></i>'.repeat(Math.max(0, heading.level - 1));
       return `<div class="toc-entry toc-level-${heading.level}" data-level="${heading.level}" data-id="${escapeHtml(heading.id)}"><button class="toc-toggle" type="button" data-toc-toggle aria-expanded="true" aria-label="Collapse section" style="visibility:${hasChildren ? 'visible' : 'hidden'}"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><a class="toc-link" href="#${escapeHtml(heading.id)}"><span class="toc-guides" aria-hidden="true">${guides}</span><span class="toc-label">${escapeHtml(heading.text)}</span></a></div>`;
     }).join('');
-    return `<aside aria-label="Table of contents"><div class="toc-heading"><b>On this page</b><div class="toc-actions"><button class="icon-button" data-toc-resize="larger" type="button" title="Increase right sidebar width" aria-label="Increase right sidebar width"><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg></button><button class="icon-button" data-toc-resize="smaller" type="button" title="Decrease right sidebar width" aria-label="Decrease right sidebar width"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><button class="icon-button" data-toc-level-one="true" type="button" title="Collapse all headings to level 1" aria-label="Collapse all headings to level 1" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-levels"/></svg></button><button class="icon-button" data-wrap-control="right" type="button" title="Toggle wrapping in table of contents" aria-label="Toggle wrapping in table of contents" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-wrap"/></svg></button><button class="icon-button" data-command="toggle-local-graph" data-local-graph-toggle type="button" title="Show local graph" aria-label="Show local graph" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></button><button class="icon-button" data-command="toggle-edit-mode" data-edit-mode-toggle type="button" title="Edit note" aria-label="Edit note" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg></button><button class="icon-button" id="hide-right-sidebar" type="button" title="Hide right sidebar" aria-label="Hide right sidebar" data-command="toggle-right-sidebar"><svg class="icon" aria-hidden="true"><use href="#i-panel-right-close"/></svg></button></div></div><input id="heading-search" type="search" placeholder="Find headings…" autocomplete="off" aria-label="Search headings in this note"><div class="toc">${entries}</div></aside>`;
+    const tocContent = entries || '<p class="toc-empty muted">No headings</p>';
+    return `<aside aria-label="Table of contents"><div class="toc-heading"><b>On this page</b><div class="toc-actions"><button class="icon-button" data-toc-resize="larger" type="button" title="Increase right sidebar width" aria-label="Increase right sidebar width"><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg></button><button class="icon-button" data-toc-resize="smaller" type="button" title="Decrease right sidebar width" aria-label="Decrease right sidebar width"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><button class="icon-button" data-toc-level-one="true" type="button" title="Collapse all headings to level 1" aria-label="Collapse all headings to level 1" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-levels"/></svg></button><button class="icon-button" data-wrap-control="right" type="button" title="Toggle wrapping in table of contents" aria-label="Toggle wrapping in table of contents" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-wrap"/></svg></button><button class="icon-button" data-command="toggle-local-graph" data-local-graph-toggle type="button" title="Show local graph" aria-label="Show local graph" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></button><button class="icon-button" data-command="toggle-edit-mode" data-edit-mode-toggle type="button" title="Edit note" aria-label="Edit note" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg></button><button class="icon-button" id="hide-right-sidebar" type="button" title="Hide right sidebar" aria-label="Hide right sidebar" data-command="toggle-right-sidebar"><svg class="icon" aria-hidden="true"><use href="#i-panel-right-close"/></svg></button></div></div><input id="heading-search" type="search" placeholder="Find headings…" autocomplete="off" aria-label="Search headings in this note"><div class="toc">${tocContent}</div></aside>`;
   }
 
   fileActionsHtml(encoded, meta) {
-    return `<div class="file-details"><span class="file-meta">${escapeHtml(meta)}</span><div class="file-actions"><a class="note-editor-button" href="/download/${encoded}" download>Download</a><a class="note-editor-button" href="/media/${encoded}" target="_blank" rel="noopener">View in browser</a></div></div>`;
+    const attr = escapeHtml(encoded);
+    return `<div class="file-details"><span class="file-meta">${escapeHtml(meta)}</span><div class="file-actions"><a class="note-editor-button" href="/download/${encoded}" download>Download</a><a class="note-editor-button" href="/media/${encoded}" target="_blank" rel="noopener">View in browser</a><button type="button" class="note-editor-button" data-copy-download-link="${attr}">Copy download link</button><button type="button" class="note-editor-button" data-download-qr="${attr}">Download QR</button></div></div>`;
   }
 
   singlePage(title, body) {
@@ -1609,6 +1614,7 @@ export class Vault {
       if (mode === 'notes') return isMarkdownPath(path) && !parts.some(part => part.startsWith('.'));
       if (mode === 'media') return !isMarkdownPath(path) && !parts.some(part => part.startsWith('.'));
       if (mode === 'whole') return true;
+      if (mode === 'whole-no-obsidian') return !parts.some(part => part.toLowerCase() === '.obsidian');
       if (mode === 'custom') {
         if (includeExt.length && !this.tokenMatchesAny(includeExt, ext, false)) return false;
         if (excludeExt.length && this.tokenMatchesAny(excludeExt, ext, false)) return false;
@@ -1779,6 +1785,26 @@ export function createFixtureVault() {
     ].join('\n'))
     .setFile('.Hidden.md', '# Hidden\n\nhidden secret.\n')
     .setFile('.obsidian/app.json', '{"theme":"obsidian"}')
+    .setFile('NoHeadings.md', 'Just a paragraph without a heading.\n')
+    .setFile('WideLong.md', [
+      '# WideLong',
+      '',
+      '| Column one | Column two | Column three | Column four | Column five | Column six |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| First cell with a long descriptive phrase that needs plenty of horizontal room to stay readable | Second cell with a long descriptive phrase that needs plenty of horizontal room to stay readable | Third cell with a long descriptive phrase that needs plenty of horizontal room to stay readable | Fourth cell with a long descriptive phrase that needs plenty of horizontal room to stay readable | Fifth cell with a long descriptive phrase that needs plenty of horizontal room to stay readable | Sixth cell with a long descriptive phrase that needs plenty of horizontal room to stay readable |',
+      '| Alpha detail | Beta detail | Gamma detail | Delta detail | Epsilon detail | Zeta detail |',
+      '',
+    ].join('\n'))
+    .setFile('EmbedHeading.md', [
+      '# EmbedHeading',
+      '',
+      '![[Target#Target Section]]',
+      '',
+      '![[Target#Target Section|Target #Heading]]',
+      '',
+      'Outside #real-tag appears here.',
+      '',
+    ].join('\n'))
     .setFile('Links.canvas', JSON.stringify({
       nodes: [
         { id: 't1', type: 'text', text: 'Canvas text', x: 0, y: 0, width: 200, height: 80 },

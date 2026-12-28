@@ -182,6 +182,11 @@ scenario('unit: mock search, tags, archive filter and HTTP endpoints', async ({ 
   assert(notesArchive.some(entry => entry.name === 'Home.md'));
   assert(!notesArchive.some(entry => entry.name === 'doc.pdf'));
   assert(!notesArchive.some(entry => entry.name === '.obsidian/app.json'));
+  const wholeNoObsidian = vault.archiveEntries({ mode: 'whole-no-obsidian' });
+  assert(wholeNoObsidian.some(entry => entry.name === 'Home.md'));
+  assert(wholeNoObsidian.some(entry => entry.name === '.Hidden.md'));
+  assert(wholeNoObsidian.some(entry => entry.name === 'doc.pdf'));
+  assert(!wholeNoObsidian.some(entry => entry.name === '.obsidian/app.json'));
   const custom = vault.archiveEntries({ mode: 'custom', include: 'md pdf', exclude: 'pdf' });
   assert(custom.some(entry => entry.name === 'Home.md'));
   assert(!custom.some(entry => entry.name === 'doc.pdf'));
@@ -196,11 +201,41 @@ scenario('unit: mock search, tags, archive filter and HTTP endpoints', async ({ 
   assert.equal(typeof revision.revision, 'number');
   const info = await (await fetch(baseUrl + 'network-info')).json();
   assert(info.localUrl.startsWith('http://127.0.0.1:'));
+  assert.equal(info.lanUrl, null);
   assert.equal(info.readOnly, false);
-  const qr = await fetch(baseUrl + 'qr.svg');
-  assert.equal(qr.status, 200);
-  assert(qr.headers.get('content-type').startsWith('image/svg+xml'));
-  assert((await qr.text()).startsWith('<svg'));
+  assert.equal((await fetch(baseUrl + 'qr.svg')).status, 404);
+  assert.equal((await fetch(baseUrl + 'qr')).status, 404);
+  assert.equal((await fetch(baseUrl + 'qr.svg?download=Home%2Emd')).status, 404);
+  const startupOff = await fetch(baseUrl + 'api/startup-qr', {
+    method: 'POST',
+    headers: { 'X-VaultLite-Token': 'sim-token' },
+  });
+  assert.equal(startupOff.status, 200);
+  assert.deepEqual(await startupOff.json(), { show: false });
+  const lanServer = await startSimServer({ lanUrl: 'http://192.168.1.50:4321/' });
+  try {
+    const lanInfo = await (await fetch(lanServer.url + 'network-info')).json();
+    assert.equal(lanInfo.lanUrl, 'http://192.168.1.50:4321/');
+    const lanQr = await fetch(lanServer.url + 'qr.svg');
+    assert.equal(lanQr.status, 200);
+    assert(lanQr.headers.get('content-type').startsWith('image/svg+xml'));
+    assert((await lanQr.text()).startsWith('<svg'));
+    assert.equal((await fetch(lanServer.url + 'qr')).status, 200);
+    assert.equal((await fetch(lanServer.url + 'qr.svg?download=Folder%2FDeep%2Emd')).status, 200);
+    assert.equal((await fetch(lanServer.url + 'qr.svg?download=Missing%2Emd')).status, 404);
+    const startupHeaders = { 'X-VaultLite-Token': 'sim-token' };
+    const startupFirst = await fetch(lanServer.url + 'api/startup-qr', { method: 'POST', headers: startupHeaders });
+    assert.deepEqual(await startupFirst.json(), { show: true });
+    const startupSecond = await fetch(lanServer.url + 'api/startup-qr', { method: 'POST', headers: startupHeaders });
+    assert.deepEqual(await startupSecond.json(), { show: false });
+    const startupWrongToken = await fetch(lanServer.url + 'api/startup-qr', {
+      method: 'POST',
+      headers: { 'X-VaultLite-Token': 'wrong-token' },
+    });
+    assert.equal(startupWrongToken.status, 403);
+  } finally {
+    await lanServer.stop();
+  }
   const start = await (await fetch(baseUrl + 'api/archive', {
     method: 'POST',
     headers: { 'X-VaultLite-Token': 'sim-token', 'Content-Type': 'application/json' },
@@ -338,7 +373,7 @@ scenario('boot: real shell renders, title/tree/search work without page errors',
     '/fragment/image/photo%2Epng', '/fragment/base/Work%2Ebase',
     '/fragment/canvas/Links%2Ecanvas', '/fragment/graph', '/graph-data',
     '/local-graph/Target%2Emd?depth=2', '/canvas-data/Links%2Ecanvas',
-    '/tags-data', '/revision', '/network-info', '/qr.svg',
+    '/tags-data', '/revision', '/network-info',
     '/backlinks/Home%2Emd', '/raw/Home%2Emd',
   ];
   const smoke = await page.evaluate(async urls => {
@@ -355,8 +390,7 @@ scenario('boot: real shell renders, title/tree/search work without page errors',
   }, routes);
   for (const url of routes) assert.equal(smoke[url].status, 200, url);
   assert(smoke['/revision'].body.includes('"ready":true'));
-  assert(smoke['/qr.svg'].type.startsWith('image/svg+xml'));
-  assert(smoke['/qr.svg'].body.startsWith('<svg'));
+  assert(smoke['/network-info'].body.includes('"lanUrl":null'));
   assert(smoke['/graph-data'].body.includes('"nodes"'));
   assert(smoke['/backlinks/Home%2Emd'].body.includes('Target'));
   assert(server.requests.some(request => request.path.startsWith('/search?')));
@@ -369,6 +403,10 @@ scenario('search: operators, regex, tags panel and togglable search button', asy
 
   await page.fill('#vault-search', 'tag:#project');
   await waitForSearchText(page, ['Tags', 'Project']);
+  // Typing a new query keeps the results panel mounted (not hidden/cleared).
+  await page.fill('#vault-search', 'xylophone');
+  assert.equal(await page.locator('#content-search-results').isVisible(), true);
+  await waitForSearchText(page, ['Home']);
   await page.fill('#vault-search', 'file:Tags content:"operator phrase"');
   await waitForSearchText(page, ['Tags'], ['Project']);
   await page.fill('#vault-search', 'line:(linealpha linebeta)');
@@ -386,6 +424,20 @@ scenario('search: operators, regex, tags panel and togglable search button', asy
   await page.locator('#tag-list .tag-item[data-tag="project"]').click();
   await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
   await waitForSearchText(page, ['Tags', 'Project']);
+
+  // Local tree filtering still narrows the file navigator and restores it.
+  await page.fill('#vault-search', 'Deep');
+  await page.waitForFunction(() => {
+    const deep = document.querySelector('#vault-tree a.file[data-relative-path="Folder/Deep.md"]');
+    const home = document.querySelector('#vault-tree a.file[data-relative-path="Home.md"]');
+    return deep && deep.style.display !== 'none' && deep.closest('details').open &&
+      home && home.style.display === 'none';
+  });
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => {
+    const home = document.querySelector('#vault-tree a.file[data-relative-path="Home.md"]');
+    return home && home.style.display !== 'none' && document.getElementById('content-search-results').hidden;
+  });
 
   // Search row toggles via the toolbar button.
   await page.click('#vault-search-toggle');
@@ -475,7 +527,12 @@ scenario('archive dialog: title, Custom 4 inputs, progress/ZIP download, cancel 
   await page.locator('.command-option').first().click();
   await page.waitForSelector('#archive-dialog:not([hidden])');
   assert.equal(await page.locator('#archive-title').innerText(), 'Archive/Compress');
-  assert.equal(await page.locator('input[name="archive-mode"]').count(), 4);
+  assert.equal(await page.locator('input[name="archive-mode"]').count(), 5);
+  const wholeNoObsidianOption = page.locator('input[name="archive-mode"][value="whole-no-obsidian"]');
+  assert.equal(await wholeNoObsidianOption.count(), 1);
+  const wholeNoObsidianLabel = await wholeNoObsidianOption.locator('..').innerText();
+  assert(wholeNoObsidianLabel.includes('Whole vault (without .obsidian)'), wholeNoObsidianLabel);
+  assert(wholeNoObsidianLabel.includes('Everything except .obsidian'), wholeNoObsidianLabel);
   assert.equal(await page.locator('#archive-custom-options').isVisible(), false);
 
   await page.check('input[name="archive-mode"][value="custom"]');
@@ -500,6 +557,19 @@ scenario('archive dialog: title, Custom 4 inputs, progress/ZIP download, cancel 
   assert(server.requests.some(request => request.path === '/api/archive' && request.status === 200));
   assert(server.requests.some(request => request.path === '/api/archive/status' && request.status === 200));
   assert(server.requests.some(request => request.path === '/api/archive/download' && request.status === 200));
+
+  // Whole vault except .obsidian includes hidden files and skips .obsidian.
+  await page.check('input[name="archive-mode"][value="whole-no-obsidian"]');
+  const noObsidianDownloadPromise = page.waitForEvent('download', { timeout: 6000 });
+  await page.click('#archive-start');
+  const noObsidianDownload = await noObsidianDownloadPromise;
+  await page.waitForFunction(() => document.getElementById('archive-stage')?.textContent === 'Archive downloaded');
+  assert(noObsidianDownload.suggestedFilename().endsWith('.zip'));
+  const noObsidianBytes = await readDownload(noObsidianDownload);
+  assert(noObsidianBytes.includes(Buffer.from('Home.md')));
+  assert(noObsidianBytes.includes(Buffer.from('.Hidden.md')));
+  assert(noObsidianBytes.includes(Buffer.from('doc.pdf')));
+  assert(!noObsidianBytes.includes(Buffer.from('.obsidian/app.json')));
 
   await page.click('#archive-cancel');
   await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
@@ -548,14 +618,20 @@ scenario('notes/views: wide table, block embed bullets, image click/viewer layou
   const tableLayout = await page.evaluate(() => {
     const table = document.querySelector('article table.wide-table');
     const article = document.querySelector('article');
+    const wrapper = table.closest('.table-scroll');
     return {
       display: getComputedStyle(table).display,
       tableWidth: table.getBoundingClientRect().width,
       articleWidth: article.getBoundingClientRect().width,
+      wrapped: !!wrapper && wrapper.parentElement === article &&
+        wrapper.querySelectorAll(':scope > table').length === 1,
+      wrapperWidth: wrapper ? wrapper.getBoundingClientRect().width : 0,
     };
   });
   assert.equal(tableLayout.display, 'table');
+  assert.equal(tableLayout.wrapped, true, JSON.stringify(tableLayout));
   assert(tableLayout.tableWidth >= tableLayout.articleWidth - 2, JSON.stringify(tableLayout));
+  assert(tableLayout.tableWidth >= tableLayout.wrapperWidth - 2, JSON.stringify(tableLayout));
 
   await page.goto(baseUrl + 'note/EmbedRef%2Emd');
   await page.waitForSelector('.note-embed');
@@ -570,6 +646,14 @@ scenario('notes/views: wide table, block embed bullets, image click/viewer layou
   const articleText = await page.locator('.layout article').innerText();
   assert(articleText.indexOf('BEFOREMARK') < articleText.indexOf('TARGETBULLET'));
   assert(articleText.indexOf('TARGETBULLET') < articleText.indexOf('AFTERMARK'));
+
+  // Heading fragments in embed titles/links never become inline tag buttons.
+  await page.goto(baseUrl + 'note/EmbedHeading%2Emd');
+  await page.waitForSelector('.note-embed');
+  assert.equal(await page.locator('.note-embed-title .tag-link').count(), 0);
+  assert.equal(await page.locator('.note-embed .tag-link').count(), 0);
+  assert.equal(await page.locator('article .tag-link[data-tag="real-tag"]').count(), 1);
+  assert((await page.locator('.note-embed-title').first().innerText()).toLowerCase().includes('target'));
 
   await page.goto(baseUrl + 'note/Media%2Emd');
   await page.waitForSelector('article .vault-image');
@@ -588,6 +672,8 @@ scenario('notes/views: wide table, block embed bullets, image click/viewer layou
   const viewerActions = page.locator('.file-details .file-actions a');
   assert.equal(await viewerActions.filter({ hasText: 'Download' }).count(), 1);
   assert.equal(await viewerActions.filter({ hasText: 'View in browser' }).count(), 1);
+  assert.equal(await page.locator('.file-details [data-copy-download-link="photo%2Epng"]').count(), 1);
+  assert.equal(await page.locator('.file-details [data-download-qr="photo%2Epng"]').count(), 1);
 
   await page.goto(baseUrl + 'file/unsupported%2Ebin');
   await page.waitForSelector('.file-fallback');
@@ -637,6 +723,435 @@ scenario('mobile layout: drawers, hidden resize controls, Android launcher in na
   await androidPage.locator('#android-launcher-toggle').waitFor({ state: 'visible' });
   await androidPage.click('#android-launcher-toggle');
   assert.equal(await androidPage.evaluate(() => window.__androidToggles), 1);
+});
+
+scenario('tags: right sidebar panel below TOC across navigation and mobile', async ({ baseUrl, newPage }) => {
+  const { page } = await newPage();
+  await page.goto(baseUrl + 'note/Home%2Emd');
+  await page.waitForSelector('.note-title');
+  await page.waitForSelector('#tag-list .tag-item[data-tag="project"]', { state: 'attached' });
+  const placement = await page.evaluate(() => {
+    const panel = document.getElementById('tag-panel');
+    const aside = document.querySelector('.layout > aside');
+    const toc = aside ? aside.querySelector(':scope > .toc') : null;
+    return {
+      inAside: !!panel && !!aside && panel.parentElement === aside,
+      inNav: !!(panel && panel.closest('nav')),
+      afterToc: !!(panel && toc && toc.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING),
+      immediatelyAfterToc: !!(panel && toc && toc.nextElementSibling === panel),
+      tocEntry: !!toc && toc.querySelectorAll('.toc-entry').length > 0,
+    };
+  });
+  assert(
+    placement.inAside && !placement.inNav && placement.afterToc &&
+    placement.immediatelyAfterToc && placement.tocEntry,
+    JSON.stringify(placement),
+  );
+
+  // In-page navigation replaces the layout; the persistent panel moves after the new TOC.
+  await page.locator('#vault-tree a.file[data-relative-path="NoHeadings.md"]').click();
+  await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'NoHeadings');
+  assert((await page.locator('.toc').innerText()).includes('No headings'));
+  const placementNoHeadings = await page.evaluate(() => {
+    const panel = document.getElementById('tag-panel');
+    const aside = document.querySelector('.layout > aside');
+    const toc = aside ? aside.querySelector(':scope > .toc') : null;
+    return {
+      inAside: !!panel && !!aside && panel.parentElement === aside,
+      inNav: !!(panel && panel.closest('nav')),
+      afterToc: !!(panel && toc && toc.nextElementSibling === panel),
+    };
+  });
+  assert(
+    placementNoHeadings.inAside && !placementNoHeadings.inNav && placementNoHeadings.afterToc,
+    JSON.stringify(placementNoHeadings),
+  );
+
+  // Hydrated tag buttons survive the move and still drive tag search.
+  if (!(await page.locator('#tag-panel').evaluate(node => node.open))) {
+    await page.click('#tag-panel > summary');
+  }
+  await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
+  await page.locator('#tag-list .tag-item[data-tag="project"]').click();
+  await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
+  await waitForSearchText(page, ['Tags', 'Project']);
+
+  const { page: mobile } = await newPage({ viewport: { width: 390, height: 844 } });
+  await mobile.goto(baseUrl + 'note/Home%2Emd');
+  await mobile.waitForSelector('.note-title');
+  await mobile.waitForSelector('#tag-list .tag-item[data-tag="project"]', { state: 'attached' });
+  assert.equal(await mobile.evaluate(() => {
+    const panel = document.getElementById('tag-panel');
+    const aside = panel ? panel.closest('.layout > aside') : null;
+    const toc = aside ? aside.querySelector(':scope > .toc') : null;
+    return !!panel && !!aside && !panel.closest('nav') && !!toc && toc.nextElementSibling === panel;
+  }), true);
+  await mobile.click('#show-right-sidebar');
+  await mobile.waitForSelector('body.toc-drawer-open');
+  await mobile.waitForSelector('#tag-panel');
+  assert.equal(await mobile.locator('#tag-panel').isVisible(), true);
+  if (!(await mobile.locator('#tag-panel').evaluate(node => node.open))) {
+    await mobile.click('#tag-panel > summary');
+  }
+  await mobile.locator('#tag-list .tag-item[data-tag="project"]').click();
+  await mobile.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
+  await mobile.waitForSelector('#content-search-results .search-result');
+});
+
+scenario('tables: stretch between sidebars and scroll wide content', async ({ baseUrl, newPage }) => {
+  const { page } = await newPage();
+  await page.goto(baseUrl + 'note/Wide%2Emd');
+  await page.waitForSelector('article table.wide-table');
+  const measure = () => page.evaluate(() => {
+    const table = document.querySelector('article table');
+    const wrapper = table.closest('.table-scroll');
+    const main = document.querySelector('.layout > main');
+    return {
+      table: table.getBoundingClientRect().width,
+      wrapper: wrapper.clientWidth,
+      main: main.clientWidth,
+      scrollWidth: wrapper.scrollWidth,
+    };
+  });
+  const both = await measure();
+  assert(both.table >= both.wrapper - 2, JSON.stringify(both));
+  await page.click('#show-right-sidebar');
+  await page.waitForFunction(() => document.documentElement.dataset.rightHidden === 'true');
+  const noRight = await measure();
+  assert(noRight.table > both.table + 50, JSON.stringify({ both, noRight }));
+  await page.click('nav [data-command="toggle-left-sidebar"]');
+  await page.waitForFunction(() => document.documentElement.dataset.navHidden === 'true');
+  const noSidebars = await measure();
+  assert(noSidebars.table > noRight.table + 100, JSON.stringify({ noRight, noSidebars }));
+  await page.click('#show-right-sidebar');
+  await page.waitForFunction(() => document.documentElement.dataset.rightHidden === 'false');
+  const rightBack = await measure();
+  assert(rightBack.table < noSidebars.table - 100, JSON.stringify({ noSidebars, rightBack }));
+
+  await page.goto(baseUrl + 'note/WideLong%2Emd');
+  await page.waitForSelector('.table-scroll table.wide-table');
+  const wide = await page.evaluate(() => {
+    const table = document.querySelector('article table.wide-table');
+    const wrapper = table.closest('.table-scroll');
+    const article = document.querySelector('article');
+    const style = getComputedStyle(wrapper);
+    wrapper.scrollLeft = 240;
+    return {
+      columns: table.rows[0].cells.length,
+      display: getComputedStyle(table).display,
+      wrapperWidth: wrapper.clientWidth,
+      scrollWidth: wrapper.scrollWidth,
+      scrollLeft: wrapper.scrollLeft,
+      overflowX: style.overflowX,
+      wrappedOnce: wrapper.parentElement === article &&
+        wrapper.querySelectorAll(':scope > table').length === 1,
+      tableWidth: table.getBoundingClientRect().width,
+    };
+  });
+  assert.equal(wide.columns, 6);
+  assert.equal(wide.display, 'table');
+  assert(wide.wrappedOnce, JSON.stringify(wide));
+  assert.equal(wide.overflowX, 'auto');
+  assert(wide.scrollWidth > wide.wrapperWidth + 200, JSON.stringify(wide));
+  assert(wide.tableWidth > wide.wrapperWidth + 200, JSON.stringify(wide));
+  assert(wide.scrollLeft > 0, JSON.stringify(wide));
+});
+
+scenario('qr: startup one-time, download QR, copy link and LAN-off guards', async ({ server, baseUrl, newPage }) => {
+  const { page: offPage } = await newPage();
+  await offPage.goto(baseUrl + 'file/unsupported%2Ebin');
+  await offPage.waitForSelector('.file-fallback');
+  assert.equal(await offPage.locator('#qr-dialog').isVisible(), false);
+  await offPage.locator('[data-download-qr="unsupported%2Ebin"]').click();
+  await offPage.waitForFunction(() => {
+    const toast = document.getElementById('toast');
+    return toast && !toast.hidden && toast.textContent.includes('LAN access is not enabled.');
+  });
+  assert.equal(await offPage.locator('#qr-dialog').isVisible(), false);
+
+  await offPage.evaluate(() => {
+    const toast = document.getElementById('toast');
+    toast.hidden = true;
+    toast.textContent = '';
+  });
+  await offPage.click('#open-command-palette');
+  await offPage.waitForSelector('#command-palette:not([hidden])');
+  await offPage.fill('#command-input', 'download qr');
+  await offPage.waitForSelector('.command-option');
+  assert((await offPage.locator('.command-option').first().innerText()).includes('Show QR code to download current note or file'));
+  await offPage.locator('.command-option').first().click();
+  await offPage.waitForFunction(() => {
+    const toast = document.getElementById('toast');
+    return toast && !toast.hidden && toast.textContent.includes('LAN access is not enabled.');
+  });
+  assert.equal(await offPage.locator('#qr-dialog').isVisible(), false);
+  const offStartup = await fetch(baseUrl + 'api/startup-qr', {
+    method: 'POST',
+    headers: { 'X-VaultLite-Token': 'sim-token' },
+  });
+  assert.deepEqual(await offStartup.json(), { show: false });
+
+  const lanUrl = 'http://192.168.1.50:4321/';
+  const lanServer = await startSimServer({ lanUrl });
+  try {
+    const { page } = await newPage({
+      initScript: () => {
+        window.__copiedText = null;
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: async text => { window.__copiedText = text; } },
+        });
+      },
+    });
+    await page.goto(lanServer.url + 'note/Home%2Emd');
+    await page.waitForSelector('#qr-dialog:not([hidden])');
+    assert.equal(await page.locator('#qr-title').innerText(), 'LAN QR code');
+    assert((await page.locator('#qr-image').getAttribute('src')).startsWith('/qr.svg?t='));
+    assert.equal(await page.locator('#qr-url').innerText(), lanUrl);
+    assert((await page.locator('#qr-hint').innerText()).includes('LAN'));
+    const storageKeys = await page.evaluate(() => ({
+      local: Object.keys(localStorage).filter(key => key.includes('startup-qr')),
+      session: Object.keys(sessionStorage).filter(key => key.includes('startup-qr')),
+    }));
+    assert.deepEqual(storageKeys, { local: [], session: [] });
+    await page.click('#qr-close');
+    await page.waitForFunction(() => document.getElementById('qr-dialog').hidden);
+    assert.equal(lanServer.state.startupQrShown, true);
+
+    // Second load: startup QR is served false and no modal appears.
+    await page.goto(lanServer.url + 'file/unsupported%2Ebin');
+    await page.waitForSelector('.file-fallback');
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('#qr-dialog').isVisible(), false);
+    assert(lanServer.requests.filter(request => request.path === '/api/startup-qr').length >= 2);
+    const secondStartup = await fetch(lanServer.url + 'api/startup-qr', {
+      method: 'POST',
+      headers: { 'X-VaultLite-Token': 'sim-token' },
+    });
+    assert.deepEqual(await secondStartup.json(), { show: false });
+
+    // Viewer buttons copy the absolute link and open the download QR dialog.
+    assert.equal(await page.locator('[data-copy-download-link="unsupported%2Ebin"]').count(), 1);
+    await page.locator('[data-copy-download-link="unsupported%2Ebin"]').click();
+    await page.waitForFunction(() => window.__copiedText === location.origin + '/download/unsupported%2Ebin');
+    assert((await page.locator('#toast').innerText()).toLowerCase().includes('copied'));
+    const qrResponsePromise = page.waitForResponse(response =>
+      response.url().includes('/qr.svg?download=unsupported%2Ebin'));
+    await page.locator('[data-download-qr="unsupported%2Ebin"]').click();
+    const qrResponse = await qrResponsePromise;
+    assert.equal(qrResponse.status(), 200);
+    await page.waitForSelector('#qr-dialog:not([hidden])');
+    assert.equal(await page.locator('#qr-title').innerText(), 'Download QR code');
+    const qrSrc = await page.locator('#qr-image').getAttribute('src');
+    assert(qrSrc.startsWith('/qr.svg?download=unsupported%2Ebin&t='), qrSrc);
+    assert.equal(await page.locator('#qr-url').innerText(), 'http://192.168.1.50:4321/download/unsupported%2Ebin');
+    assert((await page.locator('#qr-hint').innerText()).toLowerCase().includes('download'));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.getElementById('qr-dialog').hidden);
+    assert.equal(await page.locator('#qr-title').innerText(), 'LAN QR code');
+
+    // The download QR command works from a note and keeps the encoded path.
+    await page.goto(lanServer.url + 'note/Folder%2FDeep%2Emd');
+    await page.waitForSelector('.note-title');
+    await page.waitForTimeout(150);
+    await page.click('#open-command-palette');
+    await page.waitForSelector('#command-palette:not([hidden])');
+    await page.fill('#command-input', 'download qr');
+    await page.waitForSelector('.command-option');
+    await page.locator('.command-option').first().click();
+    await page.waitForSelector('#qr-dialog:not([hidden])');
+    assert.equal(await page.locator('#qr-title').innerText(), 'Download QR code');
+    assert.equal(
+      await page.locator('#qr-url').innerText(),
+      'http://192.168.1.50:4321/download/Folder%2FDeep%2Emd',
+    );
+    assert((await page.locator('#qr-image').getAttribute('src'))
+      .startsWith('/qr.svg?download=Folder%2FDeep%2Emd&t='));
+    await page.click('#qr-close');
+  } finally {
+    await lanServer.stop();
+  }
+
+  const forbiddenServer = await startSimServer({ lanUrl, startupQrForbidden: true });
+  try {
+    const { page } = await newPage();
+    await page.goto(forbiddenServer.url + 'note/Home%2Emd');
+    await page.waitForSelector('.note-title');
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator('#qr-dialog').isVisible(), false);
+    assert.equal(await page.evaluate(() => {
+      const toast = document.getElementById('toast');
+      return !toast || toast.hidden;
+    }), true);
+  } finally {
+    await forbiddenServer.stop();
+  }
+});
+
+scenario('shortcuts: Alt+Q recording, dropped altKey dispatch and duplicate rows', async ({ newPage }) => {
+  const server = await startSimServer();
+  try {
+    const { page } = await newPage();
+    await page.goto(server.url + 'note/Home%2Emd');
+    await page.waitForSelector('.note-title');
+    await page.click('#settings-toggle');
+    await page.waitForSelector('#settings-dialog:not([hidden])');
+    await page.click('#settings-shortcuts');
+    await page.waitForSelector('#shortcuts-dialog:not([hidden])');
+
+    // Option/special-character key with altKey missing still records Alt+Q.
+    const copyInput = page.locator('.shortcut-input[data-command-id="copy-note"]');
+    await copyInput.click();
+    await page.keyboard.down('Alt');
+    await copyInput.evaluate(input => {
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'œ',
+        code: 'KeyQ',
+        altKey: false,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    await page.keyboard.up('Alt');
+    await page.waitForFunction(() => document.querySelector('.shortcut-input[data-command-id="copy-note"]')?.value === 'Alt+Q');
+    await page.locator('.shortcut-row').filter({ has: copyInput }).locator('.shortcut-clear').click();
+    await page.waitForFunction(() => document.querySelector('.shortcut-input[data-command-id="copy-note"]')?.value === '');
+
+    // Normal Alt+q press records Alt+Q in the editor.
+    const justifyInput = page.locator('.shortcut-input[data-command-id="toggle-justify"]');
+    await justifyInput.click();
+    await page.keyboard.press('Alt+q');
+    await page.waitForFunction(() => document.querySelector('.shortcut-input[data-command-id="toggle-justify"]')?.value === 'Alt+Q');
+    assert.equal(await page.locator('.shortcut-row.duplicate').count(), 0);
+
+    await page.click('#shortcuts-save');
+    await page.waitForFunction(() => document.getElementById('shortcuts-dialog').hidden);
+    assert.equal(server.config.bindings['toggle-justify'], 'Alt+Q');
+    await page.click('#settings-done');
+    await page.waitForSelector('#settings-dialog', { state: 'hidden' });
+
+    // Global dispatch works with real Alt+q and with dropped altKey/special key.
+    assert.equal(await page.evaluate(() => document.body.classList.contains('justify-text')), false);
+    await page.keyboard.press('Alt+q');
+    await page.waitForFunction(() => document.body.classList.contains('justify-text'));
+    await page.keyboard.down('Alt');
+    await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'œ',
+        code: 'KeyQ',
+        altKey: false,
+        bubbles: true,
+        cancelable: true,
+      }));
+    });
+    await page.keyboard.up('Alt');
+    await page.waitForFunction(() => !document.body.classList.contains('justify-text'));
+
+    // Duplicate attempt marks both rows/inputs red and blocks saving.
+    await page.click('#settings-toggle');
+    await page.waitForSelector('#settings-dialog:not([hidden])');
+    await page.click('#settings-shortcuts');
+    await page.waitForSelector('#shortcuts-dialog:not([hidden])');
+    const copyInput2 = page.locator('.shortcut-input[data-command-id="copy-note"]');
+    await copyInput2.click();
+    await page.keyboard.press('Alt+q');
+    await page.waitForFunction(() => document.querySelectorAll('.shortcut-row.duplicate').length === 2);
+    assert.equal(await page.locator('.shortcut-row.duplicate[aria-invalid="true"]').count(), 2);
+    assert.equal(await page.locator('.shortcut-input.duplicate[aria-invalid="true"]').count(), 2);
+    assert.equal(await page.locator('#shortcuts-error').isVisible(), true);
+    assert((await page.locator('#shortcuts-error').innerText()).includes('Duplicate'));
+    assert.equal(await page.locator('#shortcuts-save').isDisabled(), true);
+
+    await page.locator('.shortcut-row').filter({ has: copyInput2 }).locator('.shortcut-clear').click();
+    await page.waitForFunction(() => document.querySelectorAll('.shortcut-row.duplicate').length === 0);
+    assert.equal(await page.locator('.shortcut-input.duplicate').count(), 0);
+    assert.equal(await page.locator('.shortcut-input[aria-invalid="true"]').count(), 0);
+    assert.equal(await page.locator('#shortcuts-error').isVisible(), false);
+    assert.equal(await page.locator('#shortcuts-save').isEnabled(), true);
+
+    // Loaded duplicate bindings are marked red immediately on open.
+    await page.click('#shortcuts-cancel');
+    await page.click('#settings-done');
+    server.config.bindings['copy-note'] = 'Alt+Q';
+    await page.reload();
+    await page.waitForSelector('.note-title');
+    await page.click('#settings-toggle');
+    await page.waitForSelector('#settings-dialog:not([hidden])');
+    await page.click('#settings-shortcuts');
+    await page.waitForFunction(() => document.querySelectorAll('.shortcut-row.duplicate').length === 2);
+    assert.equal(await page.locator('.shortcut-input.duplicate[aria-invalid="true"]').count(), 2);
+    assert.equal(await page.locator('#shortcuts-save').isDisabled(), true);
+    assert.equal(await page.locator('#shortcuts-error').isVisible(), true);
+    await page.click('#shortcuts-close');
+  } finally {
+    await server.stop();
+  }
+});
+
+scenario('print: options dialog, classic/theme modes and cleanup', async ({ baseUrl, newPage }) => {
+  const { page } = await newPage();
+  await page.goto(baseUrl + 'note/Home%2Emd');
+  await page.waitForSelector('.note-title');
+  await page.evaluate(() => {
+    window.__printCalls = [];
+    window.print = () => {
+      window.__printCalls.push(
+        document.body.classList.contains('print-mode-theme') ? 'theme' :
+        document.body.classList.contains('print-mode-classic') ? 'classic' : 'none'
+      );
+    };
+  });
+  assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('style'))
+    .some(style => style.textContent.includes('@page') && style.textContent.includes('A4'))), true);
+
+  const openPrint = async () => {
+    await page.click('#open-command-palette');
+    await page.waitForSelector('#command-palette:not([hidden])');
+    await page.fill('#command-input', 'print note');
+    await page.waitForSelector('.command-option');
+    await page.locator('.command-option', { hasText: 'Print note' }).click();
+    await page.waitForSelector('#print-dialog:not([hidden])');
+  };
+
+  await openPrint();
+  assert.equal(await page.locator('input[name="print-mode"]').count(), 2);
+  assert.equal(await page.locator('input[name="print-mode"][value="classic"]').isChecked(), true);
+  assert.equal(await page.locator('input[name="print-mode"][value="theme"]').count(), 1);
+  await page.click('#print-cancel');
+  await page.waitForSelector('#print-dialog', { state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => window.__printCalls), []);
+
+  await openPrint();
+  await page.click('#print-start');
+  await page.waitForSelector('#print-dialog', { state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => window.__printCalls), ['classic']);
+  assert.equal(await page.evaluate(() => document.body.classList.contains('print-mode-classic')), true);
+  await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
+  await page.waitForFunction(() => !document.body.classList.contains('print-mode-classic'));
+
+  await openPrint();
+  await page.check('input[name="print-mode"][value="theme"]');
+  await page.click('#print-start');
+  await page.waitForSelector('#print-dialog', { state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => window.__printCalls), ['classic', 'theme']);
+  assert.equal(await page.evaluate(() => document.body.classList.contains('print-mode-theme')), true);
+  await openPrint();
+  assert.equal(await page.evaluate(() => document.body.classList.contains('print-mode-theme')), false);
+  assert.equal(await page.locator('input[name="print-mode"][value="classic"]').isChecked(), true);
+  await page.click('#print-cancel');
+
+  await page.goto(baseUrl + 'graph');
+  await page.waitForSelector('.note-title');
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'print note');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Print note' }).click();
+  assert.equal(await page.locator('#print-dialog').isVisible(), false);
+  await page.waitForFunction(() => {
+    const toast = document.getElementById('toast');
+    return toast && !toast.hidden && toast.textContent.includes('Open a Markdown note before printing.');
+  });
 });
 
 /* Runner ------------------------------------------------------------------ */

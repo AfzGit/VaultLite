@@ -97,10 +97,6 @@ __CSS__
     <kbd class="search-hint" id="search-hint" aria-hidden="true">Ctrl+Shift+F</kbd>
   </div>
   <div class="search-results" id="content-search-results" hidden aria-live="polite"></div>
-  <details class="tag-panel" id="tag-panel">
-    <summary>Tags</summary>
-    <div class="tag-list" id="tag-list"><span class="muted">Loading tags…</span></div>
-  </details>
   <div class="tree" id="vault-tree">__NAV__</div>
 </nav>
 <div class="content" id="content">__CONTENT__</div>
@@ -118,7 +114,7 @@ __CSS__
 <div class="qr-overlay" id="qr-dialog" hidden>
   <div class="qr-dialog" role="dialog" aria-modal="true" aria-labelledby="qr-title">
     <h2 id="qr-title">LAN QR code</h2>
-    <img id="qr-image" src="/qr.svg" alt="QR code for VaultLite URL">
+    <img id="qr-image" alt="QR code for VaultLite URL">
     <p class="qr-url" id="qr-url"></p>
     <p class="qr-hint" id="qr-hint"></p>
     <div class="archive-actions">
@@ -135,6 +131,7 @@ __CSS__
       <label class="archive-option"><input type="radio" name="archive-mode" value="notes" checked><span><b>Notes only</b><small>Markdown notes (.md, .markdown)</small></span></label>
       <label class="archive-option"><input type="radio" name="archive-mode" value="media"><span><b>All media &amp; attachments</b><small>Non-note files outside hidden folders</small></span></label>
       <label class="archive-option"><input type="radio" name="archive-mode" value="whole"><span><b>Whole vault</b><small>Everything, including .obsidian</small></span></label>
+      <label class="archive-option"><input type="radio" name="archive-mode" value="whole-no-obsidian"><span><b>Whole vault (without .obsidian)</b><small>Everything except .obsidian</small></span></label>
       <label class="archive-option"><input type="radio" name="archive-mode" value="custom"><span><b>Custom</b><small>Choose extensions, folders, or regexes to include or exclude</small></span></label>
     </fieldset>
     <p class="archive-target" id="archive-target" hidden></p>
@@ -242,6 +239,27 @@ __CSS__
     <div class="command-footer"><span>↑↓ Navigate</span><span>↵ Run</span><span>Esc Close</span></div>
   </div>
 </div>
+<div class="print-overlay" id="print-dialog" hidden>
+  <div class="print-dialog" role="dialog" aria-modal="true" aria-labelledby="print-title">
+    <h2 id="print-title">Print note</h2>
+    <p class="print-description">Choose how the note should look on paper or in a saved PDF.</p>
+    <fieldset class="print-options">
+      <legend>Print style</legend>
+      <label class="print-option"><input type="radio" name="print-mode" value="classic" checked><span><b>Classic</b><small>Clean black-and-white text for paper</small></span></label>
+      <label class="print-option"><input type="radio" name="print-mode" value="theme"><span><b>Theme-like</b><small>Keep the current theme background, colors, and text styles</small></span></label>
+    </fieldset>
+    <div class="archive-actions">
+      <button type="button" class="note-editor-button" id="print-cancel">Cancel</button>
+      <button type="button" class="note-editor-button primary" id="print-start">Print</button>
+    </div>
+  </div>
+</div>
+<template id="tag-panel-template">
+  <details class="tag-panel" id="tag-panel">
+    <summary>Tags</summary>
+    <div class="tag-list" id="tag-list"><span class="muted">Loading tags…</span></div>
+  </details>
+</template>
 <script>window.__VAULTLITE_CONFIG__=__CONFIG__;</script>
 <script>
 __JS__

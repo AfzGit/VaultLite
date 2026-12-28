@@ -518,12 +518,15 @@
     return total;
   };
 
-  const indexTreeOrder = container => {
-    Array.from(container.children).forEach((child, index) => {
+  const prepareTreeIndex = container => {
+    const nodes = Array.from(container.children);
+    container._vaultNodes = nodes;
+    nodes.forEach((child, index) => {
       child._vaultOrder = index;
       if (child.matches('details.folder')) {
         const children = child.querySelector(':scope > .folder-children');
-        if (children) indexTreeOrder(children);
+        child._vaultChildren = children || null;
+        if (children) prepareTreeIndex(children);
       }
     });
   };
@@ -542,36 +545,52 @@
     }
     syncDownloadButton();
   };
+  const setSearchVisibility = (node, visible) => {
+    const display = visible ? '' : 'none';
+    if (node._searchDisplay === display) return;
+    node._searchDisplay = display;
+    node.style.display = display;
+  };
   const sortChildren = (container, byScore) => {
-    const children = Array.from(container.children);
-    children.sort((a, b) => {
-      if (byScore) {
-        const difference = (b._matchScore ?? -Infinity) - (a._matchScore ?? -Infinity);
-        if (difference) return difference;
+    const children = container._vaultNodes || Array.from(container.children);
+    const ordered = byScore
+      ? children.slice().sort((a, b) => {
+          const difference = (b._matchScore ?? -Infinity) - (a._matchScore ?? -Infinity);
+          return difference || a._vaultOrder - b._vaultOrder;
+        })
+      : children;
+    const current = container.children;
+    let sameOrder = current.length === ordered.length;
+    if (sameOrder) {
+      for (let index = 0; index < ordered.length; index++) {
+        if (current[index] !== ordered[index]) { sameOrder = false; break; }
       }
-      return a._vaultOrder - b._vaultOrder;
-    });
-    children.forEach(child => container.append(child));
+    }
+    if (sameOrder) return;
+    const fragment = document.createDocumentFragment();
+    ordered.forEach(child => fragment.append(child));
+    container.append(fragment);
   };
   const scoreNode = (node, query, tokens) => {
     if (node.matches('a.file')) {
       node._matchScore = query ? fuzzyScoreTokens(tokens, node._vaultName, node._vaultPath, node._vaultNameWords, node._vaultPathWords) : 0;
-      node.style.display = !query || node._matchScore !== -Infinity ? '' : 'none';
+      setSearchVisibility(node, !query || node._matchScore !== -Infinity);
       return node._matchScore;
     }
     if (node.matches('details.folder')) {
-      const children = node.querySelector(':scope > .folder-children');
+      const children = node._vaultChildren !== undefined ? node._vaultChildren : node.querySelector(':scope > .folder-children');
       let best = query ? -Infinity : 0;
       if (children) {
-        Array.from(children.children).forEach(child => {
+        const childNodes = children._vaultNodes || Array.from(children.children);
+        for (const child of childNodes) {
           const score = scoreNode(child, query, tokens);
           if (score > best) best = score;
-        });
+        }
         sortChildren(children, !!query);
       }
       node._matchScore = best;
-      node.style.display = !query || best !== -Infinity ? '' : 'none';
-      if (query && best !== -Infinity) node.open = true;
+      setSearchVisibility(node, !query || best !== -Infinity);
+      if (query && best !== -Infinity && !node.open) node.open = true;
       return best;
     }
     return query ? -Infinity : 0;
@@ -599,7 +618,8 @@
     } else if (!foldersBeforeSearch) {
       foldersBeforeSearch = new Map(folders.map(folder => [folder, folder.open]));
     }
-    Array.from(tree.children).forEach(node => scoreNode(node, query, tokens));
+    const rootNodes = tree._vaultNodes || Array.from(tree.children);
+    for (const node of rootNodes) scoreNode(node, query, tokens);
     sortChildren(tree, !!query);
   };
 
@@ -721,6 +741,16 @@
 
   const searchRow = document.getElementById('vault-search-row');
   const searchToggle = document.getElementById('vault-search-toggle');
+  let searchTimer = 0;
+  let searchFrame = 0;
+  const cancelScheduledTreeSearch = () => {
+    window.clearTimeout(searchTimer);
+    searchTimer = 0;
+    if (searchFrame) {
+      window.cancelAnimationFrame(searchFrame);
+      searchFrame = 0;
+    }
+  };
   let searchVisible = store.get('search-hidden') !== '1';
   const syncSearchVisibility = () => {
     if (searchRow) searchRow.hidden = !searchVisible;
@@ -737,6 +767,7 @@
     searchVisible = !!visible;
     if (persist) store.set('search-hidden', searchVisible ? '0' : '1');
     if (!searchVisible) {
+      cancelScheduledTreeSearch();
       search.value = '';
       applySearch();
       clearContentSearch();
@@ -764,7 +795,7 @@
       }
       folder.addEventListener('toggle', saveFolderState);
     });
-    indexTreeOrder(tree);
+    prepareTreeIndex(tree);
     fileLinkByPath.clear();
     tree.querySelectorAll('a.file').forEach(node => {
       node._vaultName = normalizeSearchText(node.dataset.name);
@@ -778,7 +809,41 @@
     syncActiveFile();
     if (search.value.trim()) applySearch();
   };
-  const tagList = document.getElementById('tag-list');
+  const tagPanelTemplate = document.getElementById('tag-panel-template');
+  let tagPanel = null;
+  let tagList = null;
+  const ensureTagPanel = () => {
+    if (tagPanel) return tagPanel;
+    if (tagPanelTemplate && tagPanelTemplate.content) {
+      tagPanel = tagPanelTemplate.content.querySelector('#tag-panel')?.cloneNode(true) || null;
+    }
+    if (!tagPanel) {
+      tagPanel = document.createElement('details');
+      tagPanel.className = 'tag-panel';
+      tagPanel.id = 'tag-panel';
+      const summary = document.createElement('summary');
+      summary.textContent = 'Tags';
+      tagList = document.createElement('div');
+      tagList.className = 'tag-list';
+      tagList.id = 'tag-list';
+      tagList.append(document.createTextNode('Loading tags…'));
+      tagPanel.append(summary, tagList);
+    } else {
+      tagList = tagPanel.querySelector('#tag-list');
+    }
+    return tagPanel;
+  };
+  const mountTagPanel = () => {
+    const aside = document.querySelector('.layout > aside');
+    const panel = ensureTagPanel();
+    if (!aside || !panel) return;
+    const toc = aside.querySelector(':scope > .toc');
+    if (toc) {
+      if (toc.nextElementSibling !== panel) toc.after(panel);
+    } else if (panel.parentElement !== aside) {
+      aside.append(panel);
+    }
+  };
   const loadTags = async () => {
     if (!tagList) return;
     try {
@@ -838,6 +903,13 @@
         columns = Math.max(columns, row.cells.length);
       }
       table.classList.toggle('wide-table', columns > 2);
+      const parent = table.parentElement;
+      if (!parent || !parent.classList.contains('table-scroll')) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'table-scroll';
+        parent?.insertBefore(wrapper, table);
+        wrapper.append(table);
+      }
     });
   };
   const decorateTags = rootNode => {
@@ -846,7 +918,7 @@
       acceptNode(node) {
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
-        if (parent.closest('a, code, pre, script, style, textarea, button, svg, .tag-link, .toc-label, .note-embed-title, .properties, .search-results')) {
+        if (parent.closest('a, code, pre, script, style, textarea, button, svg, .tag-link, .toc-label, .note-embed-title, .markdown-embed-link, .note-embed-body :is(h1, h2, h3, h4, h5, h6), .properties, .search-results')) {
           return NodeFilter.FILTER_REJECT;
         }
         return node.nodeValue && node.nodeValue.includes('#') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
@@ -881,20 +953,32 @@
     }
   };
   setupTree();
+  mountTagPanel();
   loadTags();
 
-  let searchTimer = 0;
   search.addEventListener('input', () => {
-    window.clearTimeout(searchTimer);
-    clearContentSearch();
-    searchTimer = window.setTimeout(() => {
+    const query = search.value.trim();
+    cancelScheduledTreeSearch();
+    if (!query) {
       applySearch();
-      scheduleContentSearch();
+      clearContentSearch();
+      return;
+    }
+    // Keep the current results panel visible while typing; only empty queries
+    // hide it. Tree filtering and network content search debounce separately.
+    searchTimer = window.setTimeout(() => {
+      searchTimer = 0;
+      searchFrame = window.requestAnimationFrame(() => {
+        searchFrame = 0;
+        applySearch();
+      });
     }, 45);
+    scheduleContentSearch();
   });
   search.addEventListener('keydown', event => {
     if (event.isComposing) return;
     if (event.key === 'Escape') {
+      cancelScheduledTreeSearch();
       search.value = '';
       applySearch();
       clearContentSearch();
@@ -3281,6 +3365,7 @@
       content.innerHTML = await response.text();
       decorateTags(content);
       enhanceTables(content);
+      mountTagPanel();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
       currentLocation = location.pathname + location.search + location.hash;
@@ -3902,6 +3987,58 @@
     });
   };
 
+  /* Modifier tracking ------------------------------------------------------ */
+
+  const heldModifiers = { ctrl: false, alt: false, shift: false, meta: false };
+  const modifierNames = ['ctrl', 'alt', 'shift', 'meta'];
+  const modifierKeyName = event => {
+    const key = event.key || '';
+    const code = event.code || '';
+    if (key === 'Control' || /^Control(Left|Right)?$/.test(code)) return 'ctrl';
+    if (key === 'Alt' || /^Alt(Left|Right)?$/.test(code)) return 'alt';
+    if (key === 'Shift' || /^Shift(Left|Right)?$/.test(code)) return 'shift';
+    if (key === 'Meta' || key === 'OS' || /^(Meta|OS)(Left|Right)?$/.test(code)) return 'meta';
+    return null;
+  };
+  const modifierFlag = (event, name) => {
+    if (event[name + 'Key'] === true) return true;
+    try {
+      if (typeof event.getModifierState === 'function') {
+        const label = name === 'ctrl' ? 'Control' : name === 'alt' ? 'Alt' : name === 'shift' ? 'Shift' : 'Meta';
+        if (event.getModifierState(label)) return true;
+      }
+    } catch (_) { /* getModifierState unavailable */ }
+    return false;
+  };
+  const activeModifiers = event => {
+    const state = {};
+    for (const name of modifierNames) {
+      state[name] = !!(modifierFlag(event, name) || heldModifiers[name]);
+    }
+    return state;
+  };
+  const clearHeldModifiers = () => {
+    for (const name of modifierNames) heldModifiers[name] = false;
+  };
+  window.addEventListener('keydown', event => {
+    const name = modifierKeyName(event);
+    if (name) {
+      heldModifiers[name] = true;
+      return;
+    }
+    for (const modifier of modifierNames) {
+      if (modifierFlag(event, modifier)) heldModifiers[modifier] = true;
+    }
+  }, true);
+  window.addEventListener('keyup', event => {
+    const name = modifierKeyName(event);
+    if (name) heldModifiers[name] = false;
+  }, true);
+  window.addEventListener('blur', clearHeldModifiers);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') clearHeldModifiers();
+  });
+
   /* Keyboard shortcut editor ----------------------------------------------- */
 
   const shortcutsElements = {
@@ -3916,6 +4053,7 @@
   let recordingShortcutId = null;
   let shortcutsSaving = false;
   let shortcutsPreviousFocus = null;
+  let shortcutDuplicateMessage = '';
 
   const showShortcutsError = message => {
     if (!shortcutsElements.error) return;
@@ -3942,6 +4080,7 @@
     if (recordingShortcutId === input.dataset.commandId) recordingShortcutId = null;
     input.classList.remove('is-recording');
     updateShortcutInput(input);
+    refreshShortcutValidation();
   };
   const beginShortcutRecording = input => {
     if (shortcutsSaving) return;
@@ -3993,6 +4132,54 @@
     const ordered = ['Ctrl', 'Alt', 'Shift', 'Meta'].filter(name => modifiers.has(name));
     return ordered.join('+') + '+' + key;
   };
+  const duplicateShortcutIds = () => {
+    const groups = new Map();
+    for (const [id, raw] of Object.entries(pendingShortcuts)) {
+      if (!raw) continue;
+      const canonical = canonicalShortcut(raw);
+      if (!canonical) continue;
+      if (!groups.has(canonical)) groups.set(canonical, []);
+      groups.get(canonical).push(id);
+    }
+    const duplicates = new Set();
+    for (const ids of groups.values()) {
+      if (ids.length > 1) ids.forEach(id => duplicates.add(id));
+    }
+    return duplicates;
+  };
+  const refreshShortcutValidation = () => {
+    const duplicates = duplicateShortcutIds();
+    if (shortcutsElements.list) {
+      shortcutsElements.list.querySelectorAll('.shortcut-row').forEach(row => {
+        const input = row.querySelector('.shortcut-input');
+        if (!input) return;
+        const duplicate = duplicates.has(input.dataset.commandId);
+        row.classList.toggle('duplicate', duplicate);
+        input.classList.toggle('duplicate', duplicate);
+        if (duplicate) {
+          row.setAttribute('aria-invalid', 'true');
+          input.setAttribute('aria-invalid', 'true');
+        } else {
+          row.removeAttribute('aria-invalid');
+          input.removeAttribute('aria-invalid');
+        }
+      });
+    }
+    if (duplicates.size) {
+      const message = 'Duplicate shortcuts: ' + [...duplicates].map(commandTitleById).join(', ') +
+        '. Clear or change one of each duplicate pair.';
+      shortcutDuplicateMessage = message;
+      showShortcutsError(message);
+      if (shortcutsElements.save) shortcutsElements.save.disabled = true;
+    } else {
+      if (shortcutDuplicateMessage) {
+        shortcutDuplicateMessage = '';
+        showShortcutsError('');
+      }
+      if (shortcutsElements.save && !shortcutsSaving) shortcutsElements.save.disabled = false;
+    }
+    return duplicates;
+  };
   const handleShortcutKey = (event, input) => {
     const id = input.dataset.commandId;
     if (recordingShortcutId !== id) return;
@@ -4008,17 +4195,18 @@
       input.blur();
       return;
     }
-    if (['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(event.key)) return;
+    if (modifierKeyName(event) || ['Control', 'Alt', 'Shift', 'Meta', 'OS'].includes(event.key)) return;
+    const active = activeModifiers(event);
     const modifiers = [];
-    if (event.ctrlKey) modifiers.push('Ctrl');
-    if (event.altKey) modifiers.push('Alt');
-    if (event.shiftKey) modifiers.push('Shift');
-    if (event.metaKey) modifiers.push('Meta');
+    if (active.ctrl) modifiers.push('Ctrl');
+    if (active.alt) modifiers.push('Alt');
+    if (active.shift) modifiers.push('Shift');
+    if (active.meta) modifiers.push('Meta');
     if (!modifiers.length) {
       showShortcutsError('Shortcuts need at least one modifier: Ctrl, Alt, Shift, or Meta.');
       return;
     }
-    const key = logicalKeyFromEvent(event);
+    const key = logicalKeyFromEvent(event, active);
     if (!key) {
       showShortcutsError('That key cannot be used in a shortcut.');
       return;
@@ -4028,23 +4216,16 @@
       return;
     }
     const candidate = modifiers.join('+') + '+' + key;
-    const candidateCanonical = canonicalShortcut(candidate);
-    const duplicate = Object.entries(pendingShortcuts).find(([otherId, value]) => {
-      if (otherId === id || !value) return false;
-      return canonicalShortcut(value) === candidateCanonical;
-    });
-    if (duplicate) {
-      showShortcutsError('That shortcut is already assigned to “' + commandTitleById(duplicate[0]) + '”.');
-      return;
-    }
     pendingShortcuts[id] = candidate;
-    showShortcutsError('');
+    updateShortcutInput(input);
+    refreshShortcutValidation();
     input.blur();
   };
   const closeShortcutsDialog = () => {
     recordingShortcutId = null;
     if (shortcutsElements.dialog) shortcutsElements.dialog.hidden = true;
     body.classList.remove('shortcuts-open');
+    shortcutDuplicateMessage = '';
     showShortcutsError('');
     if (shortcutsPreviousFocus && shortcutsPreviousFocus.isConnected) {
       shortcutsPreviousFocus.focus();
@@ -4092,16 +4273,20 @@
       clear.setAttribute('aria-label', 'Clear shortcut for ' + command.title);
       clear.addEventListener('click', () => {
         pendingShortcuts[command.id] = '';
-        updateShortcutInput(input);
+        shortcutDuplicateMessage = '';
         showShortcutsError('');
+        updateShortcutInput(input);
+        refreshShortcutValidation();
       });
       row.append(info, input, clear);
       shortcutsElements.list.append(row);
     });
     shortcutsElements.dialog.hidden = false;
     body.classList.add('shortcuts-open');
+    shortcutDuplicateMessage = '';
     showShortcutsError('');
     if (shortcutsElements.save) shortcutsElements.save.disabled = false;
+    refreshShortcutValidation();
     if (shortcutsElements.close) shortcutsElements.close.focus();
   };
   const applyBindings = bindings => {
@@ -4141,6 +4326,10 @@
   };
   const saveShortcuts = async () => {
     if (shortcutsSaving) return;
+    if (duplicateShortcutIds().size) {
+      refreshShortcutValidation();
+      return;
+    }
     shortcutsSaving = true;
     shortcutsElements.save.disabled = true;
     shortcutsElements.cancel.disabled = true;
@@ -4159,8 +4348,10 @@
       showShortcutsError(error.message || 'Unable to save shortcuts.');
     } finally {
       shortcutsSaving = false;
-      if (shortcutsElements.save) shortcutsElements.save.disabled = false;
       if (shortcutsElements.cancel) shortcutsElements.cancel.disabled = false;
+      if (shortcutsElements.save) {
+        shortcutsElements.save.disabled = duplicateShortcutIds().size > 0;
+      }
     }
   };
   if (settingsShortcuts) settingsShortcuts.addEventListener('click', () => openShortcutsDialog());
@@ -4176,6 +4367,7 @@
   /* Network QR code ------------------------------------------------------- */
 
   const qrDialog = document.getElementById('qr-dialog');
+  const qrTitle = document.getElementById('qr-title');
   const qrImage = document.getElementById('qr-image');
   const qrUrl = document.getElementById('qr-url');
   const qrHint = document.getElementById('qr-hint');
@@ -4185,36 +4377,155 @@
     if (!qrDialog || qrDialog.hidden) return;
     qrDialog.hidden = true;
     body.classList.remove('qr-open');
+    if (qrTitle) qrTitle.textContent = 'LAN QR code';
     if (qrPreviousFocus && qrPreviousFocus.isConnected) qrPreviousFocus.focus();
     qrPreviousFocus = null;
+  };
+  const openQrDialog = ({ title, imageSrc, url, hint }) => {
+    if (!qrDialog || !qrImage) return;
+    if (qrDialog.hidden) qrPreviousFocus = document.activeElement;
+    if (qrTitle) qrTitle.textContent = title;
+    qrImage.setAttribute('src', imageSrc);
+    if (qrUrl) qrUrl.textContent = url;
+    if (qrHint) qrHint.textContent = hint;
+    qrDialog.hidden = false;
+    body.classList.add('qr-open');
+    if (qrClose) qrClose.focus();
+  };
+  const readNetworkInfo = async () => {
+    const response = await fetch('/network-info', { cache: 'no-store' });
+    if (!response.ok) throw new Error('Unable to load network information');
+    return response.json();
   };
   const showQrDialog = async () => {
     if (!qrDialog || !qrImage) return;
     try {
-      const response = await fetch('/network-info', { cache: 'no-store' });
-      if (!response.ok) throw new Error('Unable to load network information');
-      const info = await response.json();
-      const target = info.lanUrl || info.localUrl || '';
-      if (!target) throw new Error('No server URL is available');
-      qrPreviousFocus = document.activeElement;
-      qrImage.src = '/qr.svg?t=' + Date.now();
-      if (qrUrl) qrUrl.textContent = target;
-      if (qrHint) {
-        qrHint.textContent = info.lanUrl
-          ? 'Scan this code on a device connected to the same local network.'
-          : 'LAN access is off. Enable LAN access and restart the server to scan from another device; this code points to the local URL.';
+      const info = await readNetworkInfo();
+      if (!info.lanUrl) {
+        showToast('LAN access is not enabled.', true);
+        return;
       }
-      qrDialog.hidden = false;
-      body.classList.add('qr-open');
-      if (qrClose) qrClose.focus();
+      openQrDialog({
+        title: 'LAN QR code',
+        imageSrc: '/qr.svg?t=' + Date.now(),
+        url: String(info.lanUrl),
+        hint: 'Scan this code with another device on the same LAN to open VaultLite.'
+      });
     } catch (error) {
       showToast(error.message || 'Unable to show QR code.', true);
+    }
+  };
+  const showDownloadQr = async encodedPath => {
+    const encoded = typeof encodedPath === 'string' && encodedPath ? encodedPath : currentFilePath();
+    if (!encoded) {
+      showToast('Open a note or file before showing its download QR code.', true);
+      return false;
+    }
+    try {
+      const info = await readNetworkInfo();
+      if (!info.lanUrl) {
+        showToast('LAN access is not enabled.', true);
+        return false;
+      }
+      const lanUrl = String(info.lanUrl);
+      openQrDialog({
+        title: 'Download QR code',
+        imageSrc: '/qr.svg?download=' + encoded + '&t=' + Date.now(),
+        url: lanUrl.replace(/\/$/, '') + '/download/' + encoded,
+        hint: 'Scan this code on a device connected to the same LAN to download this file.'
+      });
+      return true;
+    } catch (error) {
+      showToast(error.message || 'Unable to show QR code.', true);
+      return false;
     }
   };
   if (qrClose) qrClose.addEventListener('click', closeQrDialog);
   if (qrDialog) {
     qrDialog.addEventListener('mousedown', event => {
       if (event.target === qrDialog) closeQrDialog();
+    });
+  }
+  document.addEventListener('click', event => {
+    const copyButton = event.target.closest && event.target.closest('[data-copy-download-link]');
+    if (copyButton) {
+      event.preventDefault();
+      const encoded = copyButton.dataset.copyDownloadLink || '';
+      if (!encoded) {
+        showToast('No file is available to copy.', true);
+        return;
+      }
+      copyText(location.origin + '/download/' + encoded)
+        .then(() => showToast('Download link copied.'))
+        .catch(() => showToast('Could not copy download link.', true));
+      return;
+    }
+    const qrButton = event.target.closest && event.target.closest('[data-download-qr]');
+    if (qrButton) {
+      event.preventDefault();
+      showDownloadQr(qrButton.dataset.downloadQr || '');
+    }
+  });
+
+  /* Print options ---------------------------------------------------------- */
+
+  const printElements = {
+    dialog: document.getElementById('print-dialog'),
+    cancel: document.getElementById('print-cancel'),
+    start: document.getElementById('print-start')
+  };
+  let printPreviousFocus = null;
+  let printAfterHandler = null;
+  const printModes = () => Array.from(document.querySelectorAll('input[name="print-mode"]'));
+  const printModeValue = () => {
+    const checked = printModes().find(input => input.checked);
+    return checked && checked.value === 'theme' ? 'theme' : 'classic';
+  };
+  const clearPrintMode = () => {
+    body.classList.remove('print-mode-classic', 'print-mode-theme');
+    if (printAfterHandler) {
+      window.removeEventListener('afterprint', printAfterHandler);
+      printAfterHandler = null;
+    }
+  };
+  const hidePrintDialog = () => {
+    if (!printElements.dialog || printElements.dialog.hidden) return;
+    printElements.dialog.hidden = true;
+    body.classList.remove('print-open');
+    if (printPreviousFocus && printPreviousFocus.isConnected) printPreviousFocus.focus();
+    printPreviousFocus = null;
+  };
+  const closePrintDialog = () => {
+    hidePrintDialog();
+    clearPrintMode();
+  };
+  const openPrintDialog = () => {
+    if (!printElements.dialog) return;
+    if (palette.isOpen()) palette.close();
+    clearPrintMode();
+    printModes().forEach(input => { input.checked = input.value === 'classic'; });
+    printPreviousFocus = document.activeElement;
+    printElements.dialog.hidden = false;
+    body.classList.add('print-open');
+    const classic = printModes().find(input => input.value === 'classic') || printElements.start;
+    if (classic) classic.focus();
+  };
+  const startPrint = () => {
+    const mode = printModeValue();
+    clearPrintMode();
+    body.classList.add(mode === 'theme' ? 'print-mode-theme' : 'print-mode-classic');
+    hidePrintDialog();
+    printAfterHandler = () => {
+      clearPrintMode();
+    };
+    window.addEventListener('afterprint', printAfterHandler, { once: true });
+    window.print();
+  };
+  if (printElements.cancel) printElements.cancel.addEventListener('click', closePrintDialog);
+  if (printElements.start) printElements.start.addEventListener('click', startPrint);
+  if (printElements.dialog) {
+    printElements.dialog.addEventListener('mousedown', event => {
+      if (event.target === printElements.dialog) closePrintDialog();
     });
   }
 
@@ -4371,7 +4682,7 @@
       showToast('Stop editing before printing the rendered note.', true);
       return;
     }
-    window.print();
+    openPrintDialog();
   };
   const showTreeMenu = (x, y, path, kind) => {
     treeMenu.replaceChildren();
@@ -4775,6 +5086,7 @@
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
     { id: 'open-config-folder', title: 'Open VaultLite config folder', keywords: 'settings commands launcher configuration', run: openConfigFolder },
     { id: 'show-qr', title: 'Show LAN QR code', keywords: 'qr code lan mobile scan share network', run: showQrDialog },
+    { id: 'show-download-qr', title: 'Show QR code to download current note or file', keywords: 'qr download link share lan current file note', run: () => showDownloadQr() },
     { id: 'create-note', title: 'New note', keywords: 'create add markdown file', run: createNoteCommand },
     { id: 'create-folder', title: 'New folder', keywords: 'create add directory', run: createFolderCommand },
     { id: 'rename-current', title: 'Rename current file', keywords: 'rename move name file note', run: renameCurrentCommand },
@@ -4834,12 +5146,13 @@
     if (key.length === 1) return key.toUpperCase();
     return key;
   }
-  function logicalKeyFromEvent(event) {
+  function logicalKeyFromEvent(event, active) {
+    const modifiers = active || activeModifiers(event);
     const code = event.code || '';
     const letter = /^Key([A-Z])$/.exec(code);
-    if (letter && (isMac || event.altKey)) return letter[1];
+    if (letter && (isMac || modifiers.alt)) return letter[1];
     const digit = /^Digit(\d)$/.exec(code);
-    if (digit && (isMac || event.altKey)) return digit[1];
+    if (digit && (isMac || modifiers.alt)) return digit[1];
     const named = {
       Space: 'Space', Enter: 'Enter', NumpadEnter: 'Enter', Escape: 'Escape', Tab: 'Tab',
       Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
@@ -4851,19 +5164,20 @@
   }
   const bindingMatches = (binding, event) => {
     if (!binding) return false;
+    const active = activeModifiers(event);
     const bindingKey = binding.key.toLocaleLowerCase();
     const eventKeys = new Set([
       normalizeKey(event.key || '').toLocaleLowerCase(),
-      logicalKeyFromEvent(event).toLocaleLowerCase()
+      logicalKeyFromEvent(event, active).toLocaleLowerCase()
     ]);
     if (!eventKeys.has(bindingKey)) return false;
     const modifiers = binding.modifiers;
-    if (modifiers.alt !== event.altKey || modifiers.shift !== event.shiftKey) return false;
+    if (modifiers.alt !== active.alt || modifiers.shift !== active.shift) return false;
     // Ctrl and Cmd are interchangeable for Ctrl-only bindings on macOS,
     // matching Obsidian's cross-platform behaviour.
     if (isMac && modifiers.ctrl && !modifiers.meta) {
-      if (!(event.ctrlKey || event.metaKey)) return false;
-    } else if (modifiers.ctrl !== event.ctrlKey || modifiers.meta !== event.metaKey) {
+      if (!(active.ctrl || active.meta)) return false;
+    } else if (modifiers.ctrl !== active.ctrl || modifiers.meta !== active.meta) {
       return false;
     }
     return true;
@@ -5024,6 +5338,13 @@
       }
       return;
     }
+    if (printElements.dialog && !printElements.dialog.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closePrintDialog();
+      }
+      return;
+    }
     if (quickSwitcher.isOpen()) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -5134,15 +5455,11 @@
   });
   const maybeShowStartupQr = async () => {
     try {
-      const shown = window.sessionStorage.getItem('vaultlite-startup-qr-shown');
-      if (shown === '1') return;
-      const response = await fetch('/network-info', { cache: 'no-store' });
+      const response = await apiPost('/api/startup-qr');
       if (!response.ok) return;
-      const info = await response.json();
-      if (!info.lanUrl) return;
-      window.sessionStorage.setItem('vaultlite-startup-qr-shown', '1');
-      await showQrDialog();
-    } catch (_) { /* session storage or network info unavailable */ }
+      const data = await response.json();
+      if (data && data.show === true) await showQrDialog();
+    } catch (_) { /* startup QR is best-effort and never noisy */ }
   };
   maybeShowStartupQr();
 })();

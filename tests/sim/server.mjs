@@ -104,6 +104,9 @@ export async function startSimServer(options = {}) {
       allowRemoteWrite: !!options.allowRemoteWrite,
       bindings: { ...DEFAULT_BINDINGS, ...(options.bindings || {}) },
     },
+    lanUrl: typeof options.lanUrl === 'string' && options.lanUrl ? options.lanUrl : null,
+    startupQrShown: false,
+    startupQrForbidden: !!options.startupQrForbidden,
     archiveJobs: new Map(),
     savedCommands: [],
     saves: [],
@@ -393,7 +396,7 @@ export async function startSimServer(options = {}) {
       if (!requireApi(req, res, true)) return;
       const body = safeJson((await readBody(req)).toString('utf8')) || {};
       const mode = typeof body.mode === 'string' ? body.mode : 'notes';
-      if (!['notes', 'media', 'whole', 'custom'].includes(mode)) {
+      if (!['notes', 'media', 'whole', 'whole-no-obsidian', 'custom'].includes(mode)) {
         return sendJson(res, 400, { error: 'Unknown archive mode' });
       }
       let entries;
@@ -454,6 +457,18 @@ export async function startSimServer(options = {}) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (pathname === '/api/startup-qr') {
+      if (state.startupQrForbidden) {
+        return sendError(res, 403, 'Startup QR is not available for remote clients');
+      }
+      if (!requireApi(req, res, false)) return;
+      let show = false;
+      if (!state.startupQrShown && state.lanUrl) {
+        show = true;
+        state.startupQrShown = true;
+      }
+      return sendJson(res, 200, { show });
+    }
     if (pathname === '/api/open-config-folder') {
       if (!requireApi(req, res, false)) return;
       return sendJson(res, 200, { ok: true });
@@ -511,7 +526,7 @@ export async function startSimServer(options = {}) {
       if (pathname === '/network-info') {
         return sendJson(res, 200, {
           localUrl: baseUrl,
-          lanUrl: null,
+          lanUrl: state.lanUrl,
           readOnly: state.config.readOnly,
           allowRemoteWrite: state.config.allowRemoteWrite,
         });
@@ -519,7 +534,13 @@ export async function startSimServer(options = {}) {
       if (pathname === '/tags-data') {
         return sendJson(res, 200, vault.tagsData());
       }
-      if (pathname === '/qr.svg') {
+      if (pathname === '/qr.svg' || pathname === '/qr') {
+        if (!state.lanUrl) return notFound(res);
+        const download = query.get('download');
+        if (download !== null) {
+          const relative = decodeRelativeSuffix(download);
+          if (!relative || !vault.has(relative)) return notFound(res);
+        }
         return sendText(
           res,
           200,
