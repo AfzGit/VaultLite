@@ -259,7 +259,7 @@ function checkToolchainAndWorkflows() {
     '.github/workflows/release.yml must not add a workflow-level concurrency group',
   );
   check(release.includes('macos-15-intel'), 'release workflow must keep macos-15-intel');
-  check(release.includes('macos-15\n'), 'release workflow must keep macos-15');
+  check(release.includes('aarch64-apple-darwin'), 'release workflow must keep the macOS arm64 target');
   for (const retired of ['macos-12', 'macos-13', 'macos-14', 'ubuntu-20.04']) {
     check(!release.includes(retired), `release workflow uses retired runner image ${retired}`);
   }

@@ -101,7 +101,9 @@ jobs:
             binary: vaultlite
             suffix: macos-x86_64.tar.gz
           - name: macos-aarch64
-            os: macos-15
+            # Cross-compile arm64 on the available Intel runner so a
+            # macos-15 arm64 runner capacity shortage cannot block releases.
+            os: macos-15-intel
             target: aarch64-apple-darwin
             binary: vaultlite
             suffix: macos-aarch64.tar.gz
