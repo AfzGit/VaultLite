@@ -14,9 +14,9 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 
 ## Runtime modes
 
-- **Desktop launcher:** `run_gui()` remembers recent vaults/homepages in `launcher.conf`, warns on folders without `.obsidian/`, and runs the server child with `--vault`, `--index`, optional `--lan`/`--read-only`, `--port`, `--no-open`, `VAULTLITE_HEADLESS=1`.
-- **CLI:** `run_cli()` serves until interrupted. Default bind is `127.0.0.1`; `--lan` binds `0.0.0.0`, prints a warning and LAN URL. `--read-only` embeds `"readOnly":true` and returns `403 Vault is read-only` for note/file mutations. Listener sets `TCP_NODELAY`.
-- **Android:** `MainActivity` hosts the WebView and JS bridge, starts `VaultLiteServerService` (foreground notification with Stop action), and mirrors non-local SAF trees under app-private storage; **Sync SAF** writes the mirror back.
+- **Desktop launcher:** `run_gui()` remembers recent vaults/homepages in `launcher.conf`, warns on folders without `.obsidian/`, and runs the server child with `--vault`, `--index`, optional `--lan`/`--read-only`/`--allow-remote-write`/`--https`, `--port`, `--no-open`, `VAULTLITE_HEADLESS=1`.
+- **CLI:** `run_cli()` serves until interrupted. Default bind is `127.0.0.1`; `--lan` binds `0.0.0.0`, prints a warning and LAN URL. `--read-only` embeds `"readOnly":true` and returns `403 Vault is read-only` for note/file mutations. `--allow-remote-write` lets LAN clients use note/file APIs with the page token; `--https` serves self-signed TLS. Listener sets `TCP_NODELAY`.
+- **Android:** `MainActivity` hosts the WebView and JS bridge, starts `VaultLiteServerService` (foreground notification with Start/Stop actions, QR dialog on LAN start), and mirrors non-local SAF trees under app-private storage; **Sync SAF** writes the mirror back.
 
 ## HTTP surface
 
@@ -40,9 +40,9 @@ VaultLite is a single Rust binary: a native launcher and local HTTP server for a
 | `/canvas-data/<path>` | Raw canvas JSON. |
 | `/graph-data` | Cached graph JSON (`202` while indexing). |
 | `/local-graph/<path>?depth=1..3` | Local graph JSON, depth clamped, max 80 neighbors. |
-| `/search?q=...` | JSON search (`202` while indexing): `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:`, `task-done:`, quotes, `-`, `OR`/`|`, parentheses, `*`/`?`, case modes; returns highlight `terms`. |
+| `/search?q=...` | JSON search (`202` while indexing): `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:`, `task-done:`, scoped `line:`/`block:`/`section:`, `/regex/`, quotes, `-`, `OR`/`|`, parentheses, `*`/`?`, case modes; returns highlight `terms`. |
 | `/tags-data` | JSON tag counts. |
-| `/network-info` | JSON `{localUrl,lanUrl,readOnly}`. |
+| `/network-info` | JSON `{localUrl,lanUrl,readOnly,allowRemoteWrite}`. |
 | `/qr.svg` | QR SVG for LAN URL (or local URL). |
 | `/qr` | QR HTML page. |
 | `/revision` | `{revision, ready}` for live refresh. |
@@ -66,7 +66,7 @@ Vault paths pass through `safe_join`: percent-decode, reject absolute/`..`/NUL/s
 
 ### API safety
 
-Every `/api/*` route is POST-only, loopback-only, session-token checked, Origin checked, and Host validated. Read-only blocks `/api/note/*` and `/api/files/*`. File management validates vault-relative paths and rejects `.obsidian`/`.git` (case-insensitively), symlinks, traversal, forbidden names, destination overwrites/symlinks, and serializes with saves via `save_lock`; mirror/path operations rebuild directory-aware snapshots. Archive jobs use private `0600` temp files and cooperative cancel/expiry cleanup. QR SVG paths are static.
+Every `/api/*` route is POST-only, session-token checked, Origin/Host checked, and loopback-only except `/api/note/*` and `/api/files/*` when `--allow-remote-write` is enabled. Read-only blocks note/file mutations. File management validates vault-relative paths and rejects `.obsidian`/`.git` (case-insensitively), symlinks, traversal, forbidden names, destination overwrites/symlinks, and serializes with saves via `save_lock`; mirror/path operations rebuild directory-aware snapshots. Archive filters support extension/folder regexes and selected paths; jobs use private `0600` temp files deleted on download/cancel/error/expiry. QR SVG paths are static.
 
 ## Vault snapshots, caches, search, Bases
 
@@ -80,7 +80,7 @@ Every `/api/*` route is POST-only, loopback-only, session-token checked, Origin 
 
 `render_note`: split frontmatter → `preprocess_obsidian` (comments, highlights, block ids, code-aware) → link/embed rewrite (nonce placeholders; code masked) → Markdown/callout rendering → heading slug ids/TOC → embed substitution. `EmbedScope` bounds depth 8, cycles, and 4 MiB shared bytes; callout recursion is bounded and lazy continuation stops at blank quoted lines/block boundaries.
 
-`app.js` is a single IIFE: storage/theme, sidebars/TOC (listener cleanup on re-run), tree/fuzzy + server search, tags, read-only guards, QR, file-management menu/commands, backlinks, canvas, graph/local graph (AbortController/observer cleanup; DOM text APIs for untrusted text), edit mode, archive, syntax highlighting, shortcut editor, palette, in-page navigation. Trusted server-rendered fragments use `innerHTML` only at explicit server-template sinks.
+`app.js` is a single IIFE: storage/theme/settings modal, hidden-file toggle, sidebars/TOC (listener cleanup on re-run), tree/fuzzy + server search and quick switcher, tags, read-only guards, QR, print, file-management context menu/commands, backlinks, canvas, graph/local graph (AbortController/observer cleanup; DOM text APIs for untrusted text), edit mode, archive, syntax highlighting, shortcut editor, palette, in-page navigation. Trusted server-rendered fragments use `innerHTML` only at explicit server-template sinks.
 
 ## Commands, releases, constraints
 
@@ -93,9 +93,9 @@ Browser tests require a rebuilt debug binary (mtime-checked against all binary s
 | Area | Invariant | Tests |
 | --- | --- | --- |
 | Paths/escaping | Encoding round-trips; safe join confinement; HTML/JSON escaping; raw HTML pass-through policy. | `property_encoded_paths_round_trip_and_safe_join_confines_paths`, `safe_join_rejects_traversal_invalid_paths_and_symlink_escapes`, `property_html_and_json_escaping_round_trip_without_raw_markup`, `json_escapes_html_script_delimiters`, `property_raw_html_pass_through_and_generated_fields_escape`, `property_default_bind_is_loopback_and_api_remote_guard` |
-| Markdown | Path destinations, dotted/spaced targets, embeds/cycles/bounds, heading slugs/blocks, code masking, callouts, frontmatter. | `property_markdown_destinations_and_rewriting_preserve_spaced_paths`, `property_dotted_and_spaced_targets_resolve_case_insensitively`, `property_embed_depth_cycles_budget_and_token_text_are_bounded`, `property_heading_sections_slugs_and_toc_ids_are_consistent`, `property_block_references_and_pdf_fragments_render`, `property_obsidian_preprocess_never_rewrites_code_or_panics`, `property_callouts_and_embeds_keep_following_markdown`, `property_markdown_code_callout_and_task_edge_cases` |
-| Search | Ranking/casefold/snippets/limits; operators, tags, tasks, wildcards, modes, revision cache. | `property_search_ranking_casefold_snippets_and_limits_hold`, `property_search_wildcards_modes_and_cache`, `search_operators_tags_and_tasks_filter_correctly`, `content_search_matches_case_insensitive_unicode_and_snippets` |
+| Markdown | Path destinations, dotted/spaced targets, embeds/cycles/bounds, nested block embeds, heading slugs/blocks, code masking, callouts, frontmatter. | `property_block_embed_includes_nested_bullets_in_place`,  `property_markdown_destinations_and_rewriting_preserve_spaced_paths`, `property_dotted_and_spaced_targets_resolve_case_insensitively`, `property_embed_depth_cycles_budget_and_token_text_are_bounded`, `property_heading_sections_slugs_and_toc_ids_are_consistent`, `property_block_references_and_pdf_fragments_render`, `property_obsidian_preprocess_never_rewrites_code_or_panics`, `property_callouts_and_embeds_keep_following_markdown`, `property_markdown_code_callout_and_task_edge_cases` |
+| Search | Ranking/casefold/snippets/limits; scoped/regex operators, tags, tasks, wildcards, modes, revision cache. | `property_search_ranking_casefold_snippets_and_limits_hold`, `property_search_wildcards_modes_and_cache`, `property_search_line_block_section_and_regex_operators`, `search_operators_tags_and_tasks_filter_correctly`, `content_search_matches_case_insensitive_unicode_and_snippets` |
 | Snapshots/caches | Save refresh equals rebuild; cache invalidation/bounds; dir-aware nav; response sandbox. | `property_snapshot_and_save_refresh_match_full_rebuild`, `property_note_and_frontmatter_caches_invalidate_and_stay_bounded`, `property_nav_empty_folders_and_file_response_sandbox`, `vault_refresh_updates_links_search_and_revision` |
-| Files/API | Ranges/headers; archive filters/cancel/expiry; preferences/writes; shortcuts; API guards; file safety/trash; watch/index validation. | `property_range_parser_and_disposition_headers_are_safe`, `property_archive_filters_and_stored_zip_round_trip`, `property_preferences_ports_backups_and_atomic_writes`, `property_shortcuts_and_template_round_trip`, `property_api_routes_reject_non_post_and_missing_tokens`, `http_routes_serve_search_refresh_and_protect_editing_api`, `property_file_management_rejects_destination_symlinks_and_case_protected`, `property_watch_interval_homepage_validation_and_archive_expiry`, `file_management_safety_and_trash_round_trip`, `file_management_api_create_rename_move_and_conflicts` |
+| Files/API | Ranges/headers; archive folder/regex/target filters and cleanup; remote-write guard; preferences/writes; shortcuts; API guards; file safety/trash; watch/index validation. | `property_range_parser_and_disposition_headers_are_safe`, `property_archive_filters_and_stored_zip_round_trip`, `property_archive_folders_targets_regex_and_cleanup`, `property_remote_write_guard_and_config_flags`, `property_preferences_ports_backups_and_atomic_writes`, `property_shortcuts_and_template_round_trip`, `property_api_routes_reject_non_post_and_missing_tokens`, `http_routes_serve_search_refresh_and_protect_editing_api`, `property_file_management_rejects_destination_symlinks_and_case_protected`, `property_watch_interval_homepage_validation_and_archive_expiry`, `file_management_safety_and_trash_round_trip`, `file_management_api_create_rename_move_and_conflicts` |
 | Hardening | Code/HTML edge cases, host/origin/API checks. | `property_markdown_code_masking_headings_and_fragments_hold`, `property_markdown_extension_links_and_frontmatter_hold`, `property_callouts_ignore_code_and_bound_recursion`, `property_snippets_host_validation_and_archive_cancel_are_safe`, `property_http_host_origin_and_archive_get_routes` |
 | Bases/workflow | Read-only blocks note/file mutations; Bases limits/order/BOM/warnings; file tools; read-only/browser coverage. | `read_only_mode_blocks_vault_mutations_and_reports_config`, `property_bases_recursion_bom_warnings_and_size_caps`, `basis_compare_values_is_a_strict_total_order`, `bases_filters_formulas_views_sorting_and_escaping` |

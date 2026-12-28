@@ -234,42 +234,97 @@
     'tokyo-night': { light: ['#e1e2e7', '#d5d6db', '#343b58', '#697098', '#c4c8da', '#34548a', '#d5d6db', '#c8cbe0', '#34548a', '#9854a6', '#777f9b', '#34548a', '#34548a', '#485eaf', '#5a6da8', '#4c7899', '#6b6fa5', '#777f9b'], dark: ['#1a1b26', '#24283b', '#c0caf5', '#9aa5ce', '#3b4261', '#7aa2f7', '#24283b', '#292e42', '#e0af68', '#bb9af7', '#7982a9', '#7dcfff', '#7aa2f7', '#bb9af7', '#7dcfff', '#9ece6a', '#e0af68', '#c0caf5'] },
     'rose-pine': { light: ['#faf4ed', '#f2e9e1', '#575279', '#797593', '#dfdad9', '#907aa9', '#f2e9e1', '#f2e9e1', '#286983', '#d7827e', '#9893a5', '#56949f', '#907aa9', '#286983', '#ea9d34', '#56949f', '#d7827e', '#797593'], dark: ['#191724', '#1f1d2e', '#e0def4', '#908caa', '#403d52', '#c4a7e7', '#26233a', '#26233a', '#f6c177', '#ebbcba', '#6e6a86', '#c4a7e7', '#c4a7e7', '#9ccfd8', '#f6c177', '#ebbcba', '#31748f', '#e0def4'] }
   };
-  const paletteMenu = document.getElementById('palette-menu');
-  const paletteToggle = document.getElementById('palette-toggle');
-  const themeButton = document.getElementById('theme-toggle');
-  const themeIcon = document.getElementById('theme-icon');
+  const settingsDialog = document.getElementById('settings-dialog');
+  const settingsToggle = document.getElementById('settings-toggle');
+  const settingsClose = document.getElementById('settings-close');
+  const settingsDone = document.getElementById('settings-done');
+  const settingsShortcuts = document.getElementById('settings-shortcuts');
+  const settingsShowHidden = document.getElementById('settings-show-hidden');
+  const settingsPaletteSelect = document.getElementById('settings-palette');
+  const settingsThemeInputs = () => Array.from(document.querySelectorAll('input[name="settings-theme"]'));
+  let settingsPreviousFocus = null;
+  let showHidden = store.get('show-hidden') === '1';
+  const syncShowHiddenControls = () => {
+    body.classList.toggle('show-hidden', showHidden);
+    if (settingsShowHidden) settingsShowHidden.checked = showHidden;
+  };
+  const applyShowHidden = value => {
+    showHidden = !!value;
+    store.set('show-hidden', showHidden ? '1' : '0');
+    syncShowHiddenControls();
+    document.dispatchEvent(new CustomEvent('vaultlite-show-hidden'));
+  };
+  syncShowHiddenControls();
+
   const activePalette = () => store.get('palette') || 'default';
   const applyPalette = name => {
-    const palette = palettes[name] || palettes.default;
+    const chosen = palettes[name] ? name : 'default';
+    const palette = palettes[chosen];
     const values = palette[root.dataset.theme === 'dark' ? 'dark' : 'light'];
     values.forEach((value, index) => root.style.setProperty('--' + paletteVars[index], value));
-    store.set('palette', palettes[name] ? name : 'default');
-    paletteMenu.querySelectorAll('[data-palette]').forEach(button => {
-      button.setAttribute('aria-pressed', String(button.dataset.palette === name));
+    store.set('palette', chosen);
+    if (settingsPaletteSelect) settingsPaletteSelect.value = chosen;
+    document.querySelectorAll('[data-palette]').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.palette === chosen));
     });
   };
+  const syncThemeControls = () => {
+    const theme = root.dataset.theme === 'dark' ? 'dark' : 'light';
+    settingsThemeInputs().forEach(input => { input.checked = input.value === theme; });
+  };
   const setTheme = theme => {
-    root.dataset.theme = theme;
-    store.set('theme', theme);
-    const dark = theme === 'dark';
-    if (themeIcon) themeIcon.setAttribute('href', dark ? '#i-sun' : '#i-moon');
-    themeButton.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
-    themeButton.setAttribute('aria-label', themeButton.title);
+    const chosen = theme === 'light' ? 'light' : 'dark';
+    root.dataset.theme = chosen;
+    store.set('theme', chosen);
+    syncThemeControls();
     applyPalette(activePalette());
   };
   setTheme(root.dataset.theme === 'dark' ? 'dark' : 'light');
 
-  const setPaletteMenu = open => {
-    paletteMenu.hidden = !open;
-    paletteToggle.setAttribute('aria-expanded', String(open));
+  const openSettings = (focusPalette = false) => {
+    if (!settingsDialog) return;
+    const commandPaletteElement = document.getElementById('command-palette');
+    if (commandPaletteElement && !commandPaletteElement.hidden) {
+      commandPaletteElement.hidden = true;
+      body.classList.remove('command-open');
+    }
+    const archiveDialog = document.getElementById('archive-dialog');
+    if (archiveDialog && !archiveDialog.hidden) {
+      // Archive dialog close logic is installed later in the script.
+      const archiveCancel = document.getElementById('archive-cancel');
+      if (archiveCancel) archiveCancel.click();
+    }
+    settingsPreviousFocus = document.activeElement;
+    syncThemeControls();
+    if (settingsShowHidden) settingsShowHidden.checked = showHidden;
+    if (settingsPaletteSelect) settingsPaletteSelect.value = activePalette();
+    settingsDialog.hidden = false;
+    body.classList.add('settings-open');
+    if (focusPalette && settingsPaletteSelect) settingsPaletteSelect.focus();
+    else if (settingsClose) settingsClose.focus();
   };
-  paletteToggle.setAttribute('aria-expanded', 'false');
-  paletteMenu.querySelectorAll('[data-palette]').forEach(button => button.addEventListener('click', () => {
-    applyPalette(button.dataset.palette);
-    setPaletteMenu(false);
+  const closeSettings = () => {
+    if (!settingsDialog || settingsDialog.hidden) return;
+    settingsDialog.hidden = true;
+    body.classList.remove('settings-open');
+    if (settingsPreviousFocus && settingsPreviousFocus.isConnected) settingsPreviousFocus.focus();
+    settingsPreviousFocus = null;
+  };
+  if (settingsClose) settingsClose.addEventListener('click', closeSettings);
+  if (settingsDone) settingsDone.addEventListener('click', closeSettings);
+  if (settingsDialog) {
+    settingsDialog.addEventListener('mousedown', event => {
+      if (event.target === settingsDialog) closeSettings();
+    });
+  }
+  settingsThemeInputs().forEach(input => input.addEventListener('change', () => {
+    if (input.checked) setTheme(input.value);
   }));
-  document.addEventListener('click', event => {
-    if (!paletteMenu.hidden && !paletteMenu.contains(event.target) && !paletteToggle.contains(event.target)) setPaletteMenu(false);
+  if (settingsPaletteSelect) settingsPaletteSelect.addEventListener('change', () => {
+    applyPalette(settingsPaletteSelect.value);
+  });
+  if (settingsShowHidden) settingsShowHidden.addEventListener('change', () => {
+    applyShowHidden(settingsShowHidden.checked);
   });
 
   /* Sidebars --------------------------------------------------------------- */
@@ -521,8 +576,18 @@
     }
     return query ? -Infinity : 0;
   };
+  const isServerSearchQuery = value => {
+    const query = String(value || '');
+    if (/(^|\s)(?:file|path|tag|content|task|task-todo|task-done|line|block|section|match-case|ignore-case):/i.test(query)) return true;
+    if (/(^|\s)(?:AND|OR)(?=\s|$)/.test(query)) return true;
+    if (/(^|\s)\|(?=\s|$)/.test(query)) return true;
+    if (/(^|\s)-[^\s(]/.test(query)) return true;
+    if (/(^|\s)\/[^\n]+\/[a-z]*(\s|$)/i.test(query)) return true;
+    return false;
+  };
   const applySearch = () => {
-    const query = search.value.trim();
+    const rawQuery = search.value.trim();
+    const query = isServerSearchQuery(rawQuery) ? '' : rawQuery;
     const tokens = normalizeSearchTokens(query);
     if (!query) {
       if (foldersBeforeSearch) {
@@ -654,6 +719,41 @@
     contentSearchTimer = window.setTimeout(() => runContentSearch(query), 110);
   };
 
+  const searchRow = document.getElementById('vault-search-row');
+  const searchToggle = document.getElementById('vault-search-toggle');
+  let searchVisible = store.get('search-hidden') !== '1';
+  const syncSearchVisibility = () => {
+    if (searchRow) searchRow.hidden = !searchVisible;
+    if (searchToggle) {
+      searchToggle.setAttribute('aria-pressed', String(searchVisible));
+      searchToggle.title = searchVisible ? 'Hide vault text search' : 'Show vault text search';
+      searchToggle.setAttribute('aria-label', searchToggle.title);
+    }
+    if (!searchVisible && contentSearchPanel) {
+      contentSearchPanel.hidden = true;
+    }
+  };
+  const setSearchVisible = (visible, persist = true, focus = false) => {
+    searchVisible = !!visible;
+    if (persist) store.set('search-hidden', searchVisible ? '0' : '1');
+    if (!searchVisible) {
+      search.value = '';
+      applySearch();
+      clearContentSearch();
+    }
+    syncSearchVisibility();
+    if (searchVisible && focus) {
+      window.requestAnimationFrame(() => {
+        search.focus();
+        search.select();
+      });
+    }
+  };
+  if (searchToggle) searchToggle.addEventListener('click', () => {
+    setSearchVisible(!searchVisible, true, !searchVisible);
+  });
+  setSearchVisible(searchVisible, false, false);
+
   const setupTree = () => {
     folders = Array.from(tree.querySelectorAll('details.folder'));
     foldersBeforeSearch = null;
@@ -728,6 +828,18 @@
       loadTags();
     } catch (_) { /* keep the current tree */ }
   };
+  const enhanceTables = rootNode => {
+    if (!rootNode) return;
+    rootNode.querySelectorAll('article table').forEach(table => {
+      if (table.dataset.enhanced === 'true') return;
+      table.dataset.enhanced = 'true';
+      let columns = 0;
+      for (const row of Array.from(table.rows)) {
+        columns = Math.max(columns, row.cells.length);
+      }
+      table.classList.toggle('wide-table', columns > 2);
+    });
+  };
   const decorateTags = rootNode => {
     if (!rootNode) return;
     const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT, {
@@ -796,6 +908,7 @@
     }
   });
   const openSearch = () => {
+    setSearchVisible(true, true, false);
     leftSidebar.set(false);
     window.requestAnimationFrame(() => {
       search.focus();
@@ -3167,6 +3280,7 @@
       if (editModeActive) leaveNoteEdit(false);
       content.innerHTML = await response.text();
       decorateTags(content);
+      enhanceTables(content);
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
       currentLocation = location.pathname + location.search + location.hash;
@@ -3221,6 +3335,16 @@
   });
   tree.addEventListener('click', event => {
     if (mobileQuery.matches && event.target.closest && event.target.closest('a.file')) leftSidebar.set(true);
+  });
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const image = event.target.closest && event.target.closest('article img');
+    if (!image) return;
+    if (image.closest('a[href]')) return;
+    const src = image.getAttribute('src') || '';
+    if (!src.startsWith('/asset/')) return;
+    event.preventDefault();
+    navigateNote('/image/' + src.slice('/asset/'.length), true);
   });
   window.addEventListener('popstate', () => {
     if (editSaving()) {
@@ -3300,7 +3424,7 @@
     revisionTimer = window.setTimeout(pollRevision, 1500);
   };
 
-  /* Archive and download vault --------------------------------------------- */
+  /* Archive/Compress ------------------------------------------------------- */
 
   const archiveDialog = document.getElementById('archive-dialog');
   const archiveElements = {
@@ -3308,6 +3432,9 @@
     custom: document.getElementById('archive-custom-options'),
     include: document.getElementById('archive-include'),
     exclude: document.getElementById('archive-exclude'),
+    includeFolders: document.getElementById('archive-include-folders'),
+    excludeFolders: document.getElementById('archive-exclude-folders'),
+    target: document.getElementById('archive-target'),
     progress: document.getElementById('archive-progress'),
     stage: document.getElementById('archive-stage'),
     progressbar: document.getElementById('archive-progressbar'),
@@ -3320,6 +3447,7 @@
   let archivePollTimer = 0;
   let archiveBusy = false;
   let activeArchiveJob = null;
+  let archiveTarget = null;
 
   const archiveModes = () => Array.from(document.querySelectorAll('input[name="archive-mode"]'));
   const archiveModeValue = () => {
@@ -3358,6 +3486,8 @@
     archiveElements.start.disabled = !enabled;
     if (archiveElements.include) archiveElements.include.disabled = !enabled;
     if (archiveElements.exclude) archiveElements.exclude.disabled = !enabled;
+    if (archiveElements.includeFolders) archiveElements.includeFolders.disabled = !enabled;
+    if (archiveElements.excludeFolders) archiveElements.excludeFolders.disabled = !enabled;
     archiveModes().forEach(input => { input.disabled = !enabled; });
   };
   const archiveRequest = (path, payload) => fetch(path, {
@@ -3551,8 +3681,11 @@
     const payload = {
       mode: archiveModeValue(),
       include: archiveElements.include ? archiveElements.include.value : '',
-      exclude: archiveElements.exclude ? archiveElements.exclude.value : ''
+      exclude: archiveElements.exclude ? archiveElements.exclude.value : '',
+      includeFolders: archiveElements.includeFolders ? archiveElements.includeFolders.value : '',
+      excludeFolders: archiveElements.excludeFolders ? archiveElements.excludeFolders.value : ''
     };
+    if (archiveTarget) payload.path = archiveTarget;
     try {
       const response = await archiveRequest('/api/archive', payload);
       if (!response.ok) throw new Error(await archiveErrorMessage(response));
@@ -3574,7 +3707,7 @@
     if (archiveElements.dialog) archiveElements.dialog.hidden = true;
     body.classList.remove('archive-open');
   };
-  const openArchiveDialog = () => {
+  const openArchiveDialog = (options = {}) => {
     if (!archiveElements.dialog) return;
     if (palette.isOpen()) palette.close();
     stopArchivePolling();
@@ -3583,6 +3716,15 @@
     cancelArchiveJob(oldJob);
     archiveRunId++;
     archiveBusy = false;
+    archiveTarget = typeof options.target === 'string' && options.target ? options.target : null;
+    if (archiveElements.target) {
+      archiveElements.target.hidden = !archiveTarget;
+      archiveElements.target.textContent = archiveTarget ? 'Selected path: ' + archiveTarget : '';
+    }
+    if (archiveTarget && options.mode) {
+      const targetMode = archiveModes().find(input => input.value === options.mode);
+      if (targetMode) targetMode.checked = true;
+    }
     archiveElements.progress.hidden = true;
     archiveElements.progress.dataset.state = 'running';
     archiveElements.start.disabled = false;
@@ -3593,6 +3735,10 @@
     archiveElements.dialog.hidden = false;
     body.classList.add('archive-open');
     window.requestAnimationFrame(() => {
+      if (options.autoStart) {
+        startArchive();
+        return;
+      }
       const checked = archiveModes().find(input => input.checked);
       if (checked) checked.focus();
     });
@@ -4017,6 +4163,7 @@
       if (shortcutsElements.cancel) shortcutsElements.cancel.disabled = false;
     }
   };
+  if (settingsShortcuts) settingsShortcuts.addEventListener('click', () => openShortcutsDialog());
   if (shortcutsElements.dialog) {
     shortcutsElements.dialog.addEventListener('mousedown', event => {
       if (event.target === shortcutsElements.dialog) closeShortcutsDialog();
@@ -4201,8 +4348,32 @@
     document.body.append(treeMenu);
   }
   const hideTreeMenu = () => { treeMenu.hidden = true; };
+  const downloadPath = path => {
+    if (!path) return;
+    const link = document.createElement('a');
+    link.href = '/download/' + serverUrlPath(path);
+    link.download = '';
+    link.style.display = 'none';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    showToast('Download started.');
+  };
+  const archiveTreePath = path => {
+    openArchiveDialog({ target: path, mode: 'whole', autoStart: true });
+  };
+  const printNote = () => {
+    if (!currentNotePath()) {
+      showToast('Open a Markdown note before printing.', true);
+      return;
+    }
+    if (editModeActive) {
+      showToast('Stop editing before printing the rendered note.', true);
+      return;
+    }
+    window.print();
+  };
   const showTreeMenu = (x, y, path, kind) => {
-    if (readOnly) return;
     treeMenu.replaceChildren();
     const addItem = (label, action, danger = false) => {
       const button = document.createElement('button');
@@ -4217,18 +4388,25 @@
       });
       treeMenu.append(button);
     };
-    addItem('Rename…', () => renameEntry(path, path.split('/').pop()));
-    addItem('Move…', () => moveEntry(path));
-    addItem('Delete to trash…', () => deleteEntry(path), true);
+    if (kind === 'file') addItem('Download', () => downloadPath(path));
+    addItem('Archive and download', () => archiveTreePath(path));
+    if (!readOnly && kind === 'file') {
+      addItem('Rename…', () => renameEntry(path, path.split('/').pop()));
+      addItem('Move…', () => moveEntry(path));
+      addItem('Delete to trash…', () => deleteEntry(path), true);
+    } else if (!readOnly && kind === 'folder') {
+      addItem('Rename…', () => renameEntry(path, path.split('/').pop()));
+      addItem('Move…', () => moveEntry(path));
+      addItem('Delete to trash…', () => deleteEntry(path), true);
+    }
     treeMenu.hidden = false;
-    const width = 170;
-    const height = 110;
+    const width = Math.max(190, treeMenu.offsetWidth || 190);
+    const height = Math.max(40, treeMenu.offsetHeight || 150);
     treeMenu.style.left = Math.min(x, Math.max(4, window.innerWidth - width - 4)) + 'px';
     treeMenu.style.top = Math.min(y, Math.max(4, window.innerHeight - height - 4)) + 'px';
     treeMenu.dataset.kind = kind;
   };
   tree.addEventListener('contextmenu', event => {
-    if (readOnly) return;
     const file = event.target.closest && event.target.closest('a.file');
     const folder = event.target.closest && event.target.closest('details.folder > summary')?.parentElement;
     const entry = file || folder;
@@ -4255,11 +4433,321 @@
     openSearch();
   });
 
+  /* Quick switcher and text search popup ---------------------------------- */
+
+  const quickSwitcherElement = document.getElementById('quick-switcher');
+  const quickSwitcherInput = document.getElementById('quick-switcher-input');
+  const quickSwitcherList = document.getElementById('quick-switcher-list');
+  const quickSwitcherTabs = Array.from(document.querySelectorAll('.quick-switcher-tab'));
+  const quickSwitcherDialog = quickSwitcherElement ? quickSwitcherElement.querySelector('.quick-switcher-dialog') : null;
+  const quickSwitcher = {
+    element: quickSwitcherElement,
+    input: quickSwitcherInput,
+    list: quickSwitcherList,
+    mode: 'files',
+    archivePicker: false,
+    onSelect: null,
+    previousFocus: null,
+    items: [],
+    index: 0,
+    searchToken: 0,
+    timer: 0,
+    isOpen() { return !!this.element && !this.element.hidden; },
+    open(options = {}) {
+      if (!this.element) return;
+      if (palette.isOpen()) palette.close();
+      const settingsDialogElement = document.getElementById('settings-dialog');
+      if (settingsDialogElement && !settingsDialogElement.hidden) closeSettings();
+      const archiveDialogElement = document.getElementById('archive-dialog');
+      if (archiveDialogElement && !archiveDialogElement.hidden) closeArchiveDialog();
+      this.mode = options.mode === 'search' ? 'search' : 'files';
+      this.archivePicker = !!options.archivePicker;
+      this.onSelect = typeof options.onSelect === 'function' ? options.onSelect : null;
+      this.previousFocus = document.activeElement;
+      this.items = [];
+      this.index = 0;
+      this.input.value = '';
+      if (quickSwitcherDialog) quickSwitcherDialog.classList.toggle('is-picker', this.archivePicker);
+      if (this.archivePicker) {
+        this.mode = 'files';
+        this.input.placeholder = 'Choose a file or folder to archive…';
+      } else if (this.mode === 'search') {
+        this.input.placeholder = 'Search vault text (operators and /regex/ supported)…';
+      } else {
+        this.input.placeholder = 'Type a file name or path…';
+      }
+      this.syncTabs();
+      this.element.hidden = false;
+      body.classList.add('quick-switcher-open');
+      this.update();
+      window.requestAnimationFrame(() => {
+        this.input.focus();
+        this.input.select();
+      });
+    },
+    close() {
+      if (!this.element || this.element.hidden) return;
+      window.clearTimeout(this.timer);
+      this.timer = 0;
+      this.searchToken++;
+      this.element.hidden = true;
+      body.classList.remove('quick-switcher-open');
+      this.items = [];
+      this.index = 0;
+      if (this.list) this.list.replaceChildren();
+      this.input.blur();
+      const focusTarget = this.previousFocus;
+      this.previousFocus = null;
+      if (focusTarget && focusTarget.isConnected) focusTarget.focus();
+    },
+    syncTabs() {
+      quickSwitcherTabs.forEach(tab => {
+        const active = tab.dataset.switcherMode === this.mode;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+      });
+    },
+    setMode(mode) {
+      if (this.archivePicker || mode === this.mode) return;
+      this.mode = mode === 'search' ? 'search' : 'files';
+      this.input.value = '';
+      this.input.placeholder = this.mode === 'search'
+        ? 'Search vault text (operators and /regex/ supported)…'
+        : 'Type a file name or path…';
+      this.syncTabs();
+      this.items = [];
+      this.index = 0;
+      this.update();
+      this.input.focus();
+    },
+    entries() {
+      const entries = [];
+      tree.querySelectorAll('a.file').forEach(node => {
+        const path = node.dataset.relativePath || '';
+        if (!path) return;
+        if (!showHidden && path.split('/').some(part => part.startsWith('.'))) return;
+        const label = node.querySelector('.entry-label')?.textContent || path.split('/').pop() || path;
+        entries.push({ kind: 'file', path, label, href: node.getAttribute('href') || '#' });
+      });
+      if (this.archivePicker) {
+        tree.querySelectorAll('details.folder').forEach(folder => {
+          const path = folder.dataset.relativePath || '';
+          if (!path) return;
+          if (!showHidden && path.split('/').some(part => part.startsWith('.'))) return;
+          const label = folder.querySelector(':scope > summary .entry-label')?.textContent || path.split('/').pop() || path;
+          entries.push({ kind: 'folder', path, label, href: null });
+        });
+      }
+      return entries;
+    },
+    renderFiles(query) {
+      const tokens = normalizeSearchTokens(query);
+      const scored = [];
+      for (const entry of this.entries()) {
+        const label = normalizeSearchText(entry.label);
+        const path = normalizeSearchText(entry.path);
+        const score = tokens.length
+          ? fuzzyScoreTokens(tokens, label, path, searchWords(label), searchWords(path))
+          : 0;
+        if (score === -Infinity) continue;
+        scored.push({ ...entry, score });
+      }
+      scored.sort((left, right) => {
+        if (tokens.length) {
+          const difference = right.score - left.score;
+          if (difference) return difference;
+        }
+        return left.path.localeCompare(right.path);
+      });
+      this.items = scored.slice(0, 200);
+      this.index = 0;
+      this.renderList();
+    },
+    renderSearchResults(query, data) {
+      const results = Array.isArray(data.results) ? data.results : [];
+      this.items = results.map(result => ({
+        kind: 'search',
+        title: String(result.title || result.path || ''),
+        path: String(result.path || ''),
+        route: typeof result.route === 'string' ? result.route : '/',
+        snippet: String(result.snippet || ''),
+      }));
+      const terms = Array.isArray(data.terms)
+        ? data.terms.map(String).filter(Boolean)
+        : normalizeSearchTokens(query);
+      this.index = 0;
+      this.renderList(terms);
+    },
+    renderList(highlightTokens = []) {
+      if (!this.list) return;
+      this.list.replaceChildren();
+      if (this.mode === 'search' && !this.input.value.trim()) {
+        const empty = document.createElement('div');
+        empty.className = 'command-empty';
+        empty.textContent = 'Type to search note contents, e.g. line:(foo bar), tag:#project, or /regex/';
+        this.list.append(empty);
+        return;
+      }
+      if (!this.items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'command-empty';
+        empty.textContent = this.mode === 'search' ? 'No note content matches' : 'No matching files';
+        this.list.append(empty);
+        return;
+      }
+      this.items.forEach((item, index) => {
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.className = 'command-option quick-switcher-option';
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', String(index === this.index));
+        if (item.kind === 'search') {
+          const info = document.createElement('span');
+          info.className = 'quick-switcher-info';
+          const title = document.createElement('span');
+          title.className = 'search-result-title';
+          appendHighlighted(title, item.title, highlightTokens);
+          const path = document.createElement('span');
+          path.className = 'search-result-path';
+          path.textContent = item.path;
+          const snippet = document.createElement('span');
+          snippet.className = 'search-result-snippet';
+          appendHighlighted(snippet, item.snippet, highlightTokens);
+          info.append(title, path, snippet);
+          option.append(info);
+        } else {
+          const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          icon.setAttribute('class', 'icon quick-switcher-icon');
+          icon.setAttribute('aria-hidden', 'true');
+          const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+          use.setAttribute('href', item.kind === 'folder' ? '#i-folder' : '#i-file-text');
+          icon.append(use);
+          const info = document.createElement('span');
+          info.className = 'quick-switcher-info';
+          const title = document.createElement('span');
+          title.className = 'quick-switcher-title';
+          title.textContent = item.label;
+          const path = document.createElement('span');
+          path.className = 'quick-switcher-path';
+          path.textContent = item.path;
+          info.append(title, path);
+          option.append(icon, info);
+        }
+        option.addEventListener('click', () => this.choose(index));
+        this.list.append(option);
+      });
+    },
+    update() {
+      window.clearTimeout(this.timer);
+      this.timer = 0;
+      if (this.mode === 'search') {
+        const query = this.input.value.trim();
+        this.searchToken++;
+        if (!query) {
+          this.items = [];
+          this.index = 0;
+          this.renderList();
+          return;
+        }
+        const token = this.searchToken;
+        this.items = [];
+        this.index = 0;
+        const loading = document.createElement('div');
+        loading.className = 'command-empty';
+        loading.textContent = 'Searching…';
+        this.list.replaceChildren(loading);
+        this.timer = window.setTimeout(() => this.runSearch(query, token), 100);
+        return;
+      }
+      this.renderFiles(this.input.value.trim());
+    },
+    async runSearch(query, token, attempt = 0) {
+      try {
+        const response = await fetch('/search?q=' + encodeURIComponent(query), { cache: 'no-store' });
+        if (token !== this.searchToken || !this.isOpen() || this.input.value.trim() !== query) return;
+        if (response.status === 202) {
+          if (attempt < 300) {
+            this.timer = window.setTimeout(() => this.runSearch(query, token, attempt + 1), 200);
+            return;
+          }
+          this.renderSearchResults(query, { results: [] });
+          return;
+        }
+        if (!response.ok) {
+          this.renderSearchResults(query, { results: [] });
+          return;
+        }
+        const data = await response.json();
+        if (token !== this.searchToken || !this.isOpen() || this.input.value.trim() !== query) return;
+        this.renderSearchResults(query, data);
+      } catch (_) {
+        if (token === this.searchToken && this.isOpen()) this.renderSearchResults(query, { results: [] });
+      }
+    },
+    move(delta) {
+      if (!this.items.length) return;
+      this.index = clamp(this.index + delta, 0, this.items.length - 1);
+      this.list.querySelectorAll('.quick-switcher-option').forEach((option, optionIndex) => {
+        option.setAttribute('aria-selected', String(optionIndex === this.index));
+      });
+      const selected = this.list.querySelector('.quick-switcher-option[aria-selected="true"]');
+      if (selected) selected.scrollIntoView({ block: 'nearest' });
+    },
+    choose(index = this.index) {
+      const item = this.items[index];
+      if (!item) return;
+      if (this.archivePicker) {
+        const choose = this.onSelect;
+        this.close();
+        if (choose) choose(item);
+        return;
+      }
+      this.close();
+      if (item.kind === 'search') navigateNote(item.route, true);
+      else if (item.kind === 'file' && item.href) navigateNote(item.href, true);
+    },
+  };
+  const openQuickSwitcher = options => quickSwitcher.open(options || {});
+  const openArchiveSelected = () => openQuickSwitcher({
+    archivePicker: true,
+    onSelect: entry => openArchiveDialog({ target: entry.path, mode: 'whole', autoStart: true }),
+  });
+  quickSwitcherTabs.forEach(tab => tab.addEventListener('click', () => quickSwitcher.setMode(tab.dataset.switcherMode)));
+  if (quickSwitcherInput) {
+    quickSwitcherInput.addEventListener('input', () => quickSwitcher.update());
+    quickSwitcherInput.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        quickSwitcher.move(1);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        quickSwitcher.move(-1);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        quickSwitcher.choose();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        quickSwitcher.close();
+      }
+    });
+  }
+  if (quickSwitcherElement) {
+    quickSwitcherElement.addEventListener('mousedown', event => {
+      if (event.target === quickSwitcherElement) quickSwitcher.close();
+    });
+  }
+  document.addEventListener('vaultlite-show-hidden', () => {
+    if (quickSwitcher.isOpen() && quickSwitcher.mode === 'files') quickSwitcher.update();
+  });
+
   /* Commands and keyboard shortcuts ---------------------------------------- */
 
   const commands = [
     { id: 'open-command-palette', title: 'Open command palette', keywords: 'commands shortcuts', run: () => palette.open() },
-    { id: 'open-search', title: 'Search files', keywords: 'find quick open vault', run: openSearch },
+    { id: 'open-quick-switcher', title: 'Open quick switcher', keywords: 'files find jump go open quick', run: () => openQuickSwitcher() },
+    { id: 'open-search', title: 'Search files and note text', keywords: 'find search vault content operators regex', run: openSearch },
+    { id: 'open-text-search', title: 'Search vault text in quick-switcher view', keywords: 'find search content operators regex popup', run: () => openQuickSwitcher({ mode: 'search' }) },
     { id: 'toggle-left-sidebar', title: 'Toggle left sidebar', keywords: 'navigator files tree', run: () => leftSidebar.toggle() },
     { id: 'toggle-right-sidebar', title: 'Toggle right sidebar', keywords: 'table of contents toc outline', run: () => rightSidebar.toggle() },
     { id: 'toggle-toc-level-one', title: 'Collapse all headings to level 1', keywords: 'table of contents toc outline collapse expand headings', run: () => setTocLevelOne(!tocLevelOne) },
@@ -4272,13 +4760,16 @@
     { id: 'toggle-left-wrap', title: 'Toggle file name wrapping', keywords: 'navigator tree', run: () => setWrap('left', !getWrap('left')) },
     { id: 'toggle-right-wrap', title: 'Toggle table of contents wrapping', keywords: 'toc outline', run: () => setWrap('right', !getWrap('right')) },
     { id: 'toggle-justify', title: 'Toggle justified text', keywords: 'justify alignment text layout paragraph', run: () => setJustify(!justifyText) },
-    { id: 'choose-palette', title: 'Choose color palette', keywords: 'theme colors appearance', run: () => setPaletteMenu(paletteMenu.hidden) },
+    { id: 'open-settings', title: 'Open settings', keywords: 'settings preferences theme hidden shortcuts', run: () => openSettings() },
+    { id: 'choose-palette', title: 'Choose color palette', keywords: 'theme colors appearance', run: () => openSettings(true) },
     { id: 'go-home', title: 'Go to vault home', keywords: 'start index home', run: () => { if (location.pathname !== '/') location.assign('/'); } },
     { id: 'open-graph', title: 'Open graph view', keywords: 'links connections network notes graph', run: openGraph },
     { id: 'toggle-local-graph', title: 'Toggle local graph', keywords: 'sidebar neighborhood connections links graph', run: toggleLocalGraph },
     { id: 'toggle-edit-mode', title: 'Toggle edit mode', keywords: 'edit write modify save markdown text note', run: toggleEditMode },
     { id: 'copy-note', title: 'Copy note', keywords: 'clipboard markdown source current', run: copyNote },
-    { id: 'archive-vault', title: 'Archive and download vault', keywords: 'backup export zip download archive notes media vault', run: openArchiveDialog },
+    { id: 'print-note', title: 'Print note', keywords: 'print paper pdf current note', run: printNote },
+    { id: 'archive-vault', title: 'Archive/Compress', keywords: 'backup export zip compress download archive notes media vault', run: openArchiveDialog },
+    { id: 'archive-selected', title: 'Archive/Compress selected file or folder…', keywords: 'backup export zip compress selected folder file picker', run: openArchiveSelected },
     { id: 'download-current', title: 'Download current note or file', keywords: 'save download export file note current', run: downloadCurrentFile },
     { id: 'edit-shortcuts', title: 'Edit keyboard shortcuts', keywords: 'shortcuts keybindings keys bindings commands edit settings', run: openShortcutsDialog },
     { id: 'open-in-obsidian', title: 'Open note in Obsidian', keywords: 'vault uri app external edit', run: openInObsidian },
@@ -4533,6 +5024,20 @@
       }
       return;
     }
+    if (quickSwitcher.isOpen()) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        quickSwitcher.close();
+      }
+      return;
+    }
+    if (settingsDialog && !settingsDialog.hidden) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeSettings();
+      }
+      return;
+    }
     if (palette.isOpen()) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -4550,10 +5055,6 @@
         event.preventDefault();
         closeQrDialog();
       }
-      return;
-    }
-    if (event.key === 'Escape' && !paletteMenu.hidden) {
-      setPaletteMenu(false);
       return;
     }
     if (event.key === 'Escape' && treeMenu && !treeMenu.hidden) {
@@ -4619,6 +5120,7 @@
   }
   syncActiveFile();
   decorateTags(content);
+  enhanceTables(content);
   setupCanvas();
   setupGraph();
   setupLocalGraph();
@@ -4630,4 +5132,17 @@
   syncRevisionFromServer().finally(() => {
     if (!revisionTimer) revisionTimer = window.setTimeout(pollRevision, 1500);
   });
+  const maybeShowStartupQr = async () => {
+    try {
+      const shown = window.sessionStorage.getItem('vaultlite-startup-qr-shown');
+      if (shown === '1') return;
+      const response = await fetch('/network-info', { cache: 'no-store' });
+      if (!response.ok) return;
+      const info = await response.json();
+      if (!info.lanUrl) return;
+      window.sessionStorage.setItem('vaultlite-startup-qr-shown', '1');
+      await showQrDialog();
+    } catch (_) { /* session storage or network info unavailable */ }
+  };
+  maybeShowStartupQr();
 })();

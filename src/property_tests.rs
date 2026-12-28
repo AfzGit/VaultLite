@@ -2831,3 +2831,263 @@ fn property_default_bind_is_loopback_and_api_remote_guard() {
     assert!(!"192.168.1.5".parse::<IpAddr>().unwrap().is_loopback());
     assert!("::1".parse::<IpAddr>().unwrap().is_loopback());
 }
+
+#[test]
+fn property_search_line_block_section_and_regex_operators() {
+    let root = temp_vault("search-scopes");
+    create_file(&root, "Line.md", b"alpha beta together\n");
+    create_file(&root, "DifferentLines.md", b"alpha first\nbeta second\n");
+    create_file(&root, "Block.md", b"blockalpha\nblockbeta\n");
+    create_file(
+        &root,
+        "ListBlock.md",
+        b"- listalpha item\n  - listbeta child\n- unrelated item\n",
+    );
+    create_file(&root, "DifferentLists.md", b"- onealpha\n- twobeta\n");
+    create_file(&root, "SectionNo.md", b"# A\n\nsectone\n\n# B\n\nsecttwo\n");
+    create_file(&root, "SectionYes.md", b"# A\n\nsectone\n\nsecttwo\n");
+    create_file(
+        &root,
+        "Regex.md",
+        "Date 2026-12-28, CAT and foo bar, slash foo/bar.\n".as_bytes(),
+    );
+    create_file(&root, "Case.md", b"cat lowercase only\n");
+    let state = ready_state(&root);
+    let snapshot = state.snapshot();
+    let paths = |query: &str| -> Vec<String> {
+        let json = parse_json(&search_snapshot_json(&root, &snapshot, query));
+        json.get("results")
+            .and_then(|value| value.as_sequence())
+            .map(|results| {
+                results
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("path")
+                            .and_then(|path| path.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let contains = |list: &[String], path: &str| list.iter().any(|item| item == path);
+
+    let results = paths("line:(alpha beta)");
+    assert!(contains(&results, "Line.md"));
+    assert!(!contains(&results, "DifferentLines.md"));
+    assert!(!contains(&results, "SectionYes.md"));
+
+    let results = paths("block:(blockalpha blockbeta)");
+    assert_eq!(results, vec!["Block.md"]);
+    let results = paths("block:(listalpha listbeta)");
+    assert_eq!(results, vec!["ListBlock.md"]);
+    let results = paths("block:(onealpha twobeta)");
+    assert!(!contains(&results, "DifferentLists.md"));
+
+    let results = paths("section:(sectone secttwo)");
+    assert!(contains(&results, "SectionYes.md"));
+    assert!(!contains(&results, "SectionNo.md"));
+    let results = paths("block:listalpha");
+    assert_eq!(results, vec!["ListBlock.md"]);
+    let results = paths("-line:(alpha beta)");
+    assert!(!contains(&results, "Line.md"));
+    assert!(contains(&results, "DifferentLines.md"));
+
+    let results = paths("/2026-\\d{2}-\\d{2}/");
+    assert_eq!(results, vec!["Regex.md"]);
+    let results = paths("content:/foo bar/");
+    assert_eq!(results, vec!["Regex.md"]);
+    let results = paths("content:/foo\\/bar/");
+    assert_eq!(results, vec!["Regex.md"]);
+    let results = paths("path:/^Regex\\.md$/");
+    assert_eq!(results, vec!["Regex.md"]);
+    let results = paths("match-case:/CAT/");
+    assert_eq!(results, vec!["Regex.md"]);
+    let results = paths("ignore-case:/cat/");
+    assert!(contains(&results, "Regex.md"));
+    assert!(contains(&results, "Case.md"));
+    let results = paths("line:(alpha /bet/)");
+    assert_eq!(results, vec!["Line.md"]);
+    let results = paths("/(/");
+    assert!(
+        results.is_empty(),
+        "invalid regex should simply match nothing"
+    );
+    let json = parse_json(&search_snapshot_json(
+        &root,
+        &snapshot,
+        "/2026-\\d{2}-\\d{2}/",
+    ));
+    let terms = json
+        .get("terms")
+        .and_then(|value| value.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        terms.is_empty(),
+        "regex tokens should not be plain highlight terms"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_block_embed_includes_nested_bullets_in_place() {
+    let root = temp_vault("block-embed");
+    create_file(
+        &root,
+        "Target.md",
+        b"# Target\n\n- ROOTBULLET item\n  - PARENTBULLET item\n    - TARGETBULLET item ^nested\n      - CHILDONEBULLET\n      - CHILDTWOBULLET\n    - SIBLINGSAMEBULLET\n- ROOTSIBLINGBULLET\n",
+    );
+    create_file(
+        &root,
+        "Ref.md",
+        b"BEFOREMARK paragraph.\n\n![[Target#^nested]]\n\nAFTERMARK paragraph.\n",
+    );
+    let index = VaultIndex::build(&root);
+    let source = fs::read_to_string(root.join("Ref.md")).unwrap();
+    let html = render_note(&root, &index, Path::new("Ref.md"), "Ref", &source);
+    let before = html.find("BEFOREMARK").unwrap();
+    let embed_at = html.find("class=\"note-embed\"").unwrap();
+    let target = html.find("TARGETBULLET").unwrap();
+    let child_one = html.find("CHILDONEBULLET").unwrap();
+    let child_two = html.find("CHILDTWOBULLET").unwrap();
+    let after = html.find("AFTERMARK").unwrap();
+    assert!(before < embed_at && embed_at < target);
+    assert!(target < child_one && child_one < child_two && child_two < after);
+    assert!(!html.contains("ROOTBULLET"));
+    assert!(!html.contains("PARENTBULLET"));
+    assert!(!html.contains("SIBLINGSAMEBULLET"));
+    assert!(!html.contains("ROOTSIBLINGBULLET"));
+    assert!(!html.contains("id=\"^nested\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_archive_folders_targets_regex_and_cleanup() {
+    let root = temp_vault("archive-folders");
+    create_file(&root, "Notes/A.md", b"a");
+    create_file(&root, "Notes/Sub/B.png", b"b");
+    create_file(&root, "Notes/Sub/ignore.tmp", b"tmp");
+    create_file(&root, "Projects/C.md", b"c");
+    create_file(&root, "Projects/Sub/D.pdf", b"d");
+    create_file(&root, "Other/E.md", b"e");
+    create_file(&root, "Archive/Skip/F.md", b"f");
+    create_file(&root, "Archive/Keep/G.md", b"g");
+    create_file(&root, ".obsidian/app.json", b"{}");
+
+    let build_names = |filter: ArchiveFilter| -> Vec<String> {
+        let out_dir = temp_vault("archive-folders-out");
+        let output = out_dir.join("out.zip");
+        let job = Arc::new(Mutex::new(ArchiveJob {
+            filename: "out.zip".into(),
+            path: output.clone(),
+            stage: "scanning".into(),
+            files_done: 0,
+            files_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            archive_bytes: 0,
+            error: None,
+            created: SystemTime::now(),
+            cancel_requested: false,
+        }));
+        build_archive(&root, &filter, &output, &job).unwrap();
+        let bytes = fs::read(&output).unwrap();
+        let entries = read_stored_zip(&bytes);
+        let _ = fs::remove_dir_all(&out_dir);
+        entries.into_keys().collect()
+    };
+
+    let filter = ArchiveFilter::from_request_full(
+        "custom",
+        "/^(md|png|pdf)$/ tmp|log",
+        "tmp",
+        "Notes /^Projects\\//",
+        "/^Projects\\/Sub$/",
+        None,
+    )
+    .unwrap();
+    let names = build_names(filter);
+    assert_eq!(
+        names,
+        vec!["Notes/A.md", "Notes/Sub/B.png", "Projects/C.md"]
+    );
+
+    let filter =
+        ArchiveFilter::from_request_full("custom", "", "", "", "Archive/Skip", None).unwrap();
+    let names = build_names(filter);
+    assert!(!names.iter().any(|name| name.starts_with("Archive/Skip")));
+    assert!(names.iter().any(|name| name == "Archive/Keep/G.md"));
+    assert!(names.iter().any(|name| name == ".obsidian/app.json"));
+
+    let filter = ArchiveFilter::from_request_full("whole", "", "", "", "", Some("Notes")).unwrap();
+    let names = build_names(filter);
+    assert!(names.iter().all(|name| name.starts_with("Notes/")));
+    assert!(names.contains(&"Notes/A.md".to_string()));
+    assert!(names.contains(&"Notes/Sub/B.png".to_string()));
+
+    let filter =
+        ArchiveFilter::from_request_full("whole", "", "", "", "", Some("Projects/C.md")).unwrap();
+    assert_eq!(build_names(filter), vec!["Projects/C.md"]);
+
+    assert!(ArchiveFilter::from_request_full("custom", "/(/", "", "", "", None).is_err());
+    assert!(ArchiveFilter::from_request_full("custom", "", "", "/(/", "", None).is_err());
+    assert!(ArchiveFilter::from_request_full("whole", "", "", "", "", Some("../outside")).is_err());
+    assert!(resolve_archive_target(&root, "../outside").is_err());
+    assert!(resolve_archive_target(&root, "Missing").is_err());
+
+    // Errors during archive creation must not leave a partial ZIP behind.
+    let out_dir = temp_vault("archive-error-out");
+    let output = out_dir.join("partial.zip");
+    let filter = ArchiveFilter::from_request("notes", "", "").unwrap();
+    let job = Arc::new(Mutex::new(ArchiveJob {
+        filename: "partial.zip".into(),
+        path: output.clone(),
+        stage: "scanning".into(),
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        archive_bytes: 0,
+        error: None,
+        created: SystemTime::now(),
+        cancel_requested: true,
+    }));
+    assert!(build_archive(&root, &filter, &output, &job).is_err());
+    assert!(!output.exists());
+    let _ = fs::remove_dir_all(&out_dir);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_remote_write_guard_and_config_flags() {
+    assert!(api_remote_access_allowed(true, false, "/api/note/Note.md"));
+    assert!(!api_remote_access_allowed(
+        false,
+        false,
+        "/api/note/Note.md"
+    ));
+    assert!(api_remote_access_allowed(false, true, "/api/note/Note.md"));
+    assert!(api_remote_access_allowed(false, true, "/api/files/create"));
+    assert!(!api_remote_access_allowed(false, true, "/api/quit"));
+    assert!(!api_remote_access_allowed(false, true, "/api/archive"));
+    assert!(!api_remote_access_allowed(false, true, "/api/commands"));
+    let enabled = UiConfig::default().to_json_with_options_full("Test", "tok", false, true);
+    assert!(enabled.contains("\"allowRemoteWrite\":true"));
+    let disabled = UiConfig::default().to_json_with_options_full("Test", "tok", false, false);
+    assert!(disabled.contains("\"allowRemoteWrite\":false"));
+    let root = temp_vault("remote-write-info");
+    create_file(&root, "Note.md", b"# Note\n");
+    let token = "tok".to_string();
+    let config = UiConfig::default().to_json_with_options_full("Test", &token, false, true);
+    let state = empty_app_state_with_full_options(root.clone(), None, token, config, false, true);
+    set_server_urls(
+        &state,
+        "https://127.0.0.1:1234/".into(),
+        Some("https://192.168.1.25:1234/".into()),
+    );
+    let info = network_info_json(&state);
+    assert!(info.contains("\"allowRemoteWrite\":true"));
+    assert!(info.contains("\"lanUrl\":\"https://192.168.1.25:1234/\""));
+    let _ = fs::remove_dir_all(&root);
+}

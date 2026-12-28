@@ -36,6 +36,8 @@ The launcher includes the following controls:
 | **Start server** | Start the local vault server and open the vault in your default browser. |
 | **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
 | **Read-only mode** | Disable editing, file creation/rename/move/delete, and other vault mutations while serving. |
+| **Allow remote writing** | With LAN access enabled, let devices on the local network save edits and file changes. Off by default; only use on trusted networks. |
+| **Serve over HTTPS** | Start the server with HTTPS using an automatically generated self-signed certificate. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
 
@@ -50,9 +52,9 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
 3. Tap **Pick…** to choose a folder from Android’s Storage Access Framework document picker. Local-storage folders are resolved to their filesystem path; other providers (cloud drives, third-party document providers) are imported into an app-private mirror under the VaultLite files directory and can be written back with the **Sync SAF** button. You can also enter a path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
-4. Optionally set a custom port (`0` picks a free port automatically) and enable **Read-only mode** to disable all vault edits. The app starts the bundled server in a foreground service with an ongoing notification (URL plus a **Stop** action) so the server keeps running when the WebView is backgrounded. The vault/port launcher controls are hidden and the vault loads full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
-5. After opening a vault, use the Android-only folder button on the left side or the **Show or hide vault selector** command in the command palette to bring the vault/port controls back at any time.
-6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link, a **Share LAN link** button, and the in-app **Show LAN QR code** command works there too. Stop the server from the notification’s **Stop** action.
+4. Optionally set a custom port (`0` picks a free port automatically), enable **Read-only mode** to disable all vault edits, and/or enable **Allow remote writing** to let LAN devices edit notes. The app starts the bundled server in a foreground service with an ongoing notification (URL plus **Start** and **Stop** actions) so the server keeps running when the WebView is backgrounded. The vault/port launcher controls are hidden and the vault loads full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
+5. After opening a vault, open the left sidebar and use the Android-only folder button in its controls, or run the **Show or hide vault selector** command, to bring the vault/port controls back at any time.
+6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link, a **Share LAN link** button, and automatically opens a QR code dialog containing the LAN address and port when the server starts. The in-app **Show LAN QR code** command works there too. Stop or restart the server from the notification’s **Stop** / **Start** actions.
 
 On relaunch, the Android app always shows the vault selector again, but if the foreground service is still active it reconnects to the running server. The last vault path and port are remembered in the input fields for convenience. For SAF-imported folders, edits made in VaultLite update the local mirror immediately; tap **Sync SAF** to write the mirror back to the selected document tree (deletions are not propagated to the provider).
 
@@ -62,9 +64,9 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Notes and links
 
-- Renders CommonMark Markdown, including tables, strikethrough, task lists, and footnotes.
+- Renders CommonMark Markdown, including tables, strikethrough, task lists, and footnotes. Tables with more than two columns expand to the available content width.
 - Supports Obsidian wiki links: `[[Note]]`, `[[folder/Note]]`, `[[Note|Alias]]`, heading links such as `[[Note#Heading]]`, nested heading paths such as `[[Note#Parent#Child]]`, `[[#Heading]]`, and normalized heading anchors (spaces/Unicode become matching slug ids). Setext headings are supported too.
-- Supports block references: `[[Note#^block-id]]` links to `^block-id` markers and `![[Note#^block-id]]` embeds only that block.
+- Supports block references: `[[Note#^block-id]]` links to `^block-id` markers and `![[Note#^block-id]]` embeds only that block. Bullet block embeds include the target bullet and its nested sub-bullets (not parent/sibling bullets) and render in place in the note.
 - Renders `==highlighted text==` as `<mark>` and hides `%%comments%%`, including multi-line comments, without touching fenced or inline code.
 - Resolves wiki links relative to the current note first, then relative to the vault. A case-insensitive filename fallback is also supported.
 - Opens `[[document.pdf]]` in a new browser tab using the built-in PDF viewer page; `#page=` fragments are preserved.
@@ -83,7 +85,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - **Video and audio** files (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mp3`, `.wav`, `.ogg`, `.m4a`, `.flac`, and similar) play inside VaultLite with inline media controls. Media serving supports HTTP Range requests for seeking.
 - **Code and text** files (`.js`, `.ts`, `.json`, `.html`, `.css`, `.py`, `.rs`, `.go`, `.c`, `.cpp`, `.java`, `.sh`, `.sql`, `.yaml`, `.toml`, `.ini`, `.txt`, `.csv`, and many more) open in a code viewer with lightweight dependency-free syntax highlighting, line count, file size, Download, and View in browser actions.
 - **Unsupported/binary files** open in a VaultLite page saying the file cannot be displayed, with **Download** and **View in browser** options instead of replacing the app or forcing a raw download.
-- **Download current note or file** is available from the toolbar download button and command palette (raw Markdown for notes, original file bytes for other files). Viewer pages also include direct Download/View in browser actions. In the Android app, direct download links hand off to the system browser via a WebView `DownloadListener`, and vault archives use a loopback one-time download link handed to the system browser.
+- **Download current note or file** is available from the toolbar download button and command palette (raw Markdown for notes, original file bytes for other files). Viewer pages place the download and **View in browser** buttons on their own line below the embedded media/code. Clicking an image inside a note opens the VaultLite image viewer. In the Android app, direct download links hand off to the system browser via a WebView `DownloadListener`, and vault archives use a loopback one-time download link handed to the system browser.
 - Raw inline files are served from `/media/<path>`; forced downloads use `/download/<path>` with an attachment filename.
 
 ### Bases and Canvas
@@ -98,13 +100,16 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### Navigation and search
 
 - Provides a compact, nested file navigator with icons for folders, Markdown notes, Bases, canvases, images, and other files.
-- Uses fuzzy filename search with typo tolerance, subsequence matching, and multi-word queries. Closer filename matches rank higher than folder-name matches, and matching files remain visible in their folder hierarchy.
-- Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel with server-provided highlight terms; press `Enter` to open the first match.
-- Supports Obsidian-style search operators: `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:` / `task-done:`, quoted phrases, `-` negation, `OR` / `|`, `AND`, parentheses, wildcards `*`/`?`, and `match-case`/`ignore-case` (global flags or `match-case:term`).
+- Uses fuzzy filename search in the left sidebar with typo tolerance, subsequence matching, and multi-word queries. Closer filename matches rank higher than folder-name matches, and matching files remain visible in their folder hierarchy.
+- Provides an Obsidian-style **quick switcher** popup (`Ctrl+O`) for jumping to files by name or path. The **Search vault text in quick-switcher view** command opens the same popup in text-search mode with live snippet results.
+- Makes vault-wide text search a togglable left-sidebar button. Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel with server-provided highlight terms; press `Enter` to open the first match.
+- Supports Obsidian-style search operators: `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:` / `task-done:`, `line:`, `block:`, `section:`, regular expressions such as `/\d{4}-\d{2}-\d{2}/` (also with fields, e.g. `path:/^Daily\//`), quoted phrases, `-` negation, `OR` / `|`, `AND`, parentheses, wildcards `*`/`?`, and `match-case`/`ignore-case` (global flags or `match-case:term`).
 - Extracts YAML frontmatter `tags`/`tag` values and inline `#tags` (ignoring code spans/fences) into a **Tags** panel in the navigator. Clicking a tag or an inline tag searches `tag:#name`; tag counts come from the live snapshot.
 - Watches the vault for external changes and refreshes the file tree, current view, backlinks, local graph, and search index automatically. Edits made outside VaultLite appear without restarting the server.
 - Includes a separate search field for headings in the current note.
-- Press `/` or `Ctrl+O` to focus file search. Press `Escape` to clear the active search.
+- Press `/` or `Ctrl+Shift+F` to open/focus the left-sidebar vault search, or `Ctrl+O` for the quick switcher. Press `Escape` to clear the active search.
+- Opens a **Settings** dialog from the right-side toolbar with light/dark theme selection, color palette selection, a **Show hidden folders and files** toggle, and a button to open the existing keyboard-shortcuts editor. The old main-view theme toggle is removed.
+- The command-palette button lives in the right-side toolbar.
 - Includes a right-hand table of contents (TOC) with expandable and collapsible sections. The current heading is highlighted while scrolling.
 - Clicking a TOC heading scrolls it to the top and expands its subheadings. Collapsing and reopening a section reveals the next heading level.
 - Keeps the TOC and file navigator in separate, full-height sidebars. Both sidebars can be resized independently.
@@ -122,6 +127,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### Editing
 
 - Toggle edit mode from the pencil button in the right sidebar, the **Toggle edit mode** command, or `Alt+E`.
+- Prefer **Print note** from the command palette to print the currently open rendered note with a print stylesheet that hides app chrome.
 - Opens the current Markdown note as raw text in the reading pane, with a formatting toolbar for headings, bold, italic, inline code, links, lists, and quotes (`Ctrl+B` / `Ctrl+I` also work).
 - **Save** writes atomically (temporary file + rename on Unix, preserving permissions; set `VAULTLITE_FSYNC_SAVES=1` to force an fsync before rename); **Cancel** restores the rendered view.
 - `Ctrl+S` / `Cmd+S` saves from anywhere while edit mode is active; `Escape` cancels. Navigating away, closing the tab, or exiting with unsaved edits asks for confirmation first.
@@ -133,17 +139,20 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 ### File management, tags, and QR codes
 
 - Create notes and folders from the navigator toolbar, command palette (`New note`, `New folder`), or right-click menu. Rename, move, and delete current files or right-click a navigator item; actions refresh the tree, tags, and current view.
+- The navigator right-click menu offers **Download** and **Archive and download** for files, **Archive and download** for folders, and rename/move/delete-to-trash when the vault is writable. Use **Archive/Compress selected file or folder…** to pick a path through the quick switcher and compress/download it immediately.
 - File operations validate vault-relative paths, reject `.obsidian`, `.git`, symlinks, traversal, and overwrites, and serialize with note saves. Deleting moves items to `<config dir>/trash/` (or `VAULTLITE_TRASH_DIR`) with a timestamped folder instead of permanently removing them.
 - In read-only mode (`--read-only`, launcher checkbox, Android checkbox), the server rejects note saves and file mutations with `403 Vault is read-only`; the UI hides file tools and edit buttons, shows a **Read-only** badge, and reports a toast when a guarded action is attempted.
-- Show a QR code for the current LAN URL (or local URL when LAN is off) from the **Show LAN QR code** command or open `/qr` / `/qr.svg`; `/network-info` returns the active URLs and read-only flag.
+- By default all `/api/*` routes are local-only. Enable **Allow remote writing** (CLI: `--allow-remote-write`, desktop launcher checkbox, or Android checkbox) to let LAN clients with the page URL/session token use note saves and file-management endpoints; other local APIs such as quit, archive jobs, and shortcut editing remain loopback-only.
+- Show a QR code for the current LAN URL (or local URL when LAN is off) from the **Show LAN QR code** command or open `/qr` / `/qr.svg`; `/network-info` returns the active URLs, read-only flag, and remote-write flag. When the server starts with LAN access enabled, the web app automatically opens the QR dialog once per browser session and the Android app shows a QR dialog with the LAN address/port.
 - The navigator right-click menu and file-management commands offer rename/move/delete-to-trash with confirmation; mobile users can use the command palette commands (`create-note`, `create-folder`, `rename-current`, `move-current`, `delete-current`).
 
 ### Reading and layout
 
-- Includes dark and light themes. Dark mode is the default for new visitors, and the selected theme is saved in the browser.
-- Provides responsive layouts: below 1024 px, the TOC moves below the note; below 760 px, both the file navigator and TOC become touch-friendly slide-in drawers with backdrops.
+- Includes dark and light themes selected in the Settings dialog. Dark mode is the default for new visitors, and the selected theme is saved in the browser.
+- Provides responsive layouts: below 1024 px, the TOC moves below the note and sidebar resize buttons are hidden; below 760 px, both the file navigator and TOC become touch-friendly slide-in drawers with backdrops.
+- On Android, the vault-selector folder button lives inside the left sidebar controls instead of floating over the note.
 - Keeps the right-sidebar toggle visible in the top-right rail whether the TOC is open or closed.
-- Provides icon-only controls with tooltips for folder expansion, sidebar visibility and resizing, independent wrapping of the file tree and TOC, and note-body text size.
+- Provides icon-only controls with tooltips for folder expansion, sidebar visibility and resizing (hidden when space is limited), independent wrapping of the file tree and TOC, and note-body text size.
 - Keeps note font-size changes separate from sidebar text sizes.
 - Supports optional filename and TOC wrapping, as well as justified note text.
 - Preserves the application shell and file tree when navigating between notes, image previews, Bases, and Canvas views. These view changes fetch only the content fragment.
@@ -151,10 +160,12 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Archive and download
 
-- Run **Archive and download vault** from the command palette to create and download a ZIP backup of the vault currently being served.
-- Choose a preset: **Notes only** (`.md`, `.markdown`), **All media & attachments** (non-note files outside hidden folders), **Whole vault** (everything, including `.obsidian`), or **Custom extensions**.
-- Custom extensions reveals **Include extensions** and **Exclude extensions** inputs. Enter space- or comma-separated extensions such as `md png pdf` or `.md, .png`; leading dots are optional and matching is case-insensitive. Excludes override includes. Leaving include and exclude empty archives the whole vault, including `.obsidian`.
+- Run **Archive/Compress** from the command palette to create and download a ZIP backup of the vault currently being served.
+- Choose a preset: **Notes only** (`.md`, `.markdown`), **All media & attachments** (non-note files outside hidden folders), **Whole vault** (everything, including `.obsidian`), or **Custom**.
+- **Custom** reveals four inputs: **Include extensions**, **Exclude extensions**, **Include folders**, and **Exclude folders**, with short examples shown in the dialog. Entries are comma/space separated; plain extensions omit the dot (`md png`), plain folders match relative paths/components (`Notes Projects/2026`), and regular expressions can be wrapped in slashes (`/^(jpe?g|webp)$/`, `/^Archive\/.*/`) or used directly (`md|pdf`). Excludes override includes. Leaving all four empty archives the whole vault, including `.obsidian`.
+- Use **Archive/Compress selected file or folder…** or the navigator right-click menu to archive just a selected path via the quick-switcher picker. The selected path is preserved inside the ZIP.
 - Progress is shown from scanning, writing the archive, finalizing, and downloading through completion. Archives are built in the background on the server and downloaded through token-protected local endpoints (POST-only, loopback-only).
+- Temporary ZIP files are always removed after download, cancellation, archive errors, server quit, or after the one-hour job expiry.
 - ZIP files are built with the standard stored (uncompressed) method, so no external compression tool is required. Archives are limited to 4 GiB and 65,535 files.
 
 ### Performance and file handling
@@ -224,12 +235,15 @@ The default Base path now uses snapshot frontmatter/tags/stamps and lazy row con
 
 Press `Ctrl+P` (`Cmd+P` on macOS) to open the command palette. Type to filter commands, use `↑` and `↓` to navigate, press `Enter` to run a command, and press `Escape` to close the palette.
 
-Press `Ctrl+O` to open file search.
+Press `Ctrl+O` to open the quick switcher and `Ctrl+Shift+F` to open vault text search in the left sidebar.
 
 | Command | ID | Default shortcut |
 | --- | --- | --- |
 | Open command palette | `open-command-palette` | `Ctrl+P` (`Cmd+P` on macOS) |
-| Search files | `open-search` | `Ctrl+O` |
+| Open quick switcher | `open-quick-switcher` | `Ctrl+O` |
+| Search files and note text | `open-search` | `Ctrl+Shift+F` |
+| Search vault text in quick-switcher view | `open-text-search` | — |
+| Open settings | `open-settings` | — |
 | Toggle left sidebar | `toggle-left-sidebar` | `Alt+Z` |
 | Toggle right sidebar | `toggle-right-sidebar` | `Alt+X` |
 | Toggle dark mode | `toggle-theme` | `Alt+T` |
@@ -251,9 +265,11 @@ The following commands are available from the palette and have no default shortc
 - Collapse all headings to level 1 — `toggle-toc-level-one`
 - Toggle justified text — `toggle-justify`
 - Copy the current note — `copy-note`
+- Print note — `print-note`
 - Download current note or file — `download-current`
 - Open the current note in Obsidian — `open-in-obsidian`
-- Archive and download vault — `archive-vault`
+- Archive/Compress — `archive-vault`
+- Archive/Compress selected file or folder — `archive-selected`
 - Edit keyboard shortcuts — `edit-shortcuts`
 - Show or hide vault selector (Android app only) — `toggle-android-launcher`
 - Show LAN QR code — `show-qr`
@@ -286,7 +302,8 @@ Example:
 toggle-left-sidebar = Ctrl+Shift+L
 toggle-right-sidebar = Alt+X
 open-command-palette = Ctrl+P
-open-search = Ctrl+O
+open-search = Ctrl+Shift+F
+open-quick-switcher = Ctrl+O
 
 # Use "off" to disable a command's shortcut.
 choose-palette = off
@@ -315,6 +332,8 @@ vaultlite --vault /path/to/vault
 | `--port <port>` | Use a fixed port, for example `8080`. The default `0` selects an available local port. |
 | `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
 | `--read-only` | Disable editing and file-management mutations; matching `/api/note/*` and `/api/files/*` requests return `403`. |
+| `--allow-remote-write` | Allow LAN clients to save notes and use file-management endpoints (`/api/note/*`, `/api/files/*`) when they have the page token. Off by default; all other local APIs remain loopback-only. |
+| `--https` | Serve HTTPS using an automatically generated self-signed certificate (browser warning expected). Also accepts `--tls`. |
 | `--no-open` | Do not launch the default browser automatically (also controlled by `VAULTLITE_NO_OPEN=1`). Used by the desktop launcher's child server process. |
 | `--help` | Display command-line usage. |
 
@@ -359,7 +378,7 @@ sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
 
 ### Browser tests
 
-Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search and operators, tags, editing, read-only mode, file management, Bases, QR, live refresh, graph controls, media viewers, archive downloads, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
+Run repository checks with `./scripts/check.sh` (formatting, Clippy, Rust/property tests, build, JS syntax, and `scripts/verify-docs.mjs` contracts). The Playwright regression suite (`tests/browser.mjs`) covers full-text search and operators (including line/block/section/regex), quick switcher, settings, hidden files, tags, editing, read-only mode, remote-write UI, file management, Bases, QR, HTTP and HTTPS, live refresh, graph controls, media viewers, archive filters/cleanup, shortcut editing, mobile drawers, listener cleanup, and accessibility names. It is run by CI against the debug binary and fails if the binary is older than the source/assets:
 
 ```sh
 cargo build --locked

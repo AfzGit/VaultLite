@@ -9,7 +9,7 @@ mod property_tests;
 use config::UiConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use pulldown_cmark::{html, Options, Parser};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::fmt::Write as _;
 use std::{
     borrow::Cow,
@@ -407,6 +407,7 @@ struct AppState {
     vault: RwLock<Arc<VaultSnapshot>>,
     index_page: Option<PathBuf>,
     read_only: bool,
+    allow_remote_write: bool,
     note_cache: Mutex<NoteCache>,
     note_cache_limit: usize,
     frontmatter_cache: Mutex<FrontmatterCache>,
@@ -1631,11 +1632,19 @@ enum SearchField {
     TaskDone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchScope {
+    Line,
+    Block,
+    Section,
+}
+
 #[derive(Clone, Debug)]
 enum SearchExpr {
     And(Vec<SearchExpr>),
     Or(Vec<SearchExpr>),
     Not(Box<SearchExpr>),
+    Scoped(SearchScope, Box<SearchExpr>),
     Term(SearchField, String),
 }
 
@@ -1661,6 +1670,56 @@ struct ParsedSearch {
     expr: Option<SearchExpr>,
     match_case: bool,
     terms: Vec<String>,
+}
+
+/// Scan a `/pattern/flags` literal starting at `start` (which must be a slash).
+/// Slashes inside character classes or escaped with a backslash do not close
+/// the literal. Whitespace inside a regex is preserved as part of the token.
+fn regex_literal_scan(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'/') {
+        return None;
+    }
+    let mut index = start + 1;
+    let mut escaped = false;
+    let mut in_class = false;
+    let mut closed = false;
+    while index < chars.len() {
+        let character = chars[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if character == '[' && !in_class {
+            in_class = true;
+            index += 1;
+            continue;
+        }
+        if character == ']' && in_class {
+            in_class = false;
+            index += 1;
+            continue;
+        }
+        if character == '/' && !in_class {
+            index += 1;
+            while index < chars.len() && chars[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            closed = true;
+            break;
+        }
+        index += 1;
+    }
+    if closed && index > start + 1 {
+        Some(index)
+    } else {
+        None
+    }
 }
 
 fn tokenize_search_query(query: &str) -> Vec<SearchToken> {
@@ -1725,6 +1784,19 @@ fn tokenize_search_query(query: &str) -> Vec<SearchToken> {
                         index += 1;
                     }
                 }
+            } else if chars[index] == '/'
+                && (text.is_empty()
+                    || text.ends_with(':')
+                    || text.eq_ignore_ascii_case("match-case:")
+                    || text.eq_ignore_ascii_case("ignore-case:"))
+            {
+                if let Some(end) = regex_literal_scan(&chars, index) {
+                    text.extend(chars[index..end].iter());
+                    index = end;
+                    continue;
+                }
+                text.push(chars[index]);
+                index += 1;
             } else if chars[index] == '\\' && index + 1 < chars.len() {
                 text.push(chars[index + 1]);
                 index += 2;
@@ -1744,6 +1816,86 @@ fn tokenize_search_query(query: &str) -> Vec<SearchToken> {
         }
     }
     tokens
+}
+
+fn regex_literal_parts(value: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = value.chars().collect();
+    let end = regex_literal_scan(&chars, 0)?;
+    if end != chars.len() {
+        return None;
+    }
+    let mut pattern = String::new();
+    let mut index = 1usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' && index + 1 < chars.len() {
+            if chars[index + 1] == '/' {
+                pattern.push('/');
+            } else {
+                pattern.push(character);
+                pattern.push(chars[index + 1]);
+            }
+            index += 2;
+            continue;
+        }
+        if character == '[' && !in_class {
+            in_class = true;
+        } else if character == ']' && in_class {
+            in_class = false;
+        } else if character == '/' && !in_class {
+            let flags: String = chars[index + 1..].iter().collect();
+            if pattern.is_empty() {
+                return None;
+            }
+            return Some((pattern, flags));
+        }
+        pattern.push(character);
+        index += 1;
+    }
+    None
+}
+
+type SearchRegexCache = Mutex<HashMap<(String, bool), Option<Regex>>>;
+
+fn regex_for_token(value: &str, match_case: bool) -> Option<Regex> {
+    if !value.starts_with('/') {
+        return None;
+    }
+    static CACHE: OnceLock<SearchRegexCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (value.to_string(), match_case);
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+    let compiled = regex_literal_parts(value).and_then(|(pattern, flags)| {
+        let mut builder = regex::RegexBuilder::new(&pattern);
+        builder
+            .case_insensitive(!match_case || flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .dot_matches_new_line(flags.contains('s'))
+            .ignore_whitespace(flags.contains('x'))
+            .swap_greed(flags.contains('U'))
+            .size_limit(2 * 1024 * 1024);
+        builder.build().ok()
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, compiled.clone());
+    }
+    compiled
+}
+
+fn is_regex_literal(value: &str) -> bool {
+    if !value.starts_with('/') {
+        return false;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    regex_literal_scan(&chars, 0).is_some_and(|end| end == chars.len())
 }
 
 struct SearchParser {
@@ -1845,8 +1997,48 @@ impl SearchParser {
             } => {
                 let mut field = SearchField::Any;
                 let mut value = text;
-                if let Some((prefix, rest)) = value.split_once(':') {
-                    let mapped = match prefix.to_ascii_lowercase().as_str() {
+                let mut scope = None;
+                let split_value = value.clone();
+                if let Some((prefix, rest)) = split_value.split_once(':') {
+                    let lower_prefix = prefix.to_ascii_lowercase();
+                    let mapped_scope = match lower_prefix.as_str() {
+                        "line" => Some(SearchScope::Line),
+                        "block" => Some(SearchScope::Block),
+                        "section" => Some(SearchScope::Section),
+                        _ => None,
+                    };
+                    if let Some(mapped_scope) = mapped_scope {
+                        if rest.is_empty() && matches!(self.peek(), Some(SearchTokenKind::LParen)) {
+                            self.next();
+                            let inner = self.parse_or(depth + 1)?;
+                            match self.next()? {
+                                SearchTokenKind::RParen => {}
+                                _ => return None,
+                            }
+                            let term = SearchExpr::Scoped(
+                                mapped_scope,
+                                Box::new(scope_terms_to_content(inner)),
+                            );
+                            return Some(if negated {
+                                SearchExpr::Not(Box::new(term))
+                            } else {
+                                term
+                            });
+                        }
+                        if rest.is_empty() {
+                            // Keep a lone `line:` harmless instead of consuming
+                            // the rest of the query as a malformed group.
+                            let term = SearchExpr::Term(field, value);
+                            return Some(if negated {
+                                SearchExpr::Not(Box::new(term))
+                            } else {
+                                term
+                            });
+                        }
+                        scope = Some(mapped_scope);
+                        value = rest.to_string();
+                    }
+                    let mapped = match lower_prefix.as_str() {
                         "file" => Some(SearchField::File),
                         "path" => Some(SearchField::Path),
                         "tag" => Some(SearchField::Tag),
@@ -1861,7 +2053,18 @@ impl SearchParser {
                         value = rest.to_string();
                     }
                 }
-                if field == SearchField::Tag {
+                if let Some(scope) = scope {
+                    let term = SearchExpr::Scoped(
+                        scope,
+                        Box::new(SearchExpr::Term(SearchField::Content, value)),
+                    );
+                    return Some(if negated {
+                        SearchExpr::Not(Box::new(term))
+                    } else {
+                        term
+                    });
+                }
+                if field == SearchField::Tag && !is_regex_literal(&value) {
                     value = value.trim_start_matches('#').to_lowercase();
                 }
                 if quoted && value.is_empty() {
@@ -1878,6 +2081,23 @@ impl SearchParser {
     }
 }
 
+fn scope_terms_to_content(expr: SearchExpr) -> SearchExpr {
+    match expr {
+        SearchExpr::And(items) => {
+            SearchExpr::And(items.into_iter().map(scope_terms_to_content).collect())
+        }
+        SearchExpr::Or(items) => {
+            SearchExpr::Or(items.into_iter().map(scope_terms_to_content).collect())
+        }
+        SearchExpr::Not(inner) => SearchExpr::Not(Box::new(scope_terms_to_content(*inner))),
+        SearchExpr::Scoped(scope, inner) => {
+            SearchExpr::Scoped(scope, Box::new(scope_terms_to_content(*inner)))
+        }
+        SearchExpr::Term(SearchField::Any, value) => SearchExpr::Term(SearchField::Content, value),
+        other => other,
+    }
+}
+
 fn collect_search_terms(expr: &SearchExpr, terms: &mut Vec<String>) {
     match expr {
         SearchExpr::And(items) | SearchExpr::Or(items) => {
@@ -1886,8 +2106,9 @@ fn collect_search_terms(expr: &SearchExpr, terms: &mut Vec<String>) {
             }
         }
         SearchExpr::Not(inner) => collect_search_terms(inner, terms),
+        SearchExpr::Scoped(_, inner) => collect_search_terms(inner, terms),
         SearchExpr::Term(field, value) => {
-            if value.is_empty() {
+            if value.is_empty() || is_regex_literal(value) {
                 return;
             }
             if *field == SearchField::Tag {
@@ -2030,11 +2251,13 @@ struct SearchMatch {
     earliest_body: Option<usize>,
 }
 
-fn evaluate_search_term(
+fn evaluate_search_term_in(
     entry: &SearchEntry,
     field: SearchField,
     value: &str,
     match_case: bool,
+    body: &str,
+    body_offset: usize,
 ) -> Option<SearchMatch> {
     let title = if match_case {
         entry.title.as_ref()
@@ -2046,19 +2269,76 @@ fn evaluate_search_term(
     } else {
         entry.path_lower.as_ref()
     };
-    let body = if match_case {
-        entry.body.as_ref()
-    } else {
-        entry.body_lower.as_ref()
-    };
+    let mut score = 0i64;
+    let mut matched = false;
+    let mut earliest_body = None;
+
+    if let Some(regex) = regex_for_token(value, match_case) {
+        match field {
+            SearchField::Any | SearchField::Content | SearchField::File | SearchField::Path => {
+                if (field == SearchField::Any || field == SearchField::File)
+                    && regex.is_match(title)
+                {
+                    score += 140;
+                    matched = true;
+                }
+                if (field == SearchField::Any
+                    || field == SearchField::Path
+                    || field == SearchField::File)
+                    && regex.is_match(path)
+                {
+                    score += 45;
+                    matched = true;
+                }
+                if field == SearchField::Any || field == SearchField::Content {
+                    if let Some((position, count)) = find_regex_hits(&regex, body, 25) {
+                        score += 12 + count * 4;
+                        earliest_body = position.map(|offset| body_offset + offset);
+                        matched = true;
+                    }
+                }
+            }
+            SearchField::Tag => {
+                if entry.tags.iter().any(|tag| regex.is_match(tag)) {
+                    score += 60;
+                    matched = true;
+                }
+            }
+            SearchField::Task | SearchField::TaskTodo | SearchField::TaskDone => {
+                let mut hits = 0i64;
+                for task in entry.tasks.iter() {
+                    if field == SearchField::TaskTodo && task.done {
+                        continue;
+                    }
+                    if field == SearchField::TaskDone && !task.done {
+                        continue;
+                    }
+                    let task_text = if match_case {
+                        task.text.as_str()
+                    } else {
+                        task.text_lower.as_str()
+                    };
+                    if regex.is_match(task_text) {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    score += 35 + hits.min(25) * 4;
+                    matched = true;
+                }
+            }
+        }
+        return matched.then_some(SearchMatch {
+            score,
+            earliest_body,
+        });
+    }
+
     let needle = if match_case {
         value.to_string()
     } else {
         value.to_lowercase()
     };
-    let mut score = 0i64;
-    let mut matched = false;
-    let mut earliest_body = None;
     match field {
         SearchField::Any | SearchField::Content | SearchField::File | SearchField::Path => {
             let wildcard = needle.contains(['*', '?']);
@@ -2086,7 +2366,7 @@ fn evaluate_search_term(
                     }
                 } else if let Some((position, count)) = find_term_hits(body, &needle, 25) {
                     score += 12 + count * 4;
-                    earliest_body = position;
+                    earliest_body = position.map(|offset| body_offset + offset);
                     matched = true;
                 }
             }
@@ -2162,17 +2442,289 @@ fn evaluate_search_term(
     }
 }
 
-fn evaluate_search_expr(
+fn find_regex_hits(regex: &Regex, haystack: &str, limit: usize) -> Option<(Option<usize>, i64)> {
+    if limit == 0 {
+        return None;
+    }
+    let mut matches = regex.find_iter(haystack);
+    let first = matches.next()?;
+    let mut count = 1i64;
+    for _ in matches.take(limit.saturating_sub(1)) {
+        count += 1;
+    }
+    Some((Some(first.start()), count))
+}
+
+fn search_line_entries(body: &str) -> Vec<(usize, &str)> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for raw in body.split_inclusive('\n') {
+        let content = raw.trim_end_matches(['\r', '\n']);
+        lines.push((offset, content));
+        offset += raw.len();
+    }
+    lines
+}
+
+fn push_search_chunk<'a>(
+    chunks: &mut Vec<(usize, &'a str)>,
+    body: &'a str,
+    start: usize,
+    end: usize,
+) {
+    let end = end.min(body.len());
+    if start >= end {
+        return;
+    }
+    let slice = body[start..end].trim_end();
+    if slice.trim().is_empty() {
+        return;
+    }
+    chunks.push((start, slice));
+}
+
+fn line_indent(line: &str) -> usize {
+    let mut indent = 0usize;
+    for character in line.chars() {
+        match character {
+            ' ' => indent += 1,
+            '\t' => indent += 4,
+            _ => break,
+        }
+    }
+    indent
+}
+
+fn setext_heading_at(lines: &[(usize, &str)], code_flags: &[bool], index: usize) -> bool {
+    if index + 1 >= lines.len()
+        || code_flags.get(index).copied().unwrap_or(false)
+        || code_flags.get(index + 1).copied().unwrap_or(false)
+    {
+        return false;
+    }
+    let text = lines[index].1.trim();
+    if text.is_empty() || text.starts_with('>') || list_item_line(text) {
+        return false;
+    }
+    let underline = lines[index + 1].1.trim();
+    (!underline.is_empty() && underline.chars().all(|character| character == '='))
+        || (underline.len() >= 3 && underline.chars().all(|character| character == '-'))
+}
+
+fn scope_chunks(body: &str, scope: SearchScope) -> Vec<(usize, &str)> {
+    let lines = search_line_entries(body);
+    let code_flags = code_line_flags(body);
+    let mut chunks: Vec<(usize, &str)> = Vec::new();
+    match scope {
+        SearchScope::Line => {
+            for (offset, line) in &lines {
+                if line.is_empty() {
+                    continue;
+                }
+                chunks.push((*offset, *line));
+            }
+        }
+        SearchScope::Section => {
+            let mut start = 0usize;
+            let mut index = 0usize;
+            while index < lines.len() {
+                if code_flags.get(index).copied().unwrap_or(false) {
+                    index += 1;
+                    continue;
+                }
+                let is_atx = heading_line(lines[index].1).is_some();
+                let is_setext = setext_heading_at(&lines, &code_flags, index);
+                if is_atx || is_setext {
+                    let boundary = lines[index].0;
+                    if boundary > start {
+                        push_search_chunk(&mut chunks, body, start, boundary);
+                    }
+                    start = boundary;
+                    index += if is_setext { 2 } else { 1 };
+                } else {
+                    index += 1;
+                }
+            }
+            if start < body.len() {
+                push_search_chunk(&mut chunks, body, start, body.len());
+            }
+        }
+        SearchScope::Block => {
+            // Fenced/indented code blocks stay intact.
+            let mut index = 0usize;
+            while index < lines.len() {
+                if code_flags.get(index).copied().unwrap_or(false) {
+                    let start_line = lines[index].0;
+                    let mut end_index = index + 1;
+                    while end_index < lines.len()
+                        && code_flags.get(end_index).copied().unwrap_or(false)
+                    {
+                        end_index += 1;
+                    }
+                    let end = if end_index < lines.len() {
+                        lines[end_index].0
+                    } else {
+                        body.len()
+                    };
+                    push_search_chunk(&mut chunks, body, start_line, end);
+                    index = end_index;
+                } else {
+                    index += 1;
+                }
+            }
+            // Headings are standalone blocks.
+            let mut index = 0usize;
+            while index < lines.len() {
+                if code_flags.get(index).copied().unwrap_or(false) {
+                    index += 1;
+                    continue;
+                }
+                if heading_line(lines[index].1).is_some() {
+                    let start = lines[index].0;
+                    let end = if index + 1 < lines.len() {
+                        lines[index + 1].0
+                    } else {
+                        body.len()
+                    };
+                    push_search_chunk(&mut chunks, body, start, end);
+                    index += 1;
+                    continue;
+                }
+                if setext_heading_at(&lines, &code_flags, index) {
+                    let start = lines[index].0;
+                    let end = if index + 2 < lines.len() {
+                        lines[index + 2].0
+                    } else {
+                        body.len()
+                    };
+                    push_search_chunk(&mut chunks, body, start, end);
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+            }
+            // Paragraphs separated by blank lines and block interrupts.
+            let mut index = 0usize;
+            while index < lines.len() {
+                if code_flags.get(index).copied().unwrap_or(false)
+                    || (index > 0 && setext_heading_at(&lines, &code_flags, index - 1))
+                {
+                    index += 1;
+                    continue;
+                }
+                let line = lines[index].1;
+                if line.trim().is_empty()
+                    || heading_line(line).is_some()
+                    || list_item_line(line)
+                    || setext_heading_at(&lines, &code_flags, index)
+                {
+                    index += 1;
+                    continue;
+                }
+                let start = lines[index].0;
+                let mut end_index = index + 1;
+                while end_index < lines.len() {
+                    if code_flags.get(end_index).copied().unwrap_or(false) {
+                        break;
+                    }
+                    let next = lines[end_index].1;
+                    if next.trim().is_empty()
+                        || heading_line(next).is_some()
+                        || list_item_line(next)
+                        || setext_heading_at(&lines, &code_flags, end_index)
+                    {
+                        break;
+                    }
+                    end_index += 1;
+                }
+                let end = if end_index < lines.len() {
+                    lines[end_index].0
+                } else {
+                    body.len()
+                };
+                push_search_chunk(&mut chunks, body, start, end);
+                index = end_index;
+            }
+            // Every list item is a block including its nested children.
+            for item_index in 0..lines.len() {
+                if code_flags.get(item_index).copied().unwrap_or(false)
+                    || !list_item_line(lines[item_index].1)
+                {
+                    continue;
+                }
+                let indent = line_indent(lines[item_index].1);
+                let start = lines[item_index].0;
+                let mut end_index = item_index + 1;
+                while end_index < lines.len() {
+                    let current = lines[end_index].1;
+                    if current.trim().is_empty() {
+                        let mut next_nonblank = end_index + 1;
+                        while next_nonblank < lines.len()
+                            && lines[next_nonblank].1.trim().is_empty()
+                        {
+                            next_nonblank += 1;
+                        }
+                        if next_nonblank < lines.len()
+                            && line_indent(lines[next_nonblank].1) > indent
+                        {
+                            end_index = next_nonblank;
+                            continue;
+                        }
+                        break;
+                    }
+                    if code_flags.get(end_index).copied().unwrap_or(false) {
+                        if line_indent(current) > indent {
+                            end_index += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if heading_line(current).is_some() && line_indent(current) <= indent {
+                        break;
+                    }
+                    if list_item_line(current) && line_indent(current) <= indent {
+                        break;
+                    }
+                    if line_indent(current) <= indent && starts_block_interrupt(current) {
+                        break;
+                    }
+                    end_index += 1;
+                }
+                let end = if end_index < lines.len() {
+                    lines[end_index].0
+                } else {
+                    body.len()
+                };
+                push_search_chunk(&mut chunks, body, start, end);
+            }
+        }
+    }
+    chunks.sort_by_key(|(offset, text)| (*offset, text.len()));
+    chunks.dedup_by(|left, right| left.0 == right.0 && left.1.len() == right.1.len());
+    chunks
+}
+
+fn entry_body(entry: &SearchEntry, match_case: bool) -> &str {
+    if match_case {
+        entry.body.as_ref()
+    } else {
+        entry.body_lower.as_ref()
+    }
+}
+
+fn evaluate_search_expr_in(
     entry: &SearchEntry,
     expr: &SearchExpr,
     match_case: bool,
+    body: &str,
+    body_offset: usize,
 ) -> Option<SearchMatch> {
     match expr {
         SearchExpr::And(items) => {
             let mut score = 0i64;
             let mut earliest_body = None;
             for item in items {
-                let result = evaluate_search_expr(entry, item, match_case)?;
+                let result = evaluate_search_expr_in(entry, item, match_case, body, body_offset)?;
                 score += result.score;
                 if let Some(position) = result.earliest_body {
                     earliest_body =
@@ -2187,7 +2739,9 @@ fn evaluate_search_expr(
         SearchExpr::Or(items) => {
             let mut best: Option<SearchMatch> = None;
             for item in items {
-                if let Some(result) = evaluate_search_expr(entry, item, match_case) {
+                if let Some(result) =
+                    evaluate_search_expr_in(entry, item, match_case, body, body_offset)
+                {
                     let replace = best.is_none_or(|current| result.score > current.score);
                     if replace {
                         best = Some(result);
@@ -2197,7 +2751,7 @@ fn evaluate_search_expr(
             best
         }
         SearchExpr::Not(inner) => {
-            if evaluate_search_expr(entry, inner, match_case).is_some() {
+            if evaluate_search_expr_in(entry, inner, match_case, body, body_offset).is_some() {
                 None
             } else {
                 Some(SearchMatch {
@@ -2206,8 +2760,35 @@ fn evaluate_search_expr(
                 })
             }
         }
-        SearchExpr::Term(field, value) => evaluate_search_term(entry, *field, value, match_case),
+        SearchExpr::Scoped(scope, inner) => {
+            let mut best: Option<SearchMatch> = None;
+            for (offset, chunk) in scope_chunks(body, *scope) {
+                if let Some(result) =
+                    evaluate_search_expr_in(entry, inner, match_case, chunk, body_offset + offset)
+                {
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|current| result.score > current.score);
+                    if replace {
+                        best = Some(result);
+                    }
+                }
+            }
+            best
+        }
+        SearchExpr::Term(field, value) => {
+            evaluate_search_term_in(entry, *field, value, match_case, body, body_offset)
+        }
     }
+}
+
+fn evaluate_search_expr(
+    entry: &SearchEntry,
+    expr: &SearchExpr,
+    match_case: bool,
+) -> Option<SearchMatch> {
+    let body = entry_body(entry, match_case);
+    evaluate_search_expr_in(entry, expr, match_case, body, 0)
 }
 
 fn search_snapshot_json(root: &Path, snapshot: &VaultSnapshot, query: &str) -> String {
@@ -2302,12 +2883,17 @@ fn network_info_json(state: &AppState) -> String {
         .unwrap_or_default();
     let lan = state.lan_url.read().ok().and_then(|value| value.clone());
     format!(
-        "{{\"localUrl\":{},\"lanUrl\":{},\"readOnly\":{}}}",
+        "{{\"localUrl\":{},\"lanUrl\":{},\"readOnly\":{},\"allowRemoteWrite\":{}}}",
         json_string(&local),
         lan.as_deref()
             .map(json_string)
             .unwrap_or_else(|| "null".into()),
-        if state.read_only { "true" } else { "false" }
+        if state.read_only { "true" } else { "false" },
+        if state.allow_remote_write {
+            "true"
+        } else {
+            "false"
+        }
     )
 }
 
@@ -2569,10 +3155,27 @@ fn spawn_vault_watcher(state: &Arc<AppState>) {
     });
 }
 
-fn build_app_state(root: PathBuf, index_page: Option<PathBuf>, read_only: bool) -> Arc<AppState> {
+fn build_app_state(
+    root: PathBuf,
+    index_page: Option<PathBuf>,
+    read_only: bool,
+    allow_remote_write: bool,
+) -> Arc<AppState> {
     let token = session_token();
-    let config_json = UiConfig::load().to_json_with_options(&vault_name(&root), &token, read_only);
-    build_app_state_with_config_options(root, index_page, token, config_json, read_only)
+    let config_json = UiConfig::load().to_json_with_options_full(
+        &vault_name(&root),
+        &token,
+        read_only,
+        allow_remote_write,
+    );
+    build_app_state_with_full_options(
+        root,
+        index_page,
+        token,
+        config_json,
+        read_only,
+        allow_remote_write,
+    )
 }
 
 #[cfg(test)]
@@ -2585,12 +3188,24 @@ fn empty_app_state(
     empty_app_state_with_options(root, index_page, token, config_json, false)
 }
 
+#[cfg(test)]
 fn empty_app_state_with_options(
     root: PathBuf,
     index_page: Option<PathBuf>,
     token: String,
     config_json: String,
     read_only: bool,
+) -> Arc<AppState> {
+    empty_app_state_with_full_options(root, index_page, token, config_json, read_only, false)
+}
+
+fn empty_app_state_with_full_options(
+    root: PathBuf,
+    index_page: Option<PathBuf>,
+    token: String,
+    config_json: String,
+    read_only: bool,
+    allow_remote_write: bool,
 ) -> Arc<AppState> {
     let (files, stamps, dirs) = scan_vault_tree(&root);
     let index = VaultIndex::from_files(&root, &files);
@@ -2605,6 +3220,7 @@ fn empty_app_state_with_options(
         vault: RwLock::new(snapshot),
         index_page,
         read_only,
+        allow_remote_write,
         note_cache: Mutex::new(NoteCache::default()),
         note_cache_limit: env_cache_limit("VAULTLITE_NOTE_CACHE_MB", 8 * 1024 * 1024),
         frontmatter_cache: Mutex::new(frontmatter_cache),
@@ -2621,14 +3237,22 @@ fn empty_app_state_with_options(
     })
 }
 
-fn build_app_state_with_config_options(
+fn build_app_state_with_full_options(
     root: PathBuf,
     index_page: Option<PathBuf>,
     token: String,
     config_json: String,
     read_only: bool,
+    allow_remote_write: bool,
 ) -> Arc<AppState> {
-    let state = empty_app_state_with_options(root, index_page, token, config_json, read_only);
+    let state = empty_app_state_with_full_options(
+        root,
+        index_page,
+        token,
+        config_json,
+        read_only,
+        allow_remote_write,
+    );
     let initial = Arc::clone(&state);
     thread::spawn(move || {
         if rebuild_snapshot(&initial, false, true) {
@@ -3089,7 +3713,9 @@ fn code_line_flags(body: &str) -> Vec<bool> {
         }
         let content = line.trim_end_matches(['\r', '\n']);
         let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
-        if content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4 {
+        if (content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4)
+            && !list_item_line(content)
+        {
             flags[index] = true;
         }
     }
@@ -3240,7 +3866,9 @@ fn preprocess_obsidian(source: &str) -> Cow<'_, str> {
         }
         if !in_comment && inline_code_ticks == 0 {
             let spaces = content.bytes().take_while(|byte| *byte == b' ').count();
-            if content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4 {
+            if (content.starts_with('\t') || content[spaces..].starts_with('\t') || spaces >= 4)
+                && !list_item_line(content)
+            {
                 output.push_str(line);
                 continue;
             }
@@ -3381,33 +4009,181 @@ fn extract_block_section<'a>(body: &'a str, block_id: &str) -> Option<&'a str> {
         return None;
     }
     let marker = format!("^{}", id);
+    let lines = search_line_entries(body);
     let code_flags = code_line_flags(body);
-    let mut block_start = 0usize;
-    let mut line_start = 0usize;
-    for (line_index, line) in body.split_inclusive('\n').enumerate() {
-        if code_flags.get(line_index).copied().unwrap_or(false) {
-            line_start += line.len();
-            continue;
+    let marker_index = lines.iter().enumerate().find_map(|(index, (_, line))| {
+        if code_flags.get(index).copied().unwrap_or(false) {
+            return None;
         }
-        let raw = line.trim_end_matches(&['\r', '\n'][..]);
-        if raw.trim().is_empty() {
-            line_start += line.len();
-            block_start = line_start;
-            continue;
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        let position = trimmed.rfind(&marker)?;
+        if !trimmed[position + marker.len()..].is_empty() {
+            return None;
         }
-        let trimmed = raw.trim_end();
-        if let Some(position) = trimmed.rfind(&marker) {
-            let after = &trimmed[position + marker.len()..];
-            let before = &trimmed[..position];
-            let boundary = before.is_empty() || before.ends_with(' ') || before.ends_with('\t');
-            if after.trim().is_empty() && boundary {
-                let cut = line_start + position;
-                return Some(body[block_start..cut].trim_end());
+        let before = &trimmed[..position];
+        if before.is_empty() || before.ends_with(' ') || before.ends_with('\t') {
+            Some(index)
+        } else {
+            None
+        }
+    })?;
+
+    let slice_between = |start_index: usize, end_index: usize| -> &'a str {
+        let start = lines[start_index].0;
+        let end = if end_index < lines.len() {
+            lines[end_index].0
+        } else {
+            body.len()
+        };
+        body[start..end.min(body.len())].trim_end()
+    };
+    let list_block_end = |start_index: usize, indent: usize| -> usize {
+        let mut end_index = start_index + 1;
+        while end_index < lines.len() {
+            let current = lines[end_index].1;
+            if current.trim().is_empty() {
+                let mut next_nonblank = end_index + 1;
+                while next_nonblank < lines.len() && lines[next_nonblank].1.trim().is_empty() {
+                    next_nonblank += 1;
+                }
+                if next_nonblank < lines.len()
+                    && line_indent(lines[next_nonblank].1) > indent
+                    && !code_flags.get(next_nonblank).copied().unwrap_or(false)
+                {
+                    end_index = next_nonblank;
+                    continue;
+                }
+                break;
+            }
+            if code_flags.get(end_index).copied().unwrap_or(false) {
+                if line_indent(current) > indent {
+                    end_index += 1;
+                    continue;
+                }
+                break;
+            }
+            let current_indent = line_indent(current);
+            if heading_line(current).is_some() && current_indent <= indent {
+                break;
+            }
+            if list_item_line(current) && current_indent <= indent {
+                break;
+            }
+            if current_indent <= indent
+                && (starts_block_interrupt(current) || fence_opening(current).is_some())
+            {
+                break;
+            }
+            end_index += 1;
+        }
+        end_index
+    };
+
+    let marker_line = lines[marker_index].1;
+    if list_item_line(marker_line) {
+        let end_index = list_block_end(marker_index, line_indent(marker_line));
+        return Some(slice_between(marker_index, end_index));
+    }
+    let marker_indent = line_indent(marker_line);
+    if marker_indent > 0 {
+        let mut scan = marker_index;
+        while scan > 0 {
+            scan -= 1;
+            let candidate = lines[scan].1;
+            if candidate.trim().is_empty()
+                || code_flags.get(scan).copied().unwrap_or(false)
+                || heading_line(candidate).is_some()
+            {
+                break;
+            }
+            if list_item_line(candidate) {
+                let indent = line_indent(candidate);
+                if indent < marker_indent {
+                    let end_index = list_block_end(scan, indent);
+                    return Some(slice_between(scan, end_index));
+                }
+                if indent == 0 {
+                    break;
+                }
+                break;
             }
         }
-        line_start += line.len();
     }
-    None
+    if heading_line(marker_line).is_some() {
+        return Some(slice_between(marker_index, marker_index + 1));
+    }
+    if blockquote_content(marker_line).is_some() {
+        let mut start_index = marker_index;
+        while start_index > 0
+            && !code_flags.get(start_index - 1).copied().unwrap_or(false)
+            && blockquote_content(lines[start_index - 1].1).is_some()
+        {
+            start_index -= 1;
+        }
+        let mut end_index = marker_index + 1;
+        while end_index < lines.len()
+            && !code_flags.get(end_index).copied().unwrap_or(false)
+            && blockquote_content(lines[end_index].1).is_some()
+        {
+            end_index += 1;
+        }
+        return Some(slice_between(start_index, end_index));
+    }
+    let mut start_index = marker_index;
+    while start_index > 0 {
+        let previous_index = start_index - 1;
+        let previous = lines[previous_index].1;
+        if previous.trim().is_empty()
+            || code_flags.get(previous_index).copied().unwrap_or(false)
+            || heading_line(previous).is_some()
+            || list_item_line(previous)
+            || starts_block_interrupt(previous)
+            || fence_opening(previous).is_some()
+            || blockquote_content(previous).is_some()
+            || setext_heading_at(&lines, &code_flags, previous_index)
+        {
+            break;
+        }
+        start_index = previous_index;
+    }
+    Some(slice_between(start_index, marker_index + 1))
+}
+
+fn normalize_embedded_block(section: &str, block_id: &str) -> String {
+    let id = block_id.trim().trim_start_matches('^').trim();
+    let marker = format!("^{}", id);
+    let first_line = section.split('\n').next().unwrap_or("");
+    let indent = first_line.len() - first_line.trim_start_matches([' ', '\t']).len();
+    let mut output = String::with_capacity(section.len());
+    for line in section.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[content.len()..];
+        let mut consumed = 0usize;
+        let mut start = 0usize;
+        for (index, character) in content.char_indices() {
+            if consumed >= indent || !matches!(character, ' ' | '\t') {
+                start = index;
+                break;
+            }
+            consumed += character.len_utf8();
+            start = index + character.len_utf8();
+        }
+        let dedented = &content[start..];
+        let trimmed = dedented.trim_end_matches([' ', '\t']);
+        let cleaned = if !id.is_empty() && trimmed.ends_with(&marker) {
+            let before = &trimmed[..trimmed.len() - marker.len()];
+            if before.is_empty() || before.ends_with(' ') || before.ends_with('\t') {
+                before.trim_end_matches([' ', '\t'])
+            } else {
+                dedented
+            }
+        } else {
+            dedented
+        };
+        output.push_str(cleaned);
+        output.push_str(ending);
+    }
+    output
 }
 
 fn heading_anchor(fragment: &str) -> String {
@@ -3485,8 +4261,14 @@ fn embed_note(
     }
     let relative = path.strip_prefix(root).unwrap_or(path);
     let (_properties, body) = split_frontmatter(&source);
+    let normalized_block = heading
+        .filter(|value| value.starts_with('^'))
+        .and_then(|value| {
+            extract_block_section(body, value)
+                .map(|section| normalize_embedded_block(section, value))
+        });
     let body = match heading {
-        Some(heading) if heading.starts_with('^') => match extract_block_section(body, heading) {
+        Some(heading) if heading.starts_with('^') => match normalized_block.as_deref() {
             Some(section) => section,
             None => return embed_notice(root, path, &display_title, "Block not found."),
         },
@@ -3622,7 +4404,7 @@ fn rewrite_wikilinks<'a>(
                                 .map(|value| format!(" style=\"width:{}px;max-width:100%\"", value))
                                 .unwrap_or_default();
                             format!(
-                                "<img class=\"vault-image\" src=\"/asset/{}\" alt=\"{}\" loading=\"lazy\"{}>",
+                                "<a class=\"vault-image-link\" href=\"/image/{encoded}\"><img class=\"vault-image\" src=\"/asset/{}\" alt=\"{}\" loading=\"lazy\"{}></a>",
                                 encoded,
                                 esc(&alt),
                                 style
@@ -3785,7 +4567,7 @@ fn resolved_markdown_reference(
 ) -> String {
     if is_image(path) {
         if allow_image {
-            return format!("![{}](/asset/{})", label, encoded);
+            return format!("[![{}](/asset/{})](/image/{})", label, encoded, encoded);
         }
         return format!("[{}](/image/{})", label, encoded);
     }
@@ -4647,7 +5429,7 @@ fn file_encoded(root: &Path, path: &Path) -> String {
 
 fn file_actions_html(encoded: &str, meta: &str) -> String {
     format!(
-        "<div class=\"file-actions\"><span class=\"file-meta\">{}</span><a class=\"note-editor-button\" href=\"/download/{}\" download>Download</a><a class=\"note-editor-button\" href=\"/media/{}\" target=\"_blank\" rel=\"noopener\">View in browser</a></div>",
+        "<div class=\"file-details\"><span class=\"file-meta\">{}</span><div class=\"file-actions\"><a class=\"note-editor-button\" href=\"/download/{}\" download>Download</a><a class=\"note-editor-button\" href=\"/media/{}\" target=\"_blank\" rel=\"noopener\">View in browser</a></div></div>",
         esc(meta),
         encoded,
         encoded
@@ -4665,7 +5447,7 @@ fn render_image(root: &Path, path: &Path) -> String {
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview\">{actions}<img src=\"/asset/{encoded}\" alt=\"{}\" decoding=\"async\"></article>{backlinks}",
+            "<article class=\"file-preview\"><img src=\"/asset/{encoded}\" alt=\"{}\" decoding=\"async\">{actions}</article>{backlinks}",
             esc(&title)
         ),
     )
@@ -4682,7 +5464,7 @@ fn render_pdf(root: &Path, path: &Path) -> String {
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview pdf-viewer\">{actions}<iframe class=\"pdf-embed\" src=\"/media/{encoded}\" title=\"{}\" loading=\"eager\"></iframe></article>{backlinks}",
+            "<article class=\"file-preview pdf-viewer\"><iframe class=\"pdf-embed\" src=\"/media/{encoded}\" title=\"{}\" loading=\"eager\"></iframe>{actions}</article>{backlinks}",
             esc(&title)
         ),
     )
@@ -4699,7 +5481,7 @@ fn render_video(root: &Path, path: &Path) -> String {
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview media-viewer\">{actions}<video class=\"media-player\" controls preload=\"metadata\" playsinline src=\"/media/{encoded}\">Your browser cannot play this video. <a href=\"/download/{encoded}\">Download it instead.</a></video></article>{backlinks}"
+            "<article class=\"file-preview media-viewer\"><video class=\"media-player\" controls preload=\"metadata\" playsinline src=\"/media/{encoded}\">Your browser cannot play this video. <a href=\"/download/{encoded}\">Download it instead.</a></video>{actions}</article>{backlinks}"
         ),
     )
 }
@@ -4715,7 +5497,7 @@ fn render_audio(root: &Path, path: &Path) -> String {
     single_page(
         &title,
         &format!(
-            "<article class=\"file-preview media-viewer\">{actions}<audio class=\"media-player audio-player\" controls preload=\"metadata\" src=\"/media/{encoded}\">Your browser cannot play this audio. <a href=\"/download/{encoded}\">Download it instead.</a></audio></article>{backlinks}"
+            "<article class=\"file-preview media-viewer\"><audio class=\"media-player audio-player\" controls preload=\"metadata\" src=\"/media/{encoded}\">Your browser cannot play this audio. <a href=\"/download/{encoded}\">Download it instead.</a></audio>{actions}</article>{backlinks}"
         ),
     )
 }
@@ -4746,7 +5528,7 @@ fn render_code(root: &Path, path: &Path) -> Option<String> {
     Some(single_page(
         &title,
         &format!(
-            "<article class=\"file-preview code-preview\">{actions}<pre class=\"code-view\" tabindex=\"0\"><code data-code-view=\"true\" data-language=\"{}\" data-raw-url=\"/media/{encoded}\">{}</code></pre></article>{backlinks}",
+            "<article class=\"file-preview code-preview\"><pre class=\"code-view\" tabindex=\"0\"><code data-code-view=\"true\" data-language=\"{}\" data-raw-url=\"/media/{encoded}\">{}</code></pre>{actions}</article>{backlinks}",
             esc(language),
             esc(&source)
         ),
@@ -4857,9 +5639,6 @@ fn nav(root: &Path, current: &Path) -> String {
                         return None;
                     }
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') {
-                        return None;
-                    }
                     Some((entry, file_type, name))
                 })
                 .collect();
@@ -4870,9 +5649,11 @@ fn nav(root: &Path, current: &Path) -> String {
                 let path = entry.path();
                 let relative = path.strip_prefix(root).unwrap_or(&path);
                 let relative_text = normalized_rel(relative);
+                let hidden_entry = name.starts_with('.');
                 if file_type.is_dir() {
                     output.push_str(&format!(
-                        "<details class=\"folder\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\"><summary><span class=\"entry-icon\"><svg class=\"icon folder-closed\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><svg class=\"icon folder-open\" aria-hidden=\"true\"><use href=\"#i-folder-open\"/></svg></span><span class=\"entry-label\">{}</span></summary><div class=\"folder-children\">",
+                        "<details class=\"folder{}\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\"><summary><span class=\"entry-icon\"><svg class=\"icon folder-closed\" aria-hidden=\"true\"><use href=\"#i-folder\"/></svg><svg class=\"icon folder-open\" aria-hidden=\"true\"><use href=\"#i-folder-open\"/></svg></span><span class=\"entry-label\">{}</span></summary><div class=\"folder-children\">",
+                        if hidden_entry { " hidden-entry" } else { "" },
                         esc(&name.to_lowercase()),
                         esc(&relative_text.to_lowercase()),
                         esc(&relative_text),
@@ -4900,8 +5681,9 @@ fn nav(root: &Path, current: &Path) -> String {
                         name.clone()
                     };
                     output.push_str(&format!(
-                        "<a class=\"file{}\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\" href=\"{}\"{}><span class=\"entry-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#{}\"/></svg></span><span class=\"entry-label\">{}</span></a>",
-                        if is_current { " active" } else { "" },
+                        "<a class=\"file{} {}\" data-name=\"{}\" data-path=\"{}\" data-relative-path=\"{}\" href=\"{}\"{}><span class=\"entry-icon\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#{}\"/></svg></span><span class=\"entry-label\">{}</span></a>",
+                        if is_current { "active" } else { "" },
+                        if hidden_entry { "hidden-entry" } else { "visible-entry" },
                         esc(&label.to_lowercase()),
                         esc(&relative_text.to_lowercase()),
                         esc(&relative_text),
@@ -5357,12 +6139,24 @@ fn api_origin_allowed(request: &tiny_http::Request) -> bool {
         return false;
     };
     let origin = origin.trim();
-    let Some(authority) = origin.strip_prefix("http://") else {
+    let authority = if let Some(value) = origin.strip_prefix("http://") {
+        value
+    } else if let Some(value) = origin.strip_prefix("https://") {
+        value
+    } else {
         return false;
     };
     !authority.contains('/')
         && !authority.contains('@')
         && authority.eq_ignore_ascii_case(host.trim())
+}
+
+fn remote_write_route(route: &str) -> bool {
+    route.starts_with("/api/note/") || route.starts_with("/api/files/")
+}
+
+fn api_remote_access_allowed(from_loopback: bool, allow_remote_write: bool, route: &str) -> bool {
+    from_loopback || (allow_remote_write && remote_write_route(route))
 }
 
 fn api_authorized(request: &tiny_http::Request, state: &AppState) -> bool {
@@ -5606,14 +6400,245 @@ impl ArchiveMode {
     }
 }
 
+#[derive(Clone)]
+enum ArchivePattern {
+    Plain(String),
+    Regex(Regex),
+}
+
+impl ArchivePattern {
+    fn matches_extension(&self, extension: &str) -> bool {
+        match self {
+            ArchivePattern::Plain(value) => extension.eq_ignore_ascii_case(value),
+            ArchivePattern::Regex(regex) => {
+                regex.is_match(extension) || regex.is_match(&format!(".{extension}"))
+            }
+        }
+    }
+
+    fn matches_folder(&self, relative: &Path) -> bool {
+        let rel = normalized_rel(relative).replace('\\', "/").to_lowercase();
+        if rel.is_empty() {
+            return false;
+        }
+        match self {
+            ArchivePattern::Plain(value) => {
+                let value = value.trim_matches('/').to_lowercase();
+                if value.is_empty() {
+                    return false;
+                }
+                if value.contains('/') {
+                    rel == value
+                        || rel.starts_with(&format!("{value}/"))
+                        || rel.contains(&format!("/{value}/"))
+                        || rel.ends_with(&format!("/{value}"))
+                } else {
+                    rel.split('/').any(|part| part == value)
+                }
+            }
+            ArchivePattern::Regex(regex) => {
+                if regex.is_match(&rel) {
+                    return true;
+                }
+                let parts: Vec<&str> = rel.split('/').collect();
+                let mut joined = String::new();
+                for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                    if !joined.is_empty() {
+                        joined.push('/');
+                    }
+                    joined.push_str(part);
+                    if regex.is_match(&joined) || regex.is_match(&format!("{joined}/")) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn split_archive_patterns(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        while index < chars.len() && (chars[index].is_whitespace() || chars[index] == ',') {
+            index += 1;
+        }
+        if index >= chars.len() {
+            break;
+        }
+        if chars[index] == '/' {
+            if let Some(end) = regex_literal_scan(&chars, index) {
+                let after = end;
+                if after >= chars.len() || chars[after].is_whitespace() || chars[after] == ',' {
+                    tokens.push(chars[index..end].iter().collect());
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        let mut token = String::new();
+        while index < chars.len() && !chars[index].is_whitespace() && chars[index] != ',' {
+            if chars[index] == '\\' && index + 1 < chars.len() {
+                token.push(chars[index]);
+                token.push(chars[index + 1]);
+                index += 2;
+            } else {
+                token.push(chars[index]);
+                index += 1;
+            }
+        }
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn parse_archive_patterns(raw: &str, extension_mode: bool) -> Result<Vec<ArchivePattern>, String> {
+    let mut patterns = Vec::new();
+    for token in split_archive_patterns(raw) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((pattern, flags)) = regex_literal_parts(token) {
+            let regex = archive_regex(&pattern, &flags, token)?;
+            patterns.push(ArchivePattern::Regex(regex));
+            continue;
+        }
+        if extension_mode && token.starts_with('*') && !token.trim_start_matches('*').contains('*')
+        {
+            let normalized = token
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if !normalized.is_empty() {
+                patterns.push(ArchivePattern::Plain(normalized));
+            }
+            continue;
+        }
+        let regex_like = token
+            .contains(['|', '^', '$', '[', ']', '(', ')', '{', '}', '+', '?', '\\'])
+            || (token.contains('*') && !token.starts_with("*."));
+        if regex_like {
+            let regex = archive_regex(token, "", token)?;
+            patterns.push(ArchivePattern::Regex(regex));
+            continue;
+        }
+        if extension_mode {
+            let normalized = token
+                .trim()
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if !normalized.is_empty() {
+                patterns.push(ArchivePattern::Plain(normalized));
+            }
+        } else {
+            let normalized = token.trim_matches('/').replace('\\', "/");
+            if !normalized.is_empty() {
+                patterns.push(ArchivePattern::Plain(normalized));
+            }
+        }
+    }
+    Ok(patterns)
+}
+
+fn archive_regex(pattern: &str, flags: &str, source: &str) -> Result<Regex, String> {
+    if pattern.is_empty() {
+        return Err(format!("Archive regex is empty: {source}"));
+    }
+    let mut builder = RegexBuilder::new(pattern);
+    builder
+        .case_insensitive(true)
+        .multi_line(flags.contains('m'))
+        .dot_matches_new_line(flags.contains('s'))
+        .ignore_whitespace(flags.contains('x'))
+        .swap_greed(flags.contains('U'))
+        .size_limit(2 * 1024 * 1024);
+    builder
+        .build()
+        .map_err(|error| format!("Invalid archive regex {source:?}: {error}"))
+}
+
+fn archive_target_relative(raw: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(None);
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Archive path must stay inside the vault".into());
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(value) => clean.push(value),
+            _ => return Err("Archive path must stay inside the vault".into()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
+}
+
+fn resolve_archive_target(root: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
+    let Some(relative) = archive_target_relative(raw)? else {
+        return Ok(None);
+    };
+    let joined = root.join(&relative);
+    let metadata = fs::symlink_metadata(&joined)
+        .map_err(|_| "Selected archive file or folder was not found".to_string())?;
+    if metadata.file_type().is_symlink() {
+        return Err("Selected archive path cannot be a symlink".into());
+    }
+    let canonical = joined
+        .canonicalize()
+        .map_err(|_| "Selected archive file or folder was not found".to_string())?;
+    if !canonical.starts_with(root) || canonical == root {
+        return Err("Archive path must stay inside the vault".into());
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Selected archive path must be a file or folder".into());
+    }
+    Ok(Some(relative))
+}
+
 struct ArchiveFilter {
     mode: ArchiveMode,
-    include: HashSet<String>,
-    exclude: HashSet<String>,
+    include: Vec<ArchivePattern>,
+    exclude: Vec<ArchivePattern>,
+    include_folders: Vec<ArchivePattern>,
+    exclude_folders: Vec<ArchivePattern>,
+    target: Option<PathBuf>,
 }
 
 impl ArchiveFilter {
+    #[cfg(test)]
     fn from_request(mode: &str, include: &str, exclude: &str) -> Result<Self, String> {
+        Self::from_request_full(mode, include, exclude, "", "", None)
+    }
+
+    fn from_request_full(
+        mode: &str,
+        include: &str,
+        exclude: &str,
+        include_folders: &str,
+        exclude_folders: &str,
+        target: Option<&str>,
+    ) -> Result<Self, String> {
         let mode = match mode.trim().to_ascii_lowercase().as_str() {
             "notes" => ArchiveMode::Notes,
             "media" => ArchiveMode::Media,
@@ -5623,31 +6648,70 @@ impl ArchiveFilter {
         };
         Ok(Self {
             mode,
-            include: parse_extension_list(include),
-            exclude: parse_extension_list(exclude),
+            include: parse_archive_patterns(include, true)?,
+            exclude: parse_archive_patterns(exclude, true)?,
+            include_folders: parse_archive_patterns(include_folders, false)?,
+            exclude_folders: parse_archive_patterns(exclude_folders, false)?,
+            target: match target {
+                Some(value) => archive_target_relative(value)?,
+                None => None,
+            },
         })
     }
 
-    /// Whole-vault backups and custom archives with an empty include list keep
+    /// Whole-vault backups and custom archives with no positive filters keep
     /// hidden entries such as `.obsidian`. Notes/media presets skip dotfiles.
     fn include_hidden(&self) -> bool {
         self.mode == ArchiveMode::Whole
-            || (self.mode == ArchiveMode::Custom && self.include.is_empty())
+            || (self.mode == ArchiveMode::Custom
+                && self.include.is_empty()
+                && self.include_folders.is_empty())
+    }
+
+    fn explicitly_includes_hidden(&self, relative: &Path) -> bool {
+        !self.include_folders.is_empty()
+            && self
+                .include_folders
+                .iter()
+                .any(|pattern| pattern.matches_folder(relative))
     }
 
     fn matches(&self, relative: &Path) -> bool {
+        if self
+            .exclude_folders
+            .iter()
+            .any(|pattern| pattern.matches_folder(relative))
+        {
+            return false;
+        }
+        if !self.include_folders.is_empty()
+            && !self
+                .include_folders
+                .iter()
+                .any(|pattern| pattern.matches_folder(relative))
+        {
+            return false;
+        }
         let extension = archive_extension(relative);
+        let extension_included = self.include.is_empty()
+            || self
+                .include
+                .iter()
+                .any(|pattern| pattern.matches_extension(&extension));
+        let extension_excluded = self
+            .exclude
+            .iter()
+            .any(|pattern| pattern.matches_extension(&extension));
+        if !extension_included || extension_excluded {
+            return false;
+        }
         match self.mode {
             ArchiveMode::Notes => matches!(extension.as_str(), "md" | "markdown"),
             ArchiveMode::Media => {
                 !extension.is_empty() && !matches!(extension.as_str(), "md" | "markdown")
             }
             ArchiveMode::Whole => true,
-            ArchiveMode::Custom => {
-                let included = self.include.is_empty() || self.include.contains(&extension);
-                let excluded = self.exclude.contains(&extension);
-                included && !excluded
-            }
+            ArchiveMode::Custom => true,
         }
     }
 }
@@ -5657,23 +6721,6 @@ fn archive_extension(path: &Path) -> String {
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
-}
-
-fn parse_extension_list(raw: &str) -> HashSet<String> {
-    raw.split(|character: char| character == ',' || character.is_whitespace())
-        .filter_map(|part| {
-            let normalized = part
-                .trim()
-                .trim_start_matches('*')
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
-            if normalized.is_empty() {
-                None
-            } else {
-                Some(normalized)
-            }
-        })
-        .collect()
 }
 
 struct ArchiveEntry {
@@ -5742,10 +6789,16 @@ fn collect_archive_files(
         }
         let name_os = entry.file_name();
         let name_text = name_os.to_string_lossy();
-        if !include_hidden && name_text.starts_with('.') {
+        let path = entry.path();
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if !include_hidden
+            && name_text.starts_with('.')
+            && !filter.explicitly_includes_hidden(relative)
+        {
             continue;
         }
-        let path = entry.path();
         if file_type.is_dir() {
             collect_archive_files(
                 root,
@@ -5760,9 +6813,6 @@ fn collect_archive_files(
             if name_text.contains(".vaultlite-tmp-") {
                 continue;
             }
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
             if !filter.matches(relative) {
                 continue;
             }
@@ -5883,17 +6933,75 @@ fn build_archive(
     output_path: &Path,
     job: &Arc<Mutex<ArchiveJob>>,
 ) -> Result<(), String> {
+    let existed = output_path.exists();
+    let result = build_archive_inner(root, filter, output_path, job);
+    if result.is_err() && !existed {
+        let _ = fs::remove_file(output_path);
+    }
+    result
+}
+
+fn build_archive_inner(
+    root: &Path,
+    filter: &ArchiveFilter,
+    output_path: &Path,
+    job: &Arc<Mutex<ArchiveJob>>,
+) -> Result<(), String> {
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
-    collect_archive_files(
-        root,
-        root,
-        filter,
-        filter.include_hidden(),
-        &mut entries,
-        &mut total_bytes,
-        job,
-    )?;
+    if let Some(target) = filter.target.as_deref() {
+        let target_path = root.join(target);
+        let metadata = fs::symlink_metadata(&target_path)
+            .map_err(|_| "Selected archive path was not found".to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err("Selected archive path cannot be a symlink".into());
+        }
+        let canonical = target_path
+            .canonicalize()
+            .map_err(|_| "Selected archive path was not found".to_string())?;
+        if !canonical.starts_with(root) || canonical == root {
+            return Err("Archive path must stay inside the vault".into());
+        }
+        if metadata.is_file() {
+            let file_name = target
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !file_name.contains(".vaultlite-tmp-") && filter.matches(target) {
+                entries.push(ArchiveEntry {
+                    path: target_path,
+                    name: normalized_rel(target),
+                    size: metadata.len(),
+                });
+                total_bytes = metadata.len();
+            }
+        } else if metadata.is_dir() {
+            let target_hidden = target
+                .components()
+                .any(|component| component.as_os_str().to_string_lossy().starts_with('.'));
+            collect_archive_files(
+                root,
+                &target_path,
+                filter,
+                filter.include_hidden() || target_hidden,
+                &mut entries,
+                &mut total_bytes,
+                job,
+            )?;
+        } else {
+            return Err("Selected archive path must be a file or folder".into());
+        }
+    } else {
+        collect_archive_files(
+            root,
+            root,
+            filter,
+            filter.include_hidden(),
+            &mut entries,
+            &mut total_bytes,
+            job,
+        )?;
+    }
     let files_total = entries.len() as u64;
     update_archive_job(job, |progress| {
         progress.stage = "archiving".into();
@@ -6086,8 +7194,8 @@ fn archive_timestamp() -> String {
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}")
 }
 
-fn archive_filename(root: &Path, mode: &str) -> String {
-    let sanitized: String = vault_name(root)
+fn sanitize_archive_name_part(value: &str) -> String {
+    let sanitized: String = value
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
@@ -6097,8 +7205,26 @@ fn archive_filename(root: &Path, mode: &str) -> String {
             }
         })
         .collect();
-    let base = sanitized.trim_matches('-');
-    let base = if base.is_empty() { "vault" } else { base };
+    let trimmed = sanitized.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "vault".into()
+    } else {
+        trimmed
+    }
+}
+
+fn archive_filename_for(root: &Path, mode: &str, target: Option<&Path>) -> String {
+    let base = sanitize_archive_name_part(&vault_name(root));
+    if let Some(target) = target {
+        let target_name = target
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !target_name.is_empty() {
+            let part = sanitize_archive_name_part(&target_name);
+            return format!("{base}-{part}-{}.zip", archive_timestamp());
+        }
+    }
     format!("{base}-{mode}-{}.zip", archive_timestamp())
 }
 
@@ -6194,16 +7320,57 @@ fn start_archive_job(mut request: tiny_http::Request, state: &Arc<AppState>) {
         .get("exclude")
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or("");
-    let filter = match ArchiveFilter::from_request(mode, include, exclude) {
+    let include_folders = value
+        .get("includeFolders")
+        .or_else(|| value.get("include_folders"))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let exclude_folders = value
+        .get("excludeFolders")
+        .or_else(|| value.get("exclude_folders"))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let target_raw = value
+        .get("path")
+        .or_else(|| value.get("target"))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("");
+    let target = match resolve_archive_target(&state.root, target_raw) {
+        Ok(target) => target,
+        Err(error) => {
+            send_text(
+                request,
+                400,
+                format!("{{\"error\":{}}}", json_string(&error)),
+                "application/json; charset=utf-8",
+            );
+            return;
+        }
+    };
+    let target_text = target.as_deref().map(normalized_rel);
+    let filter = match ArchiveFilter::from_request_full(
+        mode,
+        include,
+        exclude,
+        include_folders,
+        exclude_folders,
+        target_text.as_deref(),
+    ) {
         Ok(filter) => filter,
         Err(error) => {
-            send_text(request, 400, error, "text/plain; charset=utf-8");
+            send_text(
+                request,
+                400,
+                format!("{{\"error\":{}}}", json_string(&error)),
+                "application/json; charset=utf-8",
+            );
             return;
         }
     };
     cleanup_archive_jobs(state);
     let job_id = session_token();
-    let filename = archive_filename(&state.root, filter.mode.as_str());
+    let filename =
+        archive_filename_for(&state.root, filter.mode.as_str(), filter.target.as_deref());
     let path = env::temp_dir().join(format!(
         "vaultlite-archive-{}-{}.zip",
         process::id(),
@@ -6332,6 +7499,13 @@ fn send_archive_job(request: tiny_http::Request, state: &Arc<AppState>, job_id: 
         return;
     }
     let Ok(file) = fs::File::open(&path) else {
+        if let Ok(mut jobs) = state.archive_jobs.lock() {
+            jobs.remove(job_id);
+        }
+        if let Ok(mut progress) = job.lock() {
+            progress.cancel_requested = true;
+            let _ = fs::remove_file(&progress.path);
+        }
         send_text(
             request,
             500,
@@ -7102,8 +8276,12 @@ fn update_commands_request(mut request: tiny_http::Request, state: &Arc<AppState
         return;
     }
     let ui = UiConfig::from_bindings(bindings);
-    let config_json =
-        ui.to_json_with_options(&vault_name(&state.root), &state.token, state.read_only);
+    let config_json = ui.to_json_with_options_full(
+        &vault_name(&state.root),
+        &state.token,
+        state.read_only,
+        state.allow_remote_write,
+    );
     if let Ok(mut guard) = state.config_json.write() {
         *guard = Arc::from(config_json.clone());
     }
@@ -7136,11 +8314,15 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         .remote_addr()
         .map(|address| address.ip().is_loopback())
         .unwrap_or(false);
-    if !from_loopback {
+    if !api_remote_access_allowed(from_loopback, state.allow_remote_write, route) {
         send_text(
             request,
             403,
-            "Local access only".into(),
+            if !from_loopback && state.allow_remote_write {
+                "Remote writing is disabled for this action".into()
+            } else {
+                "Local access only".into()
+            },
             "text/plain; charset=utf-8",
         );
         return;
@@ -7154,7 +8336,7 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
         );
         return;
     }
-    if state.read_only && (route.starts_with("/api/note/") || route.starts_with("/api/files/")) {
+    if state.read_only && remote_write_route(route) {
         send_text(
             request,
             403,
@@ -7791,8 +8973,13 @@ fn detect_lan_ip() -> Option<IpAddr> {
     None
 }
 
+#[cfg(test)]
 fn lan_url(ip: IpAddr, port: u16) -> String {
-    format!("http://{}/", SocketAddr::new(ip, port))
+    lan_url_scheme(ip, port, "http")
+}
+
+fn lan_url_scheme(ip: IpAddr, port: u16, scheme: &str) -> String {
+    format!("{scheme}://{}/", SocketAddr::new(ip, port))
 }
 
 fn bind_host(allow_lan: bool) -> &'static str {
@@ -7803,7 +8990,21 @@ fn bind_host(allow_lan: bool) -> &'static str {
     }
 }
 
-fn bind_local_server(port: u16, allow_lan: bool) -> Result<(Server, u16, Option<IpAddr>), String> {
+fn generate_https_config() -> Result<tiny_http::SslConfig, String> {
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .map_err(|error| format!("Cannot generate self-signed HTTPS certificate: {error}"))?;
+    Ok(tiny_http::SslConfig {
+        certificate: generated.cert.pem().into_bytes(),
+        private_key: generated.signing_key.serialize_pem().into_bytes(),
+    })
+}
+
+fn bind_local_server_with_tls(
+    port: u16,
+    allow_lan: bool,
+    use_https: bool,
+) -> Result<(Server, u16, Option<IpAddr>), String> {
     let bind_address = bind_host(allow_lan);
     let listener = TcpListener::bind((bind_address, port))
         .map_err(|error| format!("Cannot bind {bind_address}: {error}"))?;
@@ -7811,7 +9012,12 @@ fn bind_local_server(port: u16, allow_lan: bool) -> Result<(Server, u16, Option<
     // tiny_http flushes headers and body in separate writes. Without TCP_NODELAY,
     // keep-alive responses can stall ~40 ms waiting for delayed ACKs.
     set_listener_nodelay(&listener).map_err(|error| error.to_string())?;
-    let server = Server::from_listener(listener, None)
+    let ssl = if use_https {
+        Some(generate_https_config()?)
+    } else {
+        None
+    };
+    let server = Server::from_listener(listener, ssl)
         .map_err(|error| format!("Cannot start local server: {error}"))?;
     let lan_ip = if allow_lan { detect_lan_ip() } else { None };
     Ok((server, address.port(), lan_ip))
@@ -7859,6 +9065,8 @@ fn run_cli() {
     let mut port = 0u16;
     let mut allow_lan = false;
     let mut read_only = false;
+    let mut allow_remote_write = false;
+    let mut use_https = false;
     let mut open_browser = env::var_os("VAULTLITE_NO_OPEN").is_none();
 
     while let Some(argument) = arguments.next() {
@@ -7886,10 +9094,12 @@ fn run_cli() {
             }
             "--lan" => allow_lan = true,
             "--read-only" => read_only = true,
+            "--allow-remote-write" | "--remote-write" => allow_remote_write = true,
+            "--https" | "--tls" => use_https = true,
             "--no-open" => open_browser = false,
             "--help" | "-h" => {
                 println!(
-                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--read-only] [--no-open]"
+                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--read-only] [--allow-remote-write] [--https] [--no-open]"
                 );
                 return;
             }
@@ -7922,15 +9132,23 @@ fn run_cli() {
         None => None,
     };
 
-    let state = build_app_state(root.clone(), index, read_only);
+    if allow_remote_write && read_only {
+        eprintln!("Note: --allow-remote-write has no effect while --read-only is active.");
+    }
+    let state = build_app_state(root.clone(), index, read_only, allow_remote_write);
     eprintln!("Indexed {} vault files", state.snapshot().index.files.len());
 
-    let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        process::exit(1);
-    });
-    let url = format!("http://127.0.0.1:{}/", bound_port);
-    let lan_link = lan_ip.map(|ip| lan_url(ip, bound_port));
+    let (server, bound_port, lan_ip) = bind_local_server_with_tls(port, allow_lan, use_https)
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            process::exit(1);
+        });
+    let scheme = if use_https { "https" } else { "http" };
+    let url = format!("{scheme}://127.0.0.1:{}/", bound_port);
+    let lan_link = lan_ip.map(|ip| lan_url_scheme(ip, bound_port, scheme));
+    if use_https {
+        eprintln!("HTTPS uses an automatically generated self-signed certificate; your browser will show a certificate warning.");
+    }
     set_server_urls(&state, url.clone(), lan_link.clone());
     if allow_lan {
         eprintln!("{LAN_WARNING}");
@@ -8019,6 +9237,19 @@ fn start_server_for_vault_with_options(
     port: u16,
     read_only: bool,
 ) -> Result<RunningServer, String> {
+    start_server_for_vault_full_options(vault, index_page, allow_lan, port, read_only, false, false)
+}
+
+#[cfg(test)]
+fn start_server_for_vault_full_options(
+    vault: &Path,
+    index_page: Option<&str>,
+    allow_lan: bool,
+    port: u16,
+    read_only: bool,
+    allow_remote_write: bool,
+    use_https: bool,
+) -> Result<RunningServer, String> {
     let root = vault
         .canonicalize()
         .map_err(|e| format!("Cannot open vault: {e}"))?;
@@ -8032,15 +9263,26 @@ fn start_server_for_vault_with_options(
     };
 
     let token = "test-token".to_string();
-    let config_json =
-        UiConfig::default().to_json_with_options(&vault_name(&root), &token, read_only);
-    let state =
-        build_app_state_with_config_options(root.clone(), index, token, config_json, read_only);
+    let config_json = UiConfig::default().to_json_with_options_full(
+        &vault_name(&root),
+        &token,
+        read_only,
+        allow_remote_write,
+    );
+    let state = build_app_state_with_full_options(
+        root.clone(),
+        index,
+        token,
+        config_json,
+        read_only,
+        allow_remote_write,
+    );
 
     // Bind the requested port; zero lets the OS choose a free port.
-    let (server, bound_port, lan_ip) = bind_local_server(port, allow_lan)?;
-    let url = format!("http://127.0.0.1:{}/", bound_port);
-    let lan_url = lan_ip.map(|ip| lan_url(ip, bound_port));
+    let (server, bound_port, lan_ip) = bind_local_server_with_tls(port, allow_lan, use_https)?;
+    let scheme = if use_https { "https" } else { "http" };
+    let url = format!("{scheme}://127.0.0.1:{}/", bound_port);
+    let lan_url = lan_ip.map(|ip| lan_url_scheme(ip, bound_port, scheme));
     set_server_urls(&state, url.clone(), lan_url.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
@@ -8201,7 +9443,14 @@ impl Drop for ChildServer {
 fn extract_url_after(line: &str, marker: &str) -> Option<String> {
     let marker_at = line.find(marker)?;
     let rest = &line[marker_at + marker.len()..];
-    let url_at = rest.find("http://")?;
+    let https_at = rest.find("https://");
+    let http_at = rest.find("http://");
+    let url_at = match (https_at, http_at) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }?;
     let url_rest = &rest[url_at..];
     let end = url_rest
         .find(|character: char| character.is_whitespace())
@@ -8215,6 +9464,8 @@ fn start_server_process(
     index_page: Option<&str>,
     allow_lan: bool,
     read_only: bool,
+    allow_remote_write: bool,
+    use_https: bool,
     port: u16,
 ) -> Result<ChildServer, String> {
     use std::io::{BufRead, BufReader};
@@ -8235,6 +9486,12 @@ fn start_server_process(
     }
     if read_only {
         command.arg("--read-only");
+    }
+    if allow_remote_write {
+        command.arg("--allow-remote-write");
+    }
+    if use_https {
+        command.arg("--https");
     }
     command.arg("--no-open");
     command.env("VAULTLITE_HEADLESS", "1");
@@ -8348,6 +9605,8 @@ struct VaultLiteDesktop {
     port: String,
     allow_lan: bool,
     read_only: bool,
+    allow_remote_write: bool,
+    use_https: bool,
     server: Option<ChildServer>,
     status: String,
     preferences: LauncherPreferences,
@@ -8364,6 +9623,8 @@ impl Default for VaultLiteDesktop {
             port: "0".into(),
             allow_lan: false,
             read_only: false,
+            allow_remote_write: false,
+            use_https: false,
             server: None,
             status: "Choose an Obsidian vault or select a recent one.".into(),
             preferences,
@@ -8508,11 +9769,33 @@ impl eframe::App for VaultLiteDesktop {
                 !running,
                 egui::Checkbox::new(&mut self.read_only, "Read-only mode (disable editing and file changes)"),
             );
+            ui.add_enabled(
+                !running,
+                egui::Checkbox::new(
+                    &mut self.allow_remote_write,
+                    "Allow remote writing (LAN devices can edit notes and files)",
+                ),
+            );
+            ui.add_enabled(
+                !running,
+                egui::Checkbox::new(&mut self.use_https, "Serve over HTTPS (self-signed certificate)"),
+            );
             if self.allow_lan {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(LAN_WARNING)
                             .color(egui::Color32::from_rgb(200, 80, 50)),
+                    )
+                    .wrap(),
+                );
+            }
+            if self.allow_remote_write {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Remote writing is enabled: devices on your LAN can edit this vault when they have the page URL/token. Only use this on trusted networks.",
+                        )
+                        .color(egui::Color32::from_rgb(200, 80, 50)),
                     )
                     .wrap(),
                 );
@@ -8530,6 +9813,8 @@ impl eframe::App for VaultLiteDesktop {
                                     Some(&self.homepage),
                                     self.allow_lan,
                                     self.read_only,
+                                    self.allow_remote_write,
+                                    self.use_https,
                                     port,
                                 ) {
                                     Ok(server) => {
@@ -8558,7 +9843,9 @@ impl eframe::App for VaultLiteDesktop {
             ui.add_space(12.0); ui.separator();
             ui.add(egui::Label::new(self.status.as_str()).selectable(true).wrap());
             ui.add_space(6.0);
-            let footer = if self.server.is_some() && self.allow_lan {
+            let footer = if self.server.is_some() && self.allow_lan && self.allow_remote_write {
+                "LAN access and remote writing are active: devices on your local network can read and edit this vault. Your vault is not uploaded anywhere."
+            } else if self.server.is_some() && self.allow_lan {
                 "LAN access is active: devices on your local network can read this vault. Your vault is not uploaded anywhere."
             } else {
                 "By default the server is available only on this computer (127.0.0.1). Your vault is not uploaded anywhere."

@@ -7,7 +7,8 @@ description = "A tiny local web browser for Obsidian vaults"
 license = "MIT"
 
 [dependencies]
-tiny_http = "0.12"
+tiny_http = { version = "0.12", features = ["ssl-rustls"] }
+rcgen = "=0.14.6"
 pulldown-cmark = "0.12"
 percent-encoding = "2"
 regex = "1"

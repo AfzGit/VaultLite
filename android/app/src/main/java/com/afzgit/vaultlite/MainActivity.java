@@ -47,6 +47,7 @@ public class MainActivity extends Activity {
     private Button safSyncButton;
     private CheckBox lanCheckBox;
     private CheckBox readOnlyCheckBox;
+    private CheckBox remoteWriteCheckBox;
     private TextView lanWarningView;
     private TextView statusView;
     private LinearLayout launcherPanel;
@@ -55,6 +56,7 @@ public class MainActivity extends Activity {
     private volatile String lastLocalUrl;
     private volatile String lastLanUrl;
     private String loadedLocalUrl;
+    private boolean qrShownForSession;
     private BroadcastReceiver statusReceiver;
 
     @Override
@@ -132,24 +134,32 @@ public class MainActivity extends Activity {
         lanCheckBox.setText("Allow LAN access (0.0.0.0)");
         lanCheckBox.setChecked(preferences.getBoolean("lan", false));
         lanWarningView = new TextView(this);
-        lanWarningView.setText(
-                "Warning: anyone on your local network can read this vault while LAN access is active.");
         lanWarningView.setTextColor(0xFFC85032);
         lanWarningView.setPadding(padding, 0, padding, padding);
-        lanWarningView.setVisibility(lanCheckBox.isChecked() ? View.VISIBLE : View.GONE);
         lanCheckBox.setOnCheckedChangeListener((button, checked) -> {
             preferences.edit().putBoolean("lan", checked).apply();
-            lanWarningView.setVisibility(checked ? View.VISIBLE : View.GONE);
+            updateLanWarning();
         });
         readOnlyCheckBox = new CheckBox(this);
         readOnlyCheckBox.setText("Read-only mode (disable editing and file changes)");
         readOnlyCheckBox.setChecked(preferences.getBoolean("read_only", false));
         readOnlyCheckBox.setOnCheckedChangeListener((button, checked) -> {
             preferences.edit().putBoolean("read_only", checked).apply();
+            if (remoteWriteCheckBox != null) {
+                remoteWriteCheckBox.setEnabled(!checked);
+            }
             if (safSyncButton.getVisibility() == View.VISIBLE) {
                 safSyncButton.setEnabled(!checked);
             }
         });
+        remoteWriteCheckBox = new CheckBox(this);
+        remoteWriteCheckBox.setText("Allow remote writing (LAN devices can edit notes)");
+        remoteWriteCheckBox.setChecked(preferences.getBoolean("allow_remote_write", false));
+        remoteWriteCheckBox.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean("allow_remote_write", checked).apply();
+            updateLanWarning();
+        });
+        updateLanWarning();
         if (!preferences.getString("saf_uri", "").isEmpty()) {
             safSyncButton.setVisibility(View.VISIBLE);
         }
@@ -217,6 +227,7 @@ public class MainActivity extends Activity {
         launcherPanel.addView(lanCheckBox);
         launcherPanel.addView(lanWarningView);
         launcherPanel.addView(readOnlyCheckBox);
+        launcherPanel.addView(remoteWriteCheckBox);
         launcherPanel.addView(statusView);
 
         webView.setVisibility(View.GONE);
@@ -283,6 +294,10 @@ public class MainActivity extends Activity {
                 loadedLocalUrl = lastLocalUrl;
                 webView.loadUrl(lastLocalUrl);
             }
+            if (lastLanUrl != null && !qrShownForSession) {
+                qrShownForSession = true;
+                showServerQrDialog(lastLocalUrl);
+            }
             setControlsEnabled(true);
         } else if (active) {
             statusView.setText(VaultLiteServerService.getStatusText());
@@ -293,6 +308,35 @@ public class MainActivity extends Activity {
         if (launcherPanel != null) {
             launcherPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
         }
+    }
+
+    private void updateLanWarning() {
+        if (lanWarningView == null || lanCheckBox == null) return;
+        boolean lan = lanCheckBox.isChecked();
+        boolean remoteWrite = remoteWriteCheckBox != null && remoteWriteCheckBox.isChecked();
+        if (!lan) {
+            lanWarningView.setVisibility(View.GONE);
+            return;
+        }
+        lanWarningView.setText(remoteWrite
+                ? "Warning: anyone on your local network can read and edit this vault while LAN access and remote writing are active."
+                : "Warning: anyone on your local network can read this vault while LAN access is active.");
+        lanWarningView.setVisibility(View.VISIBLE);
+    }
+
+    private void showServerQrDialog(String localUrl) {
+        if (isFinishing() || localUrl == null || !localUrl.startsWith("http://")) return;
+        WebView qrView = new WebView(this);
+        qrView.getSettings().setJavaScriptEnabled(false);
+        qrView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        qrView.loadUrl(localUrl + "qr");
+        new AlertDialog.Builder(this)
+                .setTitle("VaultLite server running")
+                .setView(qrView)
+                .setPositiveButton("Open in browser", (dialog, which) -> openInBrowser())
+                .setNegativeButton("Close", null)
+                .show();
     }
 
     private int dp(int value) {
@@ -538,11 +582,13 @@ public class MainActivity extends Activity {
                 .putString("vault", path)
                 .putString("port", String.valueOf(port))
                 .putBoolean("read_only", readOnlyCheckBox.isChecked())
+                .putBoolean("allow_remote_write", remoteWriteCheckBox.isChecked())
                 .apply();
         requestNotificationPermissionIfNeeded();
         setControlsEnabled(false);
         lastLocalUrl = null;
         lastLanUrl = null;
+        qrShownForSession = false;
         browserButton.setEnabled(false);
         shareButton.setVisibility(View.GONE);
         statusView.setText("Starting VaultLite server…");
@@ -551,7 +597,8 @@ public class MainActivity extends Activity {
                 path,
                 port,
                 lanCheckBox.isChecked(),
-                readOnlyCheckBox.isChecked());
+                readOnlyCheckBox.isChecked(),
+                remoteWriteCheckBox.isChecked());
     }
 
     private void setControlsEnabled(boolean enabled) {
@@ -561,6 +608,7 @@ public class MainActivity extends Activity {
         portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);
         readOnlyCheckBox.setEnabled(enabled);
+        remoteWriteCheckBox.setEnabled(enabled && !readOnlyCheckBox.isChecked());
         if (safSyncButton.getVisibility() == View.VISIBLE) {
             safSyncButton.setEnabled(enabled && !readOnlyCheckBox.isChecked());
         }

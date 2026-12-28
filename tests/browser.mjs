@@ -92,6 +92,18 @@ await writeFile(
   path.join(vault, 'photo.png'),
   Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nG0AAAAASUVORK5CYII=', 'base64'),
 );
+await writeFile(
+  path.join(vault, 'Nested.md'),
+  '# Nested\n\n- ROOTBULLET item\n  - PARENTBULLET item\n    - TARGETBULLET item ^nested\n      - CHILDONEBULLET\n      - CHILDTWOBULLET\n    - SIBLINGSAMEBULLET\n- ROOTSIBLINGBULLET\n',
+);
+await writeFile(path.join(vault, 'EmbedRef.md'), 'BEFOREMARK paragraph.\n\n![[Nested#^nested]]\n\nAFTERMARK paragraph.\n');
+await writeFile(path.join(vault, 'Wide.md'), '# Wide\n\n| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n');
+await writeFile(
+  path.join(vault, 'SearchScope.md'),
+  '# Scope\n\nlinealpha linebeta\n\nblockalpha\nblockbeta\n\n# Next\n\nsectionone\n\nsectiontwo\n',
+);
+await writeFile(path.join(vault, 'RegexNote.md'), '# Regex\n\nOrder 2026-12-28 with Cat and foo bar.\n');
+await writeFile(path.join(vault, '.Hidden.md'), '# Hidden\n\nhidden secret.\n');
 
 const server = spawn(binaryPath, ['--vault', vault, '--port', '0', '--no-open'], {
   env: {
@@ -246,6 +258,88 @@ try {
   await page.fill('#vault-search', '');
   await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
 
+  // New Obsidian search operators and regular expressions.
+  await page.fill('#vault-search', 'line:(linealpha linebeta)');
+  await page.waitForSelector('#content-search-results .search-result');
+  assert((await page.locator('#content-search-results').innerText()).includes('SearchScope'));
+  await page.fill('#vault-search', 'block:(blockalpha blockbeta)');
+  await page.waitForSelector('#content-search-results .search-result');
+  assert((await page.locator('#content-search-results').innerText()).includes('SearchScope'));
+  await page.fill('#vault-search', 'section:(sectionone sectiontwo)');
+  await page.waitForSelector('#content-search-results .search-result');
+  assert((await page.locator('#content-search-results').innerText()).includes('SearchScope'));
+  await page.fill('#vault-search', '/2026-\\d{2}-\\d{2}/');
+  await page.waitForSelector('#content-search-results .search-result');
+  assert((await page.locator('#content-search-results').innerText()).includes('RegexNote'));
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+
+  // Left-sidebar text search is togglable.
+  await page.click('#vault-search-toggle');
+  assert.equal(await page.locator('#vault-search-row').isVisible(), false);
+  await page.click('#vault-search-toggle');
+  await page.waitForSelector('#vault-search-row:not([hidden])');
+
+  // Quick switcher popup (Ctrl+O) navigates by fuzzy path/file name.
+  await page.keyboard.press('Control+o');
+  await page.waitForSelector('#quick-switcher:not([hidden])');
+  await page.fill('#quick-switcher-input', 'Deep');
+  await page.waitForSelector('#quick-switcher .quick-switcher-option');
+  assert((await page.locator('#quick-switcher .quick-switcher-option').first().innerText()).includes('Deep'));
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#quick-switcher', { state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'Deep');
+  assert((await page.evaluate(() => decodeURIComponent(location.pathname))).includes('/note/Folder/Deep.md'));
+
+  // Text search inside the quick-switcher view.
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'quick-switcher view');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Search vault text in quick-switcher view' }).click();
+  await page.waitForSelector('#quick-switcher:not([hidden])');
+  assert.equal(await page.locator('.quick-switcher-tab[data-switcher-mode="search"]').getAttribute('aria-selected'), 'true');
+  await page.fill('#quick-switcher-input', 'xylophone');
+  await page.waitForSelector('#quick-switcher .search-result-title');
+  assert((await page.locator('#quick-switcher .quick-switcher-option').first().innerText()).includes('Home'));
+  await page.locator('#quick-switcher .quick-switcher-option').first().click();
+  await page.waitForSelector('#quick-switcher', { state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'Home');
+
+  // Settings modal: theme selection, hidden files toggle, shortcut editor link.
+  assert.equal(await page.locator('#theme-toggle').count(), 0);
+  await page.click('#settings-toggle');
+  await page.waitForSelector('#settings-dialog:not([hidden])');
+  await page.check('input[name="settings-theme"][value="light"]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
+  await page.check('input[name="settings-theme"][value="dark"]');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  const hiddenFolder = page.locator('#vault-tree details.folder[data-relative-path=".obsidian"]');
+  const hiddenFile = page.locator('#vault-tree a.file[data-relative-path=".Hidden.md"]');
+  assert.equal(await hiddenFolder.isVisible(), false);
+  await page.check('#settings-show-hidden');
+  await page.waitForSelector('body.show-hidden');
+  assert.equal(await hiddenFolder.isVisible(), true);
+  assert.equal(await hiddenFile.isVisible(), true);
+  await page.uncheck('#settings-show-hidden');
+  assert.equal(await hiddenFolder.isVisible(), false);
+  await page.click('#settings-shortcuts');
+  await page.waitForSelector('#shortcuts-dialog:not([hidden])');
+  await page.click('#shortcuts-close');
+  await page.waitForSelector('#shortcuts-dialog', { state: 'hidden' });
+  assert(await page.locator('#settings-dialog').isVisible());
+  await page.click('#settings-done');
+  await page.waitForSelector('#settings-dialog', { state: 'hidden' });
+
+  // Print note command calls the browser print dialog.
+  await page.evaluate(() => { window.__printCalls = 0; window.print = () => { window.__printCalls += 1; }; });
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'print note');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Print note' }).click();
+  assert.equal(await page.evaluate(() => window.__printCalls), 1);
+
   // Bases views, filters, formulas, sorting, and view links.
   await page.goto(serverUrl + 'base/Work%2Ebase');
   await page.waitForSelector('.base-table');
@@ -391,9 +485,53 @@ try {
   await page.selectOption('.local-graph-depth', '2');
   await page.waitForSelector('.local-graph-body canvas');
 
-  // Image view hydrates backlinks.
+  // Block embeds include only the target bullet and nested sub-bullets in place.
+  await page.goto(serverUrl + 'note/EmbedRef%2Emd');
+  await page.waitForSelector('.note-embed');
+  const embedText = await page.locator('.note-embed').innerText();
+  assert(embedText.includes('TARGETBULLET'));
+  assert(embedText.includes('CHILDONEBULLET'));
+  assert(embedText.includes('CHILDTWOBULLET'));
+  assert(!embedText.includes('ROOTBULLET'));
+  assert(!embedText.includes('PARENTBULLET'));
+  assert(!embedText.includes('SIBLINGSAMEBULLET'));
+  const articleText = await page.locator('.layout article').innerText();
+  assert(articleText.indexOf('BEFOREMARK') < articleText.indexOf('TARGETBULLET'));
+  assert(articleText.indexOf('TARGETBULLET') < articleText.indexOf('AFTERMARK'));
+  await page.goto(serverUrl + 'note/Wide%2Emd');
+  await page.waitForSelector('article table.wide-table');
+  const tableLayout = await page.evaluate(() => {
+    const table = document.querySelector('article table.wide-table');
+    const article = document.querySelector('article');
+    return {
+      display: getComputedStyle(table).display,
+      tableWidth: table.getBoundingClientRect().width,
+      articleWidth: article.getBoundingClientRect().width,
+    };
+  });
+  assert.equal(tableLayout.display, 'table');
+  assert(tableLayout.tableWidth >= tableLayout.articleWidth - 2, JSON.stringify(tableLayout));
+
+  // Images inside notes open the VaultLite image viewer.
+  await page.goto(serverUrl + 'note/Media%2Emd');
+  await page.waitForSelector('article .vault-image');
+  await page.locator('article .vault-image').click();
+  await page.waitForFunction(() => decodeURIComponent(location.pathname).includes('/image/photo.png'));
+  await page.waitForSelector('.file-preview img');
+
+  // Image view hydrates backlinks and puts actions below the image.
   await page.goto(serverUrl + 'image/photo%2Epng');
   await page.waitForFunction(() => document.getElementById('backlinks')?.textContent.includes('Media'));
+  const viewerLayout = await page.evaluate(() => {
+    const img = document.querySelector('.file-preview img');
+    const details = document.querySelector('.file-details');
+    const imageBox = img.getBoundingClientRect();
+    const detailsBox = details.getBoundingClientRect();
+    return { imageBottom: imageBox.bottom, detailsTop: detailsBox.top };
+  });
+  assert(viewerLayout.detailsTop >= viewerLayout.imageBottom - 1, JSON.stringify(viewerLayout));
+  assert.equal(await page.locator('.file-details .file-actions a', { hasText: 'Download' }).count(), 1);
+  assert.equal(await page.locator('.file-details .file-actions a', { hasText: 'View in browser' }).count(), 1);
 
   // Unsupported file fallback page with Download and View in browser.
   await page.goto(serverUrl + 'file/unsupported%2Ebin');
@@ -457,10 +595,13 @@ try {
   await page.waitForSelector('#command-palette:not([hidden])');
   await page.fill('#command-input', 'archive');
   await page.waitForSelector('.command-option');
-  assert((await page.locator('.command-option').first().innerText()).includes('Archive and download vault'));
+  assert((await page.locator('.command-option').first().innerText()).includes('Archive/Compress'));
   await page.locator('.command-option').first().click();
   await page.waitForSelector('#archive-dialog:not([hidden])');
+  assert.equal(await page.locator('#archive-title').innerText(), 'Archive/Compress');
   assert.equal(await page.locator('input[name="archive-mode"]').count(), 4);
+  assert.equal(await page.locator('#archive-include-folders').count(), 1);
+  assert.equal(await page.locator('#archive-exclude-folders').count(), 1);
   assert.equal(await page.locator('#archive-custom-options').isVisible(), false);
   await page.check('input[name="archive-mode"][value="custom"]');
   await page.waitForSelector('#archive-custom-options:not([hidden])');
@@ -478,6 +619,55 @@ try {
   assert(!archiveBytes.includes(Buffer.from('excluded.pdf')));
   assert(!archiveBytes.includes(Buffer.from('PDFSENTINEL-EXCLUDED')));
   assert(!archiveBytes.includes(Buffer.from('.obsidian/app.json')));
+  await page.click('#archive-cancel');
+  await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
+
+  // Folder/file context menu download and archive actions.
+  await page.goto(serverUrl + 'note/Other%2Emd');
+  await page.waitForSelector('.note-title');
+  const otherLink = page.locator('#vault-tree a.file', { hasText: 'Other' }).first();
+  await otherLink.click({ button: 'right' });
+  await page.waitForSelector('#tree-menu:not([hidden])');
+  assert((await page.locator('#tree-menu').innerText()).includes('Download'));
+  assert((await page.locator('#tree-menu').innerText()).includes('Archive and download'));
+  const contextDownloadPromise = page.waitForEvent('download');
+  await page.locator('#tree-menu button', { hasText: /^Download$/ }).click();
+  const contextDownload = await contextDownloadPromise;
+  assert.equal(contextDownload.suggestedFilename(), 'Other.md');
+  const folderSummary = page.locator('#vault-tree details.folder[data-relative-path="Folder"] > summary').first();
+  await folderSummary.click({ button: 'right' });
+  await page.waitForSelector('#tree-menu:not([hidden])');
+  assert(!(await page.locator('#tree-menu').innerText()).split('\n').includes('Download'));
+  assert((await page.locator('#tree-menu').innerText()).includes('Archive and download'));
+  const folderArchivePromise = page.waitForEvent('download', { timeout: 15000 });
+  await page.locator('#tree-menu button', { hasText: 'Archive and download' }).click();
+  await page.waitForSelector('#archive-dialog:not([hidden])');
+  assert((await page.locator('#archive-target').innerText()).includes('Folder'));
+  const folderArchive = await folderArchivePromise;
+  await page.waitForFunction(() => document.getElementById('archive-stage')?.textContent === 'Archive downloaded');
+  const folderZip = await readFile(await folderArchive.path());
+  assert(folderZip.includes(Buffer.from('Folder/Deep.md')));
+  assert(!folderZip.includes(Buffer.from('Home.md')));
+  await page.click('#archive-cancel');
+  await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
+
+  // Archive selected command uses the quick-switcher path picker.
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'selected file or folder');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Archive/Compress selected file or folder' }).click();
+  await page.waitForSelector('#quick-switcher:not([hidden]) .quick-switcher-dialog.is-picker');
+  await page.fill('#quick-switcher-input', 'Deep');
+  await page.waitForSelector('#quick-switcher .quick-switcher-option');
+  const pickerArchivePromise = page.waitForEvent('download', { timeout: 15000 });
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#archive-dialog:not([hidden])');
+  assert((await page.locator('#archive-target').innerText()).includes('Folder/Deep.md'));
+  const pickerArchive = await pickerArchivePromise;
+  await page.waitForFunction(() => document.getElementById('archive-stage')?.textContent === 'Archive downloaded');
+  const pickerZip = await readFile(await pickerArchive.path());
+  assert(pickerZip.includes(Buffer.from('Folder/Deep.md')));
   await page.click('#archive-cancel');
   await page.waitForFunction(() => document.getElementById('archive-dialog').hidden);
 
@@ -516,10 +706,17 @@ try {
   const androidPage = await androidContext.newPage();
   androidPage.on('pageerror', error => errors.push(String(error)));
   await androidPage.goto(serverUrl + 'note/Home%2Emd');
-  await androidPage.waitForSelector('#android-launcher-toggle:not([hidden])');
+  await androidPage.waitForSelector('#android-launcher-toggle:not([hidden])', { state: 'attached' });
+  assert.equal(await androidPage.locator('#android-launcher-toggle').evaluate(node => !!node.closest('nav')), true);
+  assert.equal(await androidPage.locator('#android-launcher-toggle').isVisible(), false);
+  await androidPage.click('#show-sidebar');
+  await androidPage.waitForSelector('body.nav-drawer-open');
+  await androidPage.locator('#android-launcher-toggle').waitFor({ state: 'visible' });
   assert(await androidPage.locator('#android-launcher-toggle').isVisible());
   await androidPage.click('#android-launcher-toggle');
   assert.equal(await androidPage.evaluate(() => window.__androidToggles), 1);
+  await androidPage.mouse.click(380, 400);
+  await androidPage.waitForFunction(() => !document.body.classList.contains('nav-drawer-open'));
   await androidPage.click('#open-command-palette');
   await androidPage.waitForSelector('#command-palette:not([hidden])');
   await androidPage.fill('#command-input', 'vault selector');
@@ -536,6 +733,9 @@ try {
   await mobile.goto(serverUrl + 'note/Home%2Emd');
   await mobile.waitForSelector('.note-title');
   assert.equal(await mobile.evaluate(() => document.documentElement.dataset.navHidden), 'true');
+  assert.equal(await mobile.locator('#sidebar-smaller').isVisible(), false);
+  assert.equal(await mobile.locator('#sidebar-larger').isVisible(), false);
+  assert.equal(await mobile.locator('[data-toc-resize]').first().isVisible(), false);
   await mobile.click('#show-sidebar');
   await mobile.waitForSelector('body.nav-drawer-open');
   assert(await mobile.locator('#nav-backdrop').isVisible());
@@ -632,6 +832,64 @@ try {
     await readOnlyContext.close();
   } finally {
     readOnlyServer.kill();
+  }
+
+  // HTTPS server mode: page loads, API save works with a matching HTTPS Origin, and LAN settings report remote-write flag.
+  const httpsServer = spawn(binaryPath, [
+    '--vault', vault,
+    '--port', '0',
+    '--no-open',
+    '--https',
+    '--lan',
+    '--allow-remote-write',
+  ], {
+    env: {
+      ...process.env,
+      VAULTLITE_COMMANDS_FILE: path.join(configDir, 'commands.conf'),
+      VAULTLITE_CONFIG_DIR: configDir,
+      VAULTLITE_BACKUP_DIR: backupsDir,
+      VAULTLITE_WATCH_MS: '150',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let httpsUrl = null;
+  let httpsLog = '';
+  httpsServer.stdout.on('data', chunk => {
+    const match = chunk.toString().match(/https:\/\/127\.0\.0\.1:\d+\//);
+    if (match) httpsUrl = match[0];
+  });
+  httpsServer.stderr.on('data', chunk => { httpsLog += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 15000;
+    while (!httpsUrl && Date.now() < deadline) {
+      if (httpsServer.exitCode !== null || httpsServer.signalCode !== null) {
+        throw new Error('HTTPS server exited early: ' + httpsLog);
+      }
+      await sleep(40);
+    }
+    if (!httpsUrl) throw new Error('HTTPS server did not print its URL: ' + httpsLog);
+    const httpsContext = await browser.newContext({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: true });
+    const httpsPage = await httpsContext.newPage();
+    httpsPage.on('pageerror', error => errors.push(String(error)));
+    await httpsPage.goto(httpsUrl + 'note/Other%2Emd');
+    await httpsPage.waitForSelector('.note-title');
+    const httpsInfo = await httpsPage.evaluate(async () => {
+      const info = await (await fetch('/network-info')).json();
+      const token = window.__VAULTLITE_CONFIG__.token;
+      const response = await fetch('/api/note/Other%2Emd', {
+        method: 'POST',
+        headers: { 'X-VaultLite-Token': token, 'Content-Type': 'text/plain' },
+        body: '# Other\n\nSaved over HTTPS.\n',
+      });
+      return { info, status: response.status };
+    });
+    assert(httpsInfo.info.localUrl.startsWith('https://127.0.0.1:'));
+    assert.equal(httpsInfo.info.allowRemoteWrite, true);
+    assert.equal(httpsInfo.status, 200);
+    assert((await readFile(path.join(vault, 'Other.md'), 'utf8')).includes('Saved over HTTPS.'));
+    await httpsContext.close();
+  } finally {
+    httpsServer.kill();
   }
 
   assert.deepEqual(errors, [], 'no uncaught page errors');

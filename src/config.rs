@@ -8,7 +8,9 @@ use std::{
 /// `assets/app.js`; the defaults are written to `commands.conf` on first run.
 pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("open-command-palette", "Ctrl+P"),
-    ("open-search", "Ctrl+O"),
+    ("open-quick-switcher", "Ctrl+O"),
+    ("open-search", "Ctrl+Shift+F"),
+    ("open-text-search", ""),
     ("toggle-left-sidebar", "Alt+Z"),
     ("toggle-right-sidebar", "Alt+X"),
     ("toggle-toc-level-one", ""),
@@ -29,8 +31,11 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     // shortcut, so they cannot be triggered accidentally.
     ("toggle-justify", ""),
     ("copy-note", ""),
+    ("print-note", ""),
     ("open-in-obsidian", ""),
+    ("open-settings", ""),
     ("archive-vault", ""),
+    ("archive-selected", ""),
     ("download-current", ""),
     ("edit-shortcuts", ""),
     ("toggle-android-launcher", ""),
@@ -225,13 +230,26 @@ impl UiConfig {
         self.to_json_with_options(vault_name, token, false)
     }
 
+    #[cfg(test)]
     pub fn to_json_with_options(&self, vault_name: &str, token: &str, read_only: bool) -> String {
+        self.to_json_with_options_full(vault_name, token, read_only, false)
+    }
+
+    pub fn to_json_with_options_full(
+        &self,
+        vault_name: &str,
+        token: &str,
+        read_only: bool,
+        allow_remote_write: bool,
+    ) -> String {
         let mut output = String::from("{\"vaultName\":\"");
         output.push_str(&json_escape(vault_name));
         output.push_str("\",\"token\":\"");
         output.push_str(&json_escape(token));
         output.push_str("\",\"readOnly\":");
         output.push_str(if read_only { "true" } else { "false" });
+        output.push_str(",\"allowRemoteWrite\":");
+        output.push_str(if allow_remote_write { "true" } else { "false" });
         output.push_str(",\"bindings\":{");
         for (index, (id, shortcut)) in self.bindings.iter().enumerate() {
             if index > 0 {
@@ -428,8 +446,15 @@ mod tests {
             Some("Ctrl+P")
         );
         assert_eq!(
-            config.bindings.get("open-search").map(String::as_str),
+            config
+                .bindings
+                .get("open-quick-switcher")
+                .map(String::as_str),
             Some("Ctrl+O")
+        );
+        assert_eq!(
+            config.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
         );
         assert_eq!(
             config

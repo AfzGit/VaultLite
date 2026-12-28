@@ -28,6 +28,7 @@ public class VaultLiteServerService extends Service {
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_LAN = "lan";
     public static final String EXTRA_READ_ONLY = "read_only";
+    public static final String EXTRA_REMOTE_WRITE = "remote_write";
     public static final String EXTRA_STATUS = "status";
     public static final String EXTRA_LOCAL_URL = "local_url";
     public static final String EXTRA_LAN_URL = "lan_url";
@@ -45,6 +46,11 @@ public class VaultLiteServerService extends Service {
     private static volatile String statusText = "Stopped";
     private static volatile boolean active;
     private static volatile long generation;
+    private static volatile String lastVaultPath;
+    private static volatile int lastPort;
+    private static volatile boolean lastAllowLan;
+    private static volatile boolean lastReadOnly;
+    private static volatile boolean lastAllowRemoteWrite;
 
     public static boolean isActive() {
         return active;
@@ -62,13 +68,20 @@ public class VaultLiteServerService extends Service {
         return statusText;
     }
 
-    public static void start(Context context, String vaultPath, int port, boolean allowLan, boolean readOnly) {
+    public static void start(
+            Context context,
+            String vaultPath,
+            int port,
+            boolean allowLan,
+            boolean readOnly,
+            boolean allowRemoteWrite) {
         Intent intent = new Intent(context, VaultLiteServerService.class);
         intent.setAction(ACTION_START);
         intent.putExtra(EXTRA_VAULT, vaultPath);
         intent.putExtra(EXTRA_PORT, port);
         intent.putExtra(EXTRA_LAN, allowLan);
         intent.putExtra(EXTRA_READ_ONLY, readOnly);
+        intent.putExtra(EXTRA_REMOTE_WRITE, allowRemoteWrite);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(intent);
         } else {
@@ -118,6 +131,16 @@ public class VaultLiteServerService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, flags);
+        Intent startIntent = new Intent(this, VaultLiteServerService.class);
+        startIntent.setAction(ACTION_START);
+        if (lastVaultPath != null) {
+            startIntent.putExtra(EXTRA_VAULT, lastVaultPath);
+            startIntent.putExtra(EXTRA_PORT, lastPort);
+            startIntent.putExtra(EXTRA_LAN, lastAllowLan);
+            startIntent.putExtra(EXTRA_READ_ONLY, lastReadOnly);
+            startIntent.putExtra(EXTRA_REMOTE_WRITE, lastAllowRemoteWrite);
+        }
+        PendingIntent startPending = PendingIntent.getService(this, 2, startIntent, flags);
         Intent stopIntent = new Intent(this, VaultLiteServerService.class);
         stopIntent.setAction(ACTION_STOP);
         PendingIntent stopPending = PendingIntent.getService(this, 1, stopIntent, flags);
@@ -136,6 +159,7 @@ public class VaultLiteServerService extends Service {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
+                .addAction(android.R.drawable.ic_media_play, "Start", startPending)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending);
         return builder.build();
     }
@@ -184,6 +208,12 @@ public class VaultLiteServerService extends Service {
         final int port = intent.getIntExtra(EXTRA_PORT, 0);
         final boolean allowLan = intent.getBooleanExtra(EXTRA_LAN, false);
         final boolean readOnly = intent.getBooleanExtra(EXTRA_READ_ONLY, false);
+        final boolean allowRemoteWrite = intent.getBooleanExtra(EXTRA_REMOTE_WRITE, false);
+        lastVaultPath = vaultPath;
+        lastPort = port;
+        lastAllowLan = allowLan;
+        lastReadOnly = readOnly;
+        lastAllowRemoteWrite = allowRemoteWrite;
         final long startGeneration;
         synchronized (LOCK) {
             stopExistingLocked();
@@ -211,7 +241,13 @@ public class VaultLiteServerService extends Service {
         }
         broadcastState("starting");
         new Thread(
-                () -> runServer(startGeneration, vaultPath, port, allowLan, readOnly),
+                () -> runServer(
+                        startGeneration,
+                        vaultPath,
+                        port,
+                        allowLan,
+                        readOnly,
+                        allowRemoteWrite),
                 "vaultlite-server").start();
         return START_NOT_STICKY;
     }
@@ -221,7 +257,8 @@ public class VaultLiteServerService extends Service {
             String vaultPath,
             int port,
             boolean allowLan,
-            boolean readOnly) {
+            boolean readOnly,
+            boolean allowRemoteWrite) {
         final Process process;
         try {
             if (vaultPath == null || vaultPath.trim().isEmpty()) {
@@ -239,6 +276,7 @@ public class VaultLiteServerService extends Service {
             command.add(String.valueOf(port));
             if (allowLan) command.add("--lan");
             if (readOnly) command.add("--read-only");
+            if (allowRemoteWrite) command.add("--allow-remote-write");
             command.add("--no-open");
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(true);
