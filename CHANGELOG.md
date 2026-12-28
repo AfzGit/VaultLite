@@ -1,8 +1,11 @@
 ## Unreleased
 
+## [1.3.0] - 2026-12-28
+
 - **QR codes and mobile:** remove Android's duplicate native QR dialog; QR output is LAN-only (`/qr`, `/qr.svg`, terminal `--qr`, web commands/buttons all require LAN). Startup QR is consumed once per server run for the server device only via `POST /api/startup-qr`; LAN clients and later local reloads never see it. Add **Show QR code to download current note or file**, `/qr.svg?download=<path>`, viewer **Copy download link** and **Download QR** buttons, and Unicode terminal QR output (`--qr` or interactive `--lan`).
 - **UI, printing, and tables:** move Tags to the right sidebar below headings; add the A4 print options dialog with Classic and Theme-like modes and centered filename heading; stretch tables between sidebars and add large horizontal scrollbars for >2-column overflow; optimize left-sidebar search typing; mark duplicate shortcuts red and block saving; fix Alt/Option shortcut detection; reserve `Ctrl+O` for the quick switcher only.
 - **Archive, config, and parsing:** add **Whole vault (without .obsidian)** archive mode; add config-folder / `commands.conf` / `launcher.conf` open/edit controls to the desktop server-start window; prevent `![[note#heading]]` wiki/Markdown fragments from being extracted or decorated as tags.
+
 ## [1.2.0] - 2026-12-28
 
 - **Search and navigation:** add Obsidian `line:`, `block:`, and `section:` scoped operators plus `/regex/` terms (including regex values in `file:`, `path:`, `content:`, `tag:`, and task fields); fix operator queries in the sidebar tree; add the quick-switcher popup with file navigation and popup text-search mode, a togglable left-sidebar text-search button, and a dedicated command to open vault text search in the quick-switcher view.
