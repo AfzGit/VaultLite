@@ -1191,11 +1191,20 @@ fn property_archive_filters_and_stored_zip_round_trip() {
     let expected = |mode: &str, include: &str, exclude: &str| -> BTreeMap<String, Vec<u8>> {
         let include = parse_extensions(include);
         let exclude = parse_extensions(exclude);
-        let include_hidden = mode == "whole" || (mode == "custom" && include.is_empty());
+        let include_hidden = mode == "whole"
+            || mode == "whole-no-obsidian"
+            || (mode == "custom" && include.is_empty());
         files
             .iter()
             .filter(|(name, _)| {
                 if name.contains(".vaultlite-tmp-") {
+                    return false;
+                }
+                if mode == "whole-no-obsidian"
+                    && name
+                        .split('/')
+                        .any(|part| part.eq_ignore_ascii_case(".obsidian"))
+                {
                     return false;
                 }
                 let hidden = name.split('/').any(|part| part.starts_with('.'));
@@ -1212,7 +1221,7 @@ fn property_archive_filters_and_stored_zip_round_trip() {
                     "media" => {
                         !extension.is_empty() && !matches!(extension.as_str(), "md" | "markdown")
                     }
-                    "whole" => true,
+                    "whole" | "whole-no-obsidian" => true,
                     "custom" => {
                         (include.is_empty() || include.contains(&extension))
                             && !exclude.contains(&extension)
@@ -1228,6 +1237,7 @@ fn property_archive_filters_and_stored_zip_round_trip() {
         ("notes", "", ""),
         ("media", "", ""),
         ("whole", "", ""),
+        ("whole-no-obsidian", "", ""),
         ("custom", "", ""),
         ("custom", "md, png", "png"),
         ("custom", ".JSON, PDF", "json"),
@@ -1502,6 +1512,7 @@ fn property_api_routes_reject_non_post_and_missing_tokens() {
         "/api/archive/download",
         "/api/archive/cancel",
         "/api/commands",
+        "/api/startup-qr",
         "/api/files/create",
         "/api/files/rename",
         "/api/files/move",
@@ -1800,17 +1811,29 @@ fn read_only_mode_blocks_vault_mutations_and_reports_config() {
     assert!(body.contains("\"localUrl\":\"http://127.0.0.1:"));
     assert!(body.contains("\"lanUrl\":null"));
 
-    let (status, headers, body) = http_request_for_property(port, "GET", "/qr.svg", &[], "");
-    assert_eq!(status, 200);
-    assert!(headers
-        .get("content-type")
-        .is_some_and(|value| value.starts_with("image/svg+xml")));
-    assert!(body.starts_with("<svg"));
-    assert!(body.contains("<path"));
+    let (status, _, body) = http_request_for_property(port, "GET", "/qr.svg", &[], "");
+    assert_eq!(status, 404);
+    assert!(body.contains("LAN access is not enabled"));
+    let (status, _, body) =
+        http_request_for_property(port, "GET", "/qr.svg?download=Note%2Emd", &[], "");
+    assert_eq!(status, 404);
+    assert!(body.contains("LAN access is not enabled"));
     let (status, _, body) = http_request_for_property(port, "GET", "/qr", &[], "");
+    assert_eq!(status, 404);
+    assert!(body.contains("LAN access is not enabled"));
+    let (status, headers, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/startup-qr",
+        &[("X-VaultLite-Token", "test-token")],
+        "",
+    );
     assert_eq!(status, 200);
-    assert!(body.contains("Scan to open VaultLite"));
-    assert!(body.contains("http://127.0.0.1:"));
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(body, "{\"show\":false}");
 
     let (status, _, body) = http_request_for_property(
         port,
@@ -3072,6 +3095,7 @@ fn property_remote_write_guard_and_config_flags() {
     assert!(!api_remote_access_allowed(false, true, "/api/quit"));
     assert!(!api_remote_access_allowed(false, true, "/api/archive"));
     assert!(!api_remote_access_allowed(false, true, "/api/commands"));
+    assert!(!api_remote_access_allowed(false, true, "/api/startup-qr"));
     let enabled = UiConfig::default().to_json_with_options_full("Test", "tok", false, true);
     assert!(enabled.contains("\"allowRemoteWrite\":true"));
     let disabled = UiConfig::default().to_json_with_options_full("Test", "tok", false, false);
@@ -3089,5 +3113,152 @@ fn property_remote_write_guard_and_config_flags() {
     let info = network_info_json(&state);
     assert!(info.contains("\"allowRemoteWrite\":true"));
     assert!(info.contains("\"lanUrl\":\"https://192.168.1.25:1234/\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_embedded_headings_and_link_fragments_are_not_tags() {
+    let body = "# Heading One\n\nReal #tag and #nested/tag with (#paren)\n\n![[note#heading]]\n[[note#heading|alias]]\n![[#heading]]\n[[#heading]]\n[[#heading|self alias]]\n[[Folder/Note#Sub Heading]]\n[markdown](Note.md#section)\n[angle](<#fragment>)\n![image](Folder/Image.png#frag)\n<https://example.com/#autolink>\n[label]: Note.md#ref\n\n## Another Heading\n\n#end\n";
+    let tags: BTreeSet<String> = extract_note_tags(body, None).into_iter().collect();
+    let expected: BTreeSet<String> = ["end", "nested/tag", "paren", "tag"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(tags, expected);
+
+    let mapping: serde_yaml::Mapping =
+        serde_yaml::from_str("tags:\n  - frontmatter-tag\n").unwrap();
+    let tags: BTreeSet<String> = extract_note_tags(
+        "Body #inline and [[note#heading]] and [x](Note.md#fragment)\n",
+        Some(&mapping),
+    )
+    .into_iter()
+    .collect();
+    assert!(tags.contains("frontmatter-tag"));
+    assert!(tags.contains("inline"));
+    assert!(!tags.contains("heading"));
+    assert!(!tags.contains("fragment"));
+}
+
+#[test]
+fn property_qr_is_lan_only_download_target_and_startup_once() {
+    let root = temp_vault("prop-qr");
+    create_file(&root, "Folder/Deep.md", b"# Deep\n");
+    create_file(&root, "Secret.txt", b"secret");
+    let state = ready_state(&root);
+    set_server_urls(&state, "http://127.0.0.1:8080/".into(), None);
+    assert_eq!(qr_target(&state), None);
+    assert_eq!(qr_svg_target(&state, ""), None);
+    assert_eq!(startup_qr_json(&state), "{\"show\":false}");
+    assert!(!claim_startup_qr(&state));
+
+    let lan = "http://192.168.1.25:8080/".to_string();
+    set_server_urls(&state, "http://127.0.0.1:8080/".into(), Some(lan.clone()));
+    assert_eq!(qr_target(&state), Some(lan.clone()));
+    assert_eq!(qr_svg_target(&state, ""), Some(lan.clone()));
+    assert_eq!(qr_svg_target(&state, "t=123"), Some(lan.clone()));
+    assert_eq!(
+        qr_svg_target(&state, "t=123&download=Folder%2FDeep%2Emd"),
+        Some(format!("{lan}download/Folder%2FDeep%2Emd"))
+    );
+    assert_eq!(
+        qr_svg_target(&state, "download=Folder%2FDeep%2Emd&t=123"),
+        Some(format!("{lan}download/Folder%2FDeep%2Emd"))
+    );
+    assert_eq!(
+        qr_svg_target(&state, "download=Secret%2Etxt"),
+        Some(format!("{lan}download/Secret%2Etxt"))
+    );
+    for invalid in [
+        "download",
+        "download=",
+        "download=Missing%2Emd",
+        "download=Folder",
+        "download=..%2FSecret%2Etxt",
+        "download=%2Fetc%2Fpasswd",
+        "download=Folder%2F..%2FSecret%2Etxt",
+        "download=Folder%2FDeep%2Emd%00",
+    ] {
+        assert_eq!(qr_svg_target(&state, invalid), None, "{invalid}");
+    }
+    assert!(qr_svg_for(qr_target(&state).as_deref().unwrap()).is_some());
+    assert_eq!(startup_qr_json(&state), "{\"show\":true}");
+    assert_eq!(startup_qr_json(&state), "{\"show\":false}");
+    assert!(!claim_startup_qr(&state));
+    assert!(state.startup_qr_shown.load(Ordering::Acquire));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn property_qr_http_routes_require_lan_and_startup_qr_is_single_use() {
+    let root = temp_vault("prop-qr-http");
+    create_file(&root, "Folder/Deep.md", b"# Deep\n");
+    let Ok(server) = start_server_for_vault(&root, None, true, 0) else {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    };
+    let port: u16 = server
+        .url
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    let (status, _, body) = http_request_for_property(
+        port,
+        "POST",
+        "/api/startup-qr",
+        &[("X-VaultLite-Token", "test-token")],
+        "",
+    );
+    assert_eq!(status, 200);
+    if let Some(lan) = &server.lan_url {
+        assert_eq!(body, "{\"show\":true}");
+        let (status, _, body) = http_request_for_property(
+            port,
+            "POST",
+            "/api/startup-qr",
+            &[("X-VaultLite-Token", "test-token")],
+            "",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, "{\"show\":false}");
+        let (status, headers, body) = http_request_for_property(port, "GET", "/qr.svg", &[], "");
+        assert_eq!(status, 200);
+        assert!(headers
+            .get("content-type")
+            .is_some_and(|value| value.starts_with("image/svg+xml")));
+        assert!(body.starts_with("<svg"));
+        assert!(body.contains("<path"));
+        let (status, _, body) = http_request_for_property(port, "GET", "/qr", &[], "");
+        assert_eq!(status, 200);
+        assert!(body.contains("Scan to open VaultLite"));
+        assert!(body.contains(lan));
+        let (status, headers, body) = http_request_for_property(
+            port,
+            "GET",
+            "/qr.svg?t=1&download=Folder%2FDeep%2Emd",
+            &[],
+            "",
+        );
+        assert_eq!(status, 200);
+        assert!(headers
+            .get("content-type")
+            .is_some_and(|value| value.starts_with("image/svg+xml")));
+        assert!(body.starts_with("<svg"));
+        let (status, _, _) = http_request_for_property(
+            port,
+            "GET",
+            "/qr.svg?download=Folder%2FMissing%2Emd",
+            &[],
+            "",
+        );
+        assert_eq!(status, 404);
+    } else {
+        assert_eq!(body, "{\"show\":false}");
+        let (status, _, body) = http_request_for_property(port, "GET", "/qr.svg", &[], "");
+        assert_eq!(status, 404);
+        assert!(body.contains("LAN access is not enabled"));
+    }
+    drop(server);
     let _ = fs::remove_dir_all(&root);
 }

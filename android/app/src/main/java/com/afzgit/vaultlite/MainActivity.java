@@ -56,7 +56,6 @@ public class MainActivity extends Activity {
     private volatile String lastLocalUrl;
     private volatile String lastLanUrl;
     private String loadedLocalUrl;
-    private boolean qrShownForSession;
     private BroadcastReceiver statusReceiver;
 
     @Override
@@ -294,10 +293,6 @@ public class MainActivity extends Activity {
                 loadedLocalUrl = lastLocalUrl;
                 webView.loadUrl(lastLocalUrl);
             }
-            if (lastLanUrl != null && !qrShownForSession) {
-                qrShownForSession = true;
-                showServerQrDialog(lastLocalUrl);
-            }
             setControlsEnabled(true);
         } else if (active) {
             statusView.setText(VaultLiteServerService.getStatusText());
@@ -322,21 +317,6 @@ public class MainActivity extends Activity {
                 ? "Warning: anyone on your local network can read and edit this vault while LAN access and remote writing are active."
                 : "Warning: anyone on your local network can read this vault while LAN access is active.");
         lanWarningView.setVisibility(View.VISIBLE);
-    }
-
-    private void showServerQrDialog(String localUrl) {
-        if (isFinishing() || localUrl == null || !localUrl.startsWith("http://")) return;
-        WebView qrView = new WebView(this);
-        qrView.getSettings().setJavaScriptEnabled(false);
-        qrView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
-        qrView.loadUrl(localUrl + "qr");
-        new AlertDialog.Builder(this)
-                .setTitle("VaultLite server running")
-                .setView(qrView)
-                .setPositiveButton("Open in browser", (dialog, which) -> openInBrowser())
-                .setNegativeButton("Close", null)
-                .show();
     }
 
     private int dp(int value) {
@@ -588,7 +568,6 @@ public class MainActivity extends Activity {
         setControlsEnabled(false);
         lastLocalUrl = null;
         lastLanUrl = null;
-        qrShownForSession = false;
         browserButton.setEnabled(false);
         shareButton.setVisibility(View.GONE);
         statusView.setText("Starting VaultLite server…");

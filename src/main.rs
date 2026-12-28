@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write},
 };
 use std::{
     env, fs,
@@ -22,7 +22,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
     thread::{self, JoinHandle},
@@ -420,6 +420,7 @@ struct AppState {
     config_json: RwLock<Arc<str>>,
     local_url: RwLock<String>,
     lan_url: RwLock<Option<String>>,
+    startup_qr_shown: AtomicBool,
     token: String,
 }
 
@@ -1180,13 +1181,161 @@ fn frontmatter_tags(mapping: Option<&serde_yaml::Mapping>) -> Vec<String> {
     output.into_iter().collect()
 }
 
+/// Replace wiki links/embeds, Markdown links, autolinks, and reference link
+/// definitions with spaces so `#heading` fragments inside them are never
+/// mistaken for inline tags. Byte offsets are preserved for the tag scanner.
+fn mask_note_link_fragments(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'[' && bytes[index + 1] == b'[' {
+            let mut cursor = index + 2;
+            let mut close = None;
+            while cursor + 1 < bytes.len() {
+                if bytes[cursor] == b'\n' {
+                    break;
+                }
+                if bytes[cursor] == b']' && bytes[cursor + 1] == b']' {
+                    close = Some(cursor + 2);
+                    break;
+                }
+                cursor += 1;
+            }
+            if let Some(end) = close {
+                let start = if index > 0 && bytes[index - 1] == b'!' {
+                    index - 1
+                } else {
+                    index
+                };
+                ranges.push((start, end));
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'[' {
+            let mut label_end = None;
+            let mut cursor = index + 1;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b'\n' => break,
+                    b'\\' => cursor += 1,
+                    b']' => {
+                        label_end = Some(cursor);
+                        break;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if let Some(close_bracket) = label_end.filter(|&end| bytes.get(end + 1) == Some(&b'('))
+            {
+                let mut cursor = close_bracket + 2;
+                let mut depth = 1usize;
+                let mut in_angle = false;
+                let mut close_paren = None;
+                while cursor < bytes.len() {
+                    match bytes[cursor] {
+                        b'\n' => break,
+                        b'\\' => cursor += 1,
+                        b'<' if !in_angle && depth == 1 => in_angle = true,
+                        b'>' if in_angle => in_angle = false,
+                        b'(' if !in_angle => depth += 1,
+                        b')' if !in_angle => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_paren = Some(cursor + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                if let Some(end) = close_paren {
+                    let start = if index > 0 && bytes[index - 1] == b'!' {
+                        index - 1
+                    } else {
+                        index
+                    };
+                    ranges.push((start, end));
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    // Autolinks such as `<https://example.com/#section>` without whitespace.
+    index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let mut cursor = index + 1;
+            let mut close = None;
+            let mut valid = true;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b'\n' | b'\r' | b' ' | b'\t' => {
+                        valid = false;
+                        break;
+                    }
+                    b'>' => {
+                        close = Some(cursor + 1);
+                        break;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if let Some(end) = close.filter(|_| valid) {
+                ranges.push((index, end));
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    // Markdown reference link definitions, e.g. `[ref]: Note.md#heading`.
+    let mut line_start = 0usize;
+    for line in source.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let trimmed = line.trim_start();
+        let leading = line.len() - trimmed.len();
+        let reference_after = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.find("]:"))
+            .map(|close| leading + close + 3);
+        if reference_after.is_some_and(|after| !line[after..].trim().is_empty()) {
+            ranges.push((line_start, line_end));
+        }
+        line_start = line_end;
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for (start, end) in ranges {
+        let end = end.min(bytes.len());
+        if start < end {
+            bytes[start..end].fill(b' ');
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn extract_note_tags(body: &str, mapping: Option<&serde_yaml::Mapping>) -> Vec<String> {
     let mut tags: BTreeSet<String> = frontmatter_tags(mapping).into_iter().collect();
     let cleaned = preprocess_obsidian(body);
-    let (masked, _) = mask_markdown_code(&cleaned);
-    if !masked.contains('#') {
+    let (code_masked, _) = mask_markdown_code(&cleaned);
+    if !code_masked.contains('#') {
         return tags.into_iter().collect();
     }
+    let link_masked = mask_note_link_fragments(code_masked.as_ref());
+    let masked = link_masked.as_deref().unwrap_or(code_masked.as_ref());
     let chars: Vec<(usize, char)> = masked.char_indices().collect();
     let mut index = 0usize;
     while index < chars.len() {
@@ -2875,6 +3024,56 @@ fn qr_svg_for(text: &str) -> Option<String> {
     ))
 }
 
+fn qr_terminal_for(text: &str) -> Option<String> {
+    use qrcode::{Color, EcLevel, QrCode};
+    let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M)
+        .or_else(|_| QrCode::new(text.as_bytes()))
+        .ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let size = width + quiet * 2;
+    let colors = code.to_colors();
+    let is_dark = |x: usize, y: usize| -> bool {
+        if x < quiet || y < quiet || x >= quiet + width || y >= quiet + width {
+            return false;
+        }
+        colors[(y - quiet) * width + (x - quiet)] == Color::Dark
+    };
+    let rows = size.div_ceil(2);
+    let mut output = String::new();
+    for row in 0..rows {
+        if row > 0 {
+            output.push('\n');
+        }
+        let top_y = row * 2;
+        let bottom_y = top_y + 1;
+        for x in 0..size {
+            let top = top_y < size && is_dark(x, top_y);
+            let bottom = bottom_y < size && is_dark(x, bottom_y);
+            output.push(match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+    }
+    Some(output)
+}
+
+fn terminal_qr_error(qr_requested: bool, allow_lan: bool) -> Option<&'static str> {
+    (qr_requested && !allow_lan)
+        .then_some("Error: --qr requires --lan so a LAN URL is available for the QR code.")
+}
+
+fn should_print_terminal_qr(
+    lan_available: bool,
+    qr_requested: bool,
+    stdout_is_terminal: bool,
+) -> bool {
+    lan_available && (qr_requested || stdout_is_terminal)
+}
+
 fn network_info_json(state: &AppState) -> String {
     let local = state
         .local_url
@@ -2898,21 +3097,78 @@ fn network_info_json(state: &AppState) -> String {
 }
 
 fn qr_target(state: &AppState) -> Option<String> {
-    let lan = state
+    state
         .lan_url
         .read()
         .ok()
         .and_then(|value| value.clone())
-        .filter(|value| !value.is_empty());
-    if lan.is_some() {
-        return lan;
-    }
-    state
-        .local_url
-        .read()
-        .ok()
-        .map(|value| value.clone())
         .filter(|value| !value.is_empty())
+}
+
+fn claim_startup_qr(state: &AppState) -> bool {
+    if qr_target(state).is_none() {
+        return false;
+    }
+    !state.startup_qr_shown.swap(true, Ordering::AcqRel)
+}
+
+fn startup_qr_json(state: &AppState) -> &'static str {
+    if claim_startup_qr(state) {
+        "{\"show\":true}"
+    } else {
+        "{\"show\":false}"
+    }
+}
+
+fn query_parameter_present(query: &str, wanted: &str) -> bool {
+    query
+        .split('&')
+        .any(|pair| pair.split_once('=').map(|(key, _)| key).unwrap_or(pair) == wanted)
+}
+
+fn qr_download_relative(root: &Path, decoded: &str) -> Option<String> {
+    if decoded.is_empty() || decoded.starts_with('/') || decoded.starts_with('\\') {
+        return None;
+    }
+    let relative = Path::new(decoded);
+    if relative.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(value) => clean.push(value),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    let canonical = root.join(&clean).canonicalize().ok()?;
+    if !canonical.starts_with(&canonical_root) || canonical == canonical_root {
+        return None;
+    }
+    if !canonical.is_file() {
+        return None;
+    }
+    Some(normalized_rel(&clean))
+}
+
+fn qr_svg_target(state: &AppState, query: &str) -> Option<String> {
+    let lan = qr_target(state)?;
+    if !query_parameter_present(query, "download") {
+        return Some(lan);
+    }
+    let decoded = parse_query_parameter(query, "download")?;
+    let relative = qr_download_relative(&state.root, &decoded)?;
+    Some(format!("{lan}download/{}", url_path(&relative)))
 }
 
 fn tags_snapshot_json(snapshot: &VaultSnapshot) -> String {
@@ -3233,6 +3489,7 @@ fn empty_app_state_with_full_options(
         config_json: RwLock::new(Arc::from(config_json)),
         local_url: RwLock::new(String::new()),
         lan_url: RwLock::new(None),
+        startup_qr_shown: AtomicBool::new(false),
         token,
     })
 }
@@ -5429,10 +5686,8 @@ fn file_encoded(root: &Path, path: &Path) -> String {
 
 fn file_actions_html(encoded: &str, meta: &str) -> String {
     format!(
-        "<div class=\"file-details\"><span class=\"file-meta\">{}</span><div class=\"file-actions\"><a class=\"note-editor-button\" href=\"/download/{}\" download>Download</a><a class=\"note-editor-button\" href=\"/media/{}\" target=\"_blank\" rel=\"noopener\">View in browser</a></div></div>",
-        esc(meta),
-        encoded,
-        encoded
+        "<div class=\"file-details\"><span class=\"file-meta\">{}</span><div class=\"file-actions\"><a class=\"note-editor-button\" href=\"/download/{encoded}\" download>Download</a><a class=\"note-editor-button\" href=\"/media/{encoded}\" target=\"_blank\" rel=\"noopener\">View in browser</a><button type=\"button\" class=\"note-editor-button\" data-copy-download-link=\"{encoded}\">Copy download link</button><button type=\"button\" class=\"note-editor-button\" data-download-qr=\"{encoded}\">Download QR</button></div></div>",
+        esc(meta)
     )
 }
 
@@ -6170,7 +6425,7 @@ fn api_authorized(request: &tiny_http::Request, state: &AppState) -> bool {
     })
 }
 
-fn open_folder(path: &Path) -> std::io::Result<()> {
+fn open_path(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "android")]
     {
         let _ = path;
@@ -6178,15 +6433,21 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let child = if cfg!(target_os = "windows") {
-            process::Command::new("explorer").arg(path).spawn()
-        } else if cfg!(target_os = "macos") {
-            process::Command::new("open").arg(path).spawn()
-        } else {
-            process::Command::new("xdg-open").arg(path).spawn()
-        };
+        #[cfg(target_os = "windows")]
+        let child = process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let child = process::Command::new("open").arg(path).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let child = process::Command::new("xdg-open").arg(path).spawn();
         child.map(|_| ())
     }
+}
+
+fn open_folder(path: &Path) -> std::io::Result<()> {
+    open_path(path)
 }
 
 const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
@@ -6386,6 +6647,7 @@ enum ArchiveMode {
     Notes,
     Media,
     Whole,
+    WholeNoObsidian,
     Custom,
 }
 
@@ -6395,6 +6657,7 @@ impl ArchiveMode {
             ArchiveMode::Notes => "notes",
             ArchiveMode::Media => "media",
             ArchiveMode::Whole => "whole",
+            ArchiveMode::WholeNoObsidian => "whole-no-obsidian",
             ArchiveMode::Custom => "custom",
         }
     }
@@ -6643,6 +6906,10 @@ impl ArchiveFilter {
             "notes" => ArchiveMode::Notes,
             "media" => ArchiveMode::Media,
             "whole" | "vault" | "all" => ArchiveMode::Whole,
+            "whole-no-obsidian"
+            | "whole_without_obsidian"
+            | "whole-without-obsidian"
+            | "no-obsidian" => ArchiveMode::WholeNoObsidian,
             "custom" => ArchiveMode::Custom,
             other => return Err(format!("Unknown archive mode: {other}")),
         };
@@ -6662,7 +6929,7 @@ impl ArchiveFilter {
     /// Whole-vault backups and custom archives with no positive filters keep
     /// hidden entries such as `.obsidian`. Notes/media presets skip dotfiles.
     fn include_hidden(&self) -> bool {
-        self.mode == ArchiveMode::Whole
+        matches!(self.mode, ArchiveMode::Whole | ArchiveMode::WholeNoObsidian)
             || (self.mode == ArchiveMode::Custom
                 && self.include.is_empty()
                 && self.include_folders.is_empty())
@@ -6677,6 +6944,9 @@ impl ArchiveFilter {
     }
 
     fn matches(&self, relative: &Path) -> bool {
+        if self.mode == ArchiveMode::WholeNoObsidian && has_obsidian_component(relative) {
+            return false;
+        }
         if self
             .exclude_folders
             .iter()
@@ -6711,9 +6981,19 @@ impl ArchiveFilter {
                 !extension.is_empty() && !matches!(extension.as_str(), "md" | "markdown")
             }
             ArchiveMode::Whole => true,
+            ArchiveMode::WholeNoObsidian => true,
             ArchiveMode::Custom => true,
         }
     }
+}
+
+fn has_obsidian_component(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        Component::Normal(value) => value
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case(".obsidian")),
+        _ => false,
+    })
 }
 
 fn archive_extension(path: &Path) -> String {
@@ -8352,6 +8632,12 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
     match route {
         "/api/archive" => start_archive_job(request, state),
         "/api/commands" => update_commands_request(request, state),
+        "/api/startup-qr" => send_text(
+            request,
+            200,
+            startup_qr_json(state).into(),
+            "application/json; charset=utf-8",
+        ),
         "/api/archive/status" => archive_status_request(request, state),
         "/api/archive/download" => archive_download_request(request, state),
         "/api/archive/cancel" => archive_cancel_request(request, state),
@@ -8550,8 +8836,12 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
     }
 
     if url == "/qr.svg" {
-        let Some(target) = qr_target(state) else {
-            send_not_found(request);
+        if qr_target(state).is_none() {
+            send_error(request, 404, "LAN access is not enabled");
+            return;
+        }
+        let Some(target) = qr_svg_target(state, &query) else {
+            send_error(request, 404, "File not found");
             return;
         };
         match qr_svg_for(&target) {
@@ -8563,7 +8853,7 @@ fn respond(request: tiny_http::Request, state: &Arc<AppState>) {
 
     if url == "/qr" {
         let Some(target) = qr_target(state) else {
-            send_not_found(request);
+            send_error(request, 404, "LAN access is not enabled");
             return;
         };
         let html = format!(
@@ -9064,6 +9354,7 @@ fn run_cli() {
     let mut index_arg: Option<String> = None;
     let mut port = 0u16;
     let mut allow_lan = false;
+    let mut qr_requested = false;
     let mut read_only = false;
     let mut allow_remote_write = false;
     let mut use_https = false;
@@ -9093,13 +9384,14 @@ fn run_cli() {
                 }
             }
             "--lan" => allow_lan = true,
+            "--qr" => qr_requested = true,
             "--read-only" => read_only = true,
             "--allow-remote-write" | "--remote-write" => allow_remote_write = true,
             "--https" | "--tls" => use_https = true,
             "--no-open" => open_browser = false,
             "--help" | "-h" => {
                 println!(
-                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--read-only] [--allow-remote-write] [--https] [--no-open]"
+                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--qr] [--read-only] [--allow-remote-write] [--https] [--no-open]"
                 );
                 return;
             }
@@ -9108,6 +9400,11 @@ fn run_cli() {
                 process::exit(2);
             }
         }
+    }
+
+    if let Some(error) = terminal_qr_error(qr_requested, allow_lan) {
+        eprintln!("{error}");
+        process::exit(2);
     }
 
     let root = match vault.canonicalize() {
@@ -9161,6 +9458,16 @@ fn run_cli() {
         println!("LAN link (device IP): {}", link);
     }
     let _ = io::stdout().flush();
+    if should_print_terminal_qr(lan_link.is_some(), qr_requested, io::stdout().is_terminal()) {
+        if let Some(link) = &lan_link {
+            if let Some(qr) = qr_terminal_for(link) {
+                println!("Scan this QR code with VaultLite on your phone:");
+                println!("{qr}");
+            } else {
+                eprintln!("Unable to generate a terminal QR code for the LAN link.");
+            }
+        }
+    }
     if open_browser {
         open_default_browser(&url);
     }
@@ -9190,9 +9497,6 @@ fn run_cli() {
         }
     }
 }
-
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 
 #[cfg(test)]
 struct RunningServer {
@@ -9386,17 +9690,22 @@ impl LauncherPreferences {
         }
         out
     }
-    fn load() -> Self {
-        fs::read_to_string(preferences_path())
+    fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path)
             .map(|text| Self::from_text(&text))
             .unwrap_or_default()
     }
-    fn save(&self) {
-        let path = preferences_path();
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        let _ = fs::write(path, self.render());
+        fs::write(path, self.render())
+    }
+    fn load() -> Self {
+        Self::load_from(&preferences_path())
+    }
+    fn save(&self) {
+        let _ = self.save_to(&preferences_path());
     }
     fn remember_vault(&mut self, path: PathBuf) {
         self.recent_vaults.retain(|v| v != &path);
@@ -9414,6 +9723,13 @@ impl LauncherPreferences {
         self.last_homepage = value;
         self.save();
     }
+}
+
+fn ensure_launcher_config_file_at(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        LauncherPreferences::default().save_to(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -9633,6 +9949,48 @@ impl Default for VaultLiteDesktop {
 }
 #[cfg(not(target_os = "android"))]
 impl VaultLiteDesktop {
+    fn ensure_config_files(&self) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
+        let folder = config::config_dir();
+        fs::create_dir_all(&folder)?;
+        let commands = UiConfig::ensure_file()?;
+        let launcher = preferences_path();
+        ensure_launcher_config_file_at(&launcher)?;
+        self.preferences.save_to(&launcher)?;
+        Ok((folder, commands, launcher))
+    }
+    fn open_config_folder(&mut self) {
+        let folder = config::config_dir();
+        match self.ensure_config_files().and_then(|_| open_path(&folder)) {
+            Ok(()) => self.status = format!("Opened config folder: {}", folder.display()),
+            Err(error) => {
+                self.status = format!("Could not open config folder {}: {error}", folder.display())
+            }
+        }
+    }
+    fn open_commands_config(&mut self) {
+        let path = config::commands_path();
+        match self.ensure_config_files().and_then(|(_, commands, _)| {
+            open_path(&commands)?;
+            Ok(commands)
+        }) {
+            Ok(path) => self.status = format!("Opened commands.conf: {}", path.display()),
+            Err(error) => {
+                self.status = format!("Could not open commands.conf {}: {error}", path.display())
+            }
+        }
+    }
+    fn open_launcher_config(&mut self) {
+        let path = preferences_path();
+        match self.ensure_config_files().and_then(|(_, _, launcher)| {
+            open_path(&launcher)?;
+            Ok(launcher)
+        }) {
+            Ok(path) => self.status = format!("Opened launcher.conf: {}", path.display()),
+            Err(error) => {
+                self.status = format!("Could not open launcher.conf {}: {error}", path.display())
+            }
+        }
+    }
     fn choose_vault(&mut self) {
         let start = self
             .vault
@@ -9800,6 +10158,41 @@ impl eframe::App for VaultLiteDesktop {
                     .wrap(),
                 );
             }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label("Configuration");
+            let config_folder = config::config_dir();
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(config_folder.display().to_string())
+                        .small()
+                        .weak(),
+                )
+                .truncate(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Open config folder")
+                    .on_hover_text("Open the VaultLite configuration folder in your file manager")
+                    .clicked()
+                {
+                    self.open_config_folder();
+                }
+                if ui
+                    .button("Edit commands.conf")
+                    .on_hover_text("Open commands.conf with the default text editor")
+                    .clicked()
+                {
+                    self.open_commands_config();
+                }
+                if ui
+                    .button("Edit launcher.conf")
+                    .on_hover_text("Open launcher.conf with the default text editor")
+                    .clicked()
+                {
+                    self.open_launcher_config();
+                }
+            });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running && self.vault.is_some(), egui::Button::new("▶  Start server")).clicked() {
@@ -9859,8 +10252,8 @@ impl eframe::App for VaultLiteDesktop {
 fn run_gui() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 540.0])
-            .with_min_inner_size([520.0, 460.0]),
+            .with_inner_size([640.0, 620.0])
+            .with_min_inner_size([540.0, 560.0]),
         ..Default::default()
     };
     if let Err(error) = eframe::run_native(
@@ -9898,7 +10291,7 @@ fn main() {
         run_gui();
         #[cfg(target_os = "android")]
         {
-            eprintln!("Usage: vaultlite --vault PATH [--index NOTE] [--port PORT] [--lan]");
+            eprintln!("Usage: vaultlite --vault PATH [--index NOTE] [--port PORT] [--lan] [--qr]");
             process::exit(2);
         }
     }
@@ -10660,6 +11053,17 @@ mod page_tests {
         assert!(fallback.contains("href=\"/download/blob%2Ebin\""));
         assert!(fallback.contains("href=\"/media/blob%2Ebin\""));
         assert!(fallback.contains("target=\"_blank\" rel=\"noopener\""));
+        for page in [&video, &audio, &pdf, &code, &fallback] {
+            assert!(page.contains(
+                "<button type=\"button\" class=\"note-editor-button\" data-copy-download-link="
+            ));
+            assert!(page.contains(">Copy download link</button>"));
+            assert!(page.contains(">Download QR</button>"));
+        }
+        assert_eq!(
+            file_actions_html("Folder%2FDeep%2Emd", "meta"),
+            "<div class=\"file-details\"><span class=\"file-meta\">meta</span><div class=\"file-actions\"><a class=\"note-editor-button\" href=\"/download/Folder%2FDeep%2Emd\" download>Download</a><a class=\"note-editor-button\" href=\"/media/Folder%2FDeep%2Emd\" target=\"_blank\" rel=\"noopener\">View in browser</a><button type=\"button\" class=\"note-editor-button\" data-copy-download-link=\"Folder%2FDeep%2Emd\">Copy download link</button><button type=\"button\" class=\"note-editor-button\" data-download-qr=\"Folder%2FDeep%2Emd\">Download QR</button></div></div>"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -10673,6 +11077,10 @@ mod page_tests {
         fs::write(root.join("secret.txt"), b"text").unwrap();
         fs::create_dir_all(root.join(".obsidian")).unwrap();
         fs::write(root.join(".obsidian/app.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("Folder/.Obsidian")).unwrap();
+        fs::write(root.join("Folder/.Obsidian/nested.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join(".hidden/secret.txt"), b"hidden").unwrap();
 
         let build = |mode: &str, include: &str, exclude: &str| -> Vec<(String, Vec<u8>)> {
             let filter = ArchiveFilter::from_request(mode, include, exclude).unwrap();
@@ -10724,8 +11132,31 @@ mod page_tests {
 
         let whole = names(&build("whole", "", ""));
         assert!(whole.iter().any(|name| name == ".obsidian/app.json"));
+        assert!(whole
+            .iter()
+            .any(|name| name == "Folder/.Obsidian/nested.json"));
         assert!(whole.contains(&"Note.md".to_string()));
         assert!(whole.contains(&"secret.txt".to_string()));
+        assert!(whole.contains(&".hidden/secret.txt".to_string()));
+
+        let whole_no_obsidian = names(&build("whole-no-obsidian", "", ""));
+        assert!(!whole_no_obsidian.iter().any(|name| name
+            .to_ascii_lowercase()
+            .split('/')
+            .any(|part| part == ".obsidian")));
+        assert!(whole_no_obsidian.contains(&"Note.md".to_string()));
+        assert!(whole_no_obsidian.contains(&"secret.txt".to_string()));
+        assert!(whole_no_obsidian.contains(&".hidden/secret.txt".to_string()));
+        assert!(!whole_no_obsidian.contains(&"Folder/.Obsidian/nested.json".to_string()));
+        for alias in [
+            "whole-no-obsidian",
+            "whole_without_obsidian",
+            "whole-without-obsidian",
+            "no-obsidian",
+        ] {
+            let filter = ArchiveFilter::from_request(alias, "", "").unwrap();
+            assert_eq!(filter.mode.as_str(), "whole-no-obsidian");
+        }
 
         let custom = names(&build("custom", "MD, .PNG", "png"));
         assert_eq!(custom, vec!["Note.md"]);
@@ -10735,6 +11166,9 @@ mod page_tests {
         assert!(custom_exclude
             .iter()
             .any(|name| name == ".obsidian/app.json"));
+        assert!(custom_exclude
+            .iter()
+            .any(|name| name == "Folder/.Obsidian/nested.json"));
         let custom_empty = names(&build("custom", "", ""));
         assert_eq!(custom_empty, whole);
         let _ = fs::remove_dir_all(&root);
@@ -10977,5 +11411,64 @@ mod page_tests {
         assert_eq!(status, 404);
         drop(server);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_qr_uses_half_blocks_with_quiet_zone() {
+        let qr = qr_terminal_for("http://192.168.1.25:8080/").expect("terminal QR");
+        let lines: Vec<&str> = qr.lines().collect();
+        assert!(lines.len() > 10);
+        let width = lines[0].chars().count();
+        assert!(width > 20);
+        assert!(lines.iter().all(|line| line.chars().count() == width));
+        assert!(lines[0].chars().all(|character| character == ' '));
+        assert!(lines[lines.len() - 1]
+            .chars()
+            .all(|character| character == ' '));
+        for line in &lines {
+            assert!(line.chars().take(4).all(|character| character == ' '));
+            assert!(line.chars().rev().take(4).all(|character| character == ' '));
+        }
+        assert!(qr
+            .chars()
+            .any(|character| matches!(character, '█' | '▀' | '▄')));
+        assert!(qr_svg_for("http://192.168.1.25:8080/").is_some());
+
+        assert!(terminal_qr_error(true, false).is_some());
+        assert!(terminal_qr_error(true, true).is_none());
+        assert!(terminal_qr_error(false, false).is_none());
+        assert!(should_print_terminal_qr(true, false, true));
+        assert!(should_print_terminal_qr(true, true, false));
+        assert!(!should_print_terminal_qr(true, false, false));
+        assert!(!should_print_terminal_qr(false, true, true));
+    }
+
+    #[test]
+    fn launcher_preferences_and_launcher_file_helpers_round_trip() {
+        let dir = temp_vault("launcher-config");
+        let path = dir.join("launcher.conf");
+        ensure_launcher_config_file_at(&path).unwrap();
+        assert!(path.exists());
+        let defaults = LauncherPreferences::load_from(&path);
+        assert!(defaults.last_vault.is_none());
+        assert_eq!(defaults.last_homepage, "");
+
+        fs::write(&path, "homepage=Keep.md\n").unwrap();
+        ensure_launcher_config_file_at(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "homepage=Keep.md\n");
+
+        let preferences = LauncherPreferences {
+            last_vault: Some(dir.clone()),
+            last_homepage: "Home.md".into(),
+            recent_vaults: vec![dir.clone()],
+            recent_homepages: vec!["Home.md".into()],
+        };
+        preferences.save_to(&path).unwrap();
+        let loaded = LauncherPreferences::load_from(&path);
+        assert_eq!(loaded.last_vault.as_deref(), Some(dir.as_path()));
+        assert_eq!(loaded.last_homepage, "Home.md");
+        assert_eq!(loaded.recent_vaults, vec![dir.clone()]);
+        assert_eq!(loaded.recent_homepages, vec!["Home.md"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

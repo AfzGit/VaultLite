@@ -73,10 +73,15 @@ pub fn config_dir() -> PathBuf {
     base.join("vaultlite")
 }
 
-fn commands_path() -> PathBuf {
+/// Path to the user-editable keyboard shortcut configuration file.
+pub fn commands_path() -> PathBuf {
     env::var_os("VAULTLITE_COMMANDS_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| config_dir().join(COMMANDS_FILE))
+}
+
+fn is_reserved_quick_switcher_shortcut(shortcut: &str) -> bool {
+    shortcut.eq_ignore_ascii_case("Ctrl+O")
 }
 
 /// User-editable command bindings, loaded once per server start.
@@ -97,12 +102,18 @@ impl Default for UiConfig {
 }
 
 impl UiConfig {
+    /// Ensure `commands.conf` exists, writing the documented default template
+    /// when it is missing. Returns the path to the file.
+    pub fn ensure_file() -> std::io::Result<PathBuf> {
+        let path = commands_path();
+        write_template_if_missing(&path)?;
+        Ok(path)
+    }
+
     /// Load `commands.conf`, creating a documented template when it is missing.
     pub fn load() -> Self {
         let path = commands_path();
-        if !path.exists() {
-            let _ = write_template(&path);
-        }
+        let _ = write_template_if_missing(&path);
         match fs::read_to_string(&path) {
             Ok(text) => Self::from_text(&text),
             Err(_) => Self::default(),
@@ -161,6 +172,15 @@ impl UiConfig {
             }
             match normalized_shortcut(value) {
                 Some(shortcut) => {
+                    if id != "open-quick-switcher"
+                        && is_reserved_quick_switcher_shortcut(&shortcut)
+                    {
+                        eprintln!(
+                            "commands.conf: Ctrl+O is reserved for `open-quick-switcher`; ignoring `{id}` on line {} and keeping its previous binding",
+                            index + 1
+                        );
+                        continue;
+                    }
                     config.bindings.insert(id, shortcut);
                 }
                 None => eprintln!(
@@ -190,6 +210,12 @@ impl UiConfig {
         for (id, value) in raw {
             match normalized_shortcut(value) {
                 Some(shortcut) => {
+                    if id != "open-quick-switcher" && is_reserved_quick_switcher_shortcut(&shortcut)
+                    {
+                        return Err(format!(
+                            "Shortcut Ctrl+O is reserved for open-quick-switcher and cannot be assigned to {id}."
+                        ));
+                    }
                     bindings.insert(id.clone(), shortcut);
                 }
                 None => return Err(format!("Invalid shortcut for {id}: {value}")),
@@ -431,6 +457,13 @@ fn write_template(path: &Path) -> std::io::Result<()> {
     save_bindings_to(path, &UiConfig::default().bindings)
 }
 
+fn write_template_if_missing(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        write_template(path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +618,100 @@ mod tests {
         assert!(!json.contains("</script>"));
         assert!(json.contains("\\u003c/script\\u003e\\u003cscript\\u003e"));
         assert!(json.contains("a\\u0026b"));
+    }
+
+    #[test]
+    fn ctrl_o_is_reserved_for_quick_switcher() {
+        let defaults = UiConfig::default();
+        let ctrl_o_commands: Vec<&str> = defaults
+            .bindings
+            .iter()
+            .filter(|(_, shortcut)| shortcut.eq_ignore_ascii_case("Ctrl+O"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(ctrl_o_commands, vec!["open-quick-switcher"]);
+        assert_eq!(
+            defaults.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+
+        let legacy = UiConfig::from_text("[commands]\nopen-search = Ctrl+O\n");
+        assert_eq!(
+            legacy.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            legacy
+                .bindings
+                .get("open-quick-switcher")
+                .map(String::as_str),
+            Some("Ctrl+O")
+        );
+
+        let legacy_off = UiConfig::from_text(
+            "[commands]\n             open-quick-switcher = off\n             open-search = Ctrl+O\n             toggle-theme = control+o\n",
+        );
+        assert_eq!(
+            legacy_off
+                .bindings
+                .get("open-quick-switcher")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            legacy_off.bindings.get("open-search").map(String::as_str),
+            Some("Ctrl+Shift+F")
+        );
+        assert_eq!(
+            legacy_off.bindings.get("toggle-theme").map(String::as_str),
+            Some("Alt+T")
+        );
+
+        let mut rebounded = BTreeMap::new();
+        rebounded.insert("open-quick-switcher".into(), "Alt+Q".into());
+        rebounded.insert("open-search".into(), "Ctrl+O".into());
+        let error = UiConfig::validate_bindings(&rebounded).unwrap_err();
+        assert!(error.contains("Ctrl+O"));
+        assert!(error.contains("open-quick-switcher"));
+        assert!(error.contains("open-search"));
+
+        let mut disabled = BTreeMap::new();
+        disabled.insert("open-quick-switcher".into(), "off".into());
+        disabled.insert("toggle-theme".into(), "Control+O".into());
+        let error = UiConfig::validate_bindings(&disabled).unwrap_err();
+        assert!(error.contains("Ctrl+O"));
+        assert!(error.contains("open-quick-switcher"));
+
+        let mut allowed = BTreeMap::new();
+        allowed.insert("open-quick-switcher".into(), "Ctrl+O".into());
+        let validated = UiConfig::validate_bindings(&allowed).unwrap();
+        assert_eq!(
+            validated.get("open-quick-switcher").map(String::as_str),
+            Some("Ctrl+O")
+        );
+
+        let mut legacy_override = BTreeMap::new();
+        legacy_override.insert("open-quick-switcher".into(), "Ctrl+O".into());
+        assert!(UiConfig::validate_bindings(&legacy_override).is_ok());
+    }
+
+    #[test]
+    fn template_helper_creates_and_preserves_commands_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "vaultlite-commands-template-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("commands.conf");
+        write_template_if_missing(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[commands]"));
+        assert!(text.contains("open-quick-switcher = Ctrl+O"));
+        assert!(text.contains("open-search = Ctrl+Shift+F"));
+        fs::write(&path, "open-search = Ctrl+F\n").unwrap();
+        write_template_if_missing(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "open-search = Ctrl+F\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
