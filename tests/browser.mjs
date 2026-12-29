@@ -83,6 +83,7 @@ await writeFile(path.join(vault, 'OutlineA.md'), '# Outline A\n\nIntro.\n\n## Ch
 await writeFile(path.join(vault, 'OutlineB.md'), '# Outline B\n\nIntro B.\n\n## Child B\n\nBody B.\n');
 await writeFile(path.join(vault, 'Tags.md'), '---\ntags: [Project, Alpha]\nstatus: active\npriority: 2\n---\n# Tags\n\nOperator phrase lives here. #inline-tag\n\n- [ ] Open task alpha\n- [x] Done task beta\n');
 await writeFile(path.join(vault, 'Project.md'), '---\ntags: [project]\nstatus: done\npriority: 1\ntitle: Project One\n---\n# Project\n\nAnother operator phrase note.\n');
+await writeFile(path.join(vault, 'HtmlTag.md'), '<p color=#fff>Styled #visible-tag</p>\n\n<div data-color=#abc></div>\n');
 await writeFile(path.join(vault, 'Work.base'), 'filters:\n  and:\n    - file.ext == "md"\nformulas:\n  score: priority * 10\nviews:\n  - type: table\n    name: All notes\n    filters: status == "active"\n    order: [file.name, note.status, formula.score]\n    sort:\n      - property: formula.score\n        direction: DESC\n  - type: list\n    name: Grouped\n    filters: file.hasTag("project")\n    order: [file.name, note.status]\n    sort: file.name\n    groupBy: status\n');
 await writeFile(path.join(vault, 'Links.canvas'), JSON.stringify({
   nodes: [
@@ -228,8 +229,14 @@ try {
   assert.equal(await page.locator('#android-launcher-toggle').isVisible(), false);
   assert.equal(await page.locator('#vault-tree details.folder').first().evaluate(node => node.open), false);
 
-  // Full-text search returns snippets, highlights, and navigates.
+  // Search bar stays visible; content results are off by default and toggled
+  // by the search button.
+  assert.equal(await page.locator('#vault-search-row').isVisible(), true);
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
   await page.fill('#vault-search', 'xylophone');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+  await page.click('#vault-search-toggle');
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'true');
   await page.waitForSelector('#content-search-results .search-result');
   const firstResult = page.locator('#content-search-results .search-result').first();
   assert((await firstResult.innerText()).includes('Home'));
@@ -331,6 +338,8 @@ try {
   // Embedded heading fragments are not tags; outside tags still work.
   const tagData = await page.evaluate(async () => (await fetch('/tags-data')).json());
   assert(!tagData.tags.some(item => item.tag === 'part'), 'embedded heading fragment became a tag');
+  assert(!tagData.tags.some(item => item.tag === 'fff' || item.tag === 'abc'), 'HTML attributes became tags');
+  assert(tagData.tags.some(item => item.tag === 'visible-tag'));
   assert(tagData.tags.some(item => item.tag === 'embed-outside'));
   await page.goto(serverUrl + 'note/EmbedHeading%2Emd');
   await page.waitForSelector('.note-embed-title');
@@ -348,15 +357,44 @@ try {
   await page.fill('#vault-search', '');
   await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
 
-  // Left-sidebar text search is togglable.
+  // Left-sidebar text search button toggles content results, not the search box.
+  await page.fill('#vault-search', 'xylophone');
+  await waitForSearchText(page, ['Home']);
   await page.click('#vault-search-toggle');
-  assert.equal(await page.locator('#vault-search-row').isVisible(), false);
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+  assert.equal(await page.locator('#vault-search-row').isVisible(), true);
+  assert.equal(await page.locator('#vault-search').inputValue(), 'xylophone');
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
   await page.click('#vault-search-toggle');
-  await page.waitForSelector('#vault-search-row:not([hidden])');
+  await waitForSearchText(page, ['Home']);
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'true');
+  await page.fill('#vault-search', '');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
 
   // Quick switcher popup (Ctrl+O) navigates by fuzzy path/file name.
   await page.keyboard.press('Control+o');
   await page.waitForSelector('#quick-switcher:not([hidden])');
+  const quickSearchStyle = await page.evaluate(() => {
+    const input = document.getElementById('quick-switcher-input');
+    const commandInput = document.getElementById('command-input');
+    const inputStyle = getComputedStyle(input);
+    const commandStyle = getComputedStyle(commandInput);
+    const dialog = input.closest('.quick-switcher-dialog');
+    return {
+      border: inputStyle.borderTopWidth,
+      commandBorder: commandStyle.borderTopWidth,
+      outline: inputStyle.outlineWidth,
+      background: inputStyle.backgroundColor,
+      commandBackground: commandStyle.backgroundColor,
+      width: input.getBoundingClientRect().width,
+      dialogWidth: dialog ? dialog.getBoundingClientRect().width : 0,
+    };
+  });
+  assert.equal(quickSearchStyle.border, '0px');
+  assert.equal(quickSearchStyle.border, quickSearchStyle.commandBorder);
+  assert.equal(quickSearchStyle.outline, '0px');
+  assert.equal(quickSearchStyle.background, quickSearchStyle.commandBackground);
+  assert(quickSearchStyle.width > quickSearchStyle.dialogWidth * 0.7, JSON.stringify(quickSearchStyle));
   await page.fill('#quick-switcher-input', 'Deep');
   await page.waitForSelector('#quick-switcher .quick-switcher-option');
   assert((await page.locator('#quick-switcher .quick-switcher-option').first().innerText()).includes('Deep'));
@@ -406,6 +444,21 @@ try {
   await page.waitForSelector('#settings-dialog', { state: 'hidden' });
 
   // Print note command opens A4 classic/theme options before printing.
+  await page.emulateMedia({ media: 'print' });
+  const printMargins = await page.evaluate(() => {
+    const layout = document.querySelector('.layout');
+    const style = layout ? getComputedStyle(layout) : null;
+    return {
+      left: style ? parseFloat(style.paddingLeft) : 0,
+      right: style ? parseFloat(style.paddingRight) : 0,
+      pageRule: Array.from(document.querySelectorAll('style'))
+        .some(style => style.textContent.includes('@page') && style.textContent.includes('margin: 15mm 0')),
+    };
+  });
+  assert(printMargins.left >= 50 && printMargins.right >= 50, JSON.stringify(printMargins));
+  assert.equal(printMargins.left, printMargins.right);
+  assert.equal(printMargins.pageRule, true);
+  await page.emulateMedia({ media: 'screen' });
   await page.evaluate(() => {
     window.__printCalls = 0;
     window.__printModes = [];
@@ -464,6 +517,24 @@ try {
   assert.equal(linkState[2].href, null);
   assert(linkState[3].href.startsWith('https://example.com/safe'));
   assert(linkState[0].text.includes('javascript:alert(1)'));
+  await page.waitForTimeout(120);
+  const zoomBefore = await page.locator('.canvas-board').evaluate(node => node.style.transform);
+  await page.evaluate(() => {
+    const viewport = document.querySelector('.canvas-viewport');
+    const rect = viewport.getBoundingClientRect();
+    viewport.dispatchEvent(new WheelEvent('wheel', {
+      deltaY: -120,
+      ctrlKey: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+      bubbles: true,
+      cancelable: true,
+    }));
+  });
+  await page.waitForFunction(before => document.querySelector('.canvas-board')?.style.transform !== before, zoomBefore);
+  const zoomAfter = await page.locator('.canvas-board').evaluate(node => node.style.transform);
+  assert.notEqual(zoomAfter, zoomBefore);
+  assert((await page.locator('.canvas-toolbar').innerText()).includes('%'));
   await page.goto(serverUrl + 'note/Tags%2Emd#%E0%A4%A');
   await page.waitForSelector('.note-title');
   assert.equal(await page.locator('.note-title').innerText(), 'Tags');
@@ -649,6 +720,22 @@ try {
   // Images inside notes open the VaultLite image viewer.
   await page.goto(serverUrl + 'note/Media%2Emd');
   await page.waitForSelector('article .vault-image');
+  const imageAlignment = await page.evaluate(() => {
+    const link = document.querySelector('article > .vault-image-link');
+    const article = document.querySelector('article');
+    if (!link || !article) return null;
+    const linkRect = link.getBoundingClientRect();
+    const articleRect = article.getBoundingClientRect();
+    return {
+      directChild: link.parentElement === article,
+      leftGap: linkRect.left - articleRect.left,
+      rightGap: articleRect.right - linkRect.right,
+      width: linkRect.width,
+    };
+  });
+  assert(imageAlignment && imageAlignment.directChild, 'embedded image should be a direct article child');
+  assert(Math.abs(imageAlignment.leftGap - imageAlignment.rightGap) < 4, JSON.stringify(imageAlignment));
+  assert(imageAlignment.width < 760);
   await page.locator('article .vault-image').click();
   await page.waitForFunction(() => decodeURIComponent(location.pathname).includes('/image/photo.png'));
   await page.waitForSelector('.file-preview img');
@@ -958,6 +1045,8 @@ try {
   await mobile.waitForFunction(() => !document.body.classList.contains('toc-drawer-open'));
   await mobile.click('#show-sidebar');
   await mobile.waitForSelector('body.nav-drawer-open');
+  assert.equal(await mobile.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
+  await mobile.click('#vault-search-toggle');
   await mobile.fill('#vault-search', 'Shortcut');
   await mobile.waitForSelector('#content-search-results .search-result');
   await mobile.locator('#content-search-results .search-result').first().click();

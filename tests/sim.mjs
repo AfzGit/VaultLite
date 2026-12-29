@@ -349,8 +349,17 @@ scenario('boot: real shell renders, title/tree/search work without page errors',
   await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'Deep');
   assert(decodePathname(page.url()).endsWith('/note/Folder/Deep.md'));
 
-  // Full-text search returns highlighted results and navigates.
+  // Full-text search is off by default; the search bar stays visible, and the
+  // toolbar button enables/hides the content-results panel.
+  assert.equal(await page.locator('#vault-search-row').isVisible(), true);
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
   await page.fill('#vault-search', 'xylophone');
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+  const inactiveSearchColor = await page.locator('#vault-search-toggle').evaluate(node => getComputedStyle(node).backgroundColor);
+  await page.click('#vault-search-toggle');
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'true');
+  const activeSearchColor = await page.locator('#vault-search-toggle').evaluate(node => getComputedStyle(node).backgroundColor);
+  assert.notEqual(activeSearchColor, inactiveSearchColor);
   await page.waitForSelector('#content-search-results .search-result');
   const firstResult = page.locator('#content-search-results .search-result').first();
   assert((await firstResult.innerText()).includes('Home'));
@@ -402,6 +411,10 @@ scenario('search: operators, regex, tags panel and togglable search button', asy
   await page.goto(baseUrl + 'note/Home%2Emd');
   await page.waitForSelector('.note-title');
 
+  assert.equal(await page.locator('#vault-search-row').isVisible(), true);
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
+  await page.click('#vault-search-toggle');
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'true');
   await page.fill('#vault-search', 'tag:#project');
   await waitForSearchText(page, ['Tags', 'Project']);
   // Typing a new query keeps the results panel mounted (not hidden/cleared).
@@ -440,11 +453,18 @@ scenario('search: operators, regex, tags panel and togglable search button', asy
     return home && home.style.display !== 'none' && document.getElementById('content-search-results').hidden;
   });
 
-  // Search row toggles via the toolbar button.
+  // The toolbar button toggles content results, not the search box itself.
+  await page.fill('#vault-search', 'xylophone');
+  await waitForSearchText(page, ['Home']);
   await page.click('#vault-search-toggle');
-  assert.equal(await page.locator('#vault-search-row').isVisible(), false);
+  await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
+  assert.equal(await page.locator('#vault-search-row').isVisible(), true);
+  assert.equal(await page.locator('#vault-search').inputValue(), 'xylophone');
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'false');
   await page.click('#vault-search-toggle');
-  await page.waitForSelector('#vault-search-row:not([hidden])');
+  await waitForSearchText(page, ['Home']);
+  assert.equal(await page.locator('#vault-search-toggle').getAttribute('aria-pressed'), 'true');
+  await page.fill('#vault-search', '');
 });
 
 scenario('quick switcher: Ctrl+O file navigation and popup text-search mode', async ({ baseUrl, newPage }) => {
@@ -454,6 +474,27 @@ scenario('quick switcher: Ctrl+O file navigation and popup text-search mode', as
 
   await page.keyboard.press('Control+o');
   await page.waitForSelector('#quick-switcher:not([hidden])');
+  const quickSearchStyle = await page.evaluate(() => {
+    const input = document.getElementById('quick-switcher-input');
+    const commandInput = document.getElementById('command-input');
+    const inputStyle = getComputedStyle(input);
+    const commandStyle = getComputedStyle(commandInput);
+    const dialog = input.closest('.quick-switcher-dialog');
+    return {
+      border: inputStyle.borderTopWidth,
+      commandBorder: commandStyle.borderTopWidth,
+      outline: inputStyle.outlineWidth,
+      background: inputStyle.backgroundColor,
+      commandBackground: commandStyle.backgroundColor,
+      width: input.getBoundingClientRect().width,
+      dialogWidth: dialog ? dialog.getBoundingClientRect().width : 0,
+    };
+  });
+  assert.equal(quickSearchStyle.border, '0px');
+  assert.equal(quickSearchStyle.border, quickSearchStyle.commandBorder);
+  assert.equal(quickSearchStyle.outline, '0px');
+  assert.equal(quickSearchStyle.background, quickSearchStyle.commandBackground);
+  assert(quickSearchStyle.width > quickSearchStyle.dialogWidth * 0.7, JSON.stringify(quickSearchStyle));
   await page.fill('#quick-switcher-input', 'Deep');
   await page.waitForSelector('#quick-switcher .quick-switcher-option');
   assert((await page.locator('#quick-switcher .quick-switcher-option').first().innerText()).includes('Deep'));
@@ -768,6 +809,8 @@ scenario('tags: hidden in left sidebar until Show tags or # button', async ({ ba
     };
   });
   assert.deepEqual(sidebarButtonSizes.right, sidebarButtonSizes.left);
+  const inactiveTagColor = await page.locator('#tags-toggle').evaluate(node => getComputedStyle(node).backgroundColor);
+  const inactiveRightButtonColor = await page.locator('[data-toc-level-one]').evaluate(node => getComputedStyle(node).backgroundColor);
 
   // Hide the left sidebar first: "Show tags" must reopen it and reveal the panel.
   await page.click('.nav-top [data-command="toggle-left-sidebar"]');
@@ -783,6 +826,12 @@ scenario('tags: hidden in left sidebar until Show tags or # button', async ({ ba
   assert.equal(await page.locator('#tag-panel').isVisible(), true);
   assert.equal(await page.locator('#tag-panel').evaluate(node => node.open), true);
   assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'true');
+  const activeTagColor = await page.locator('#tags-toggle').evaluate(node => getComputedStyle(node).backgroundColor);
+  assert.notEqual(activeTagColor, inactiveTagColor, 'active tags button should be highlighted');
+  await page.click('[data-toc-level-one]');
+  const activeRightButtonColor = await page.locator('[data-toc-level-one]').evaluate(node => getComputedStyle(node).backgroundColor);
+  assert.notEqual(activeRightButtonColor, inactiveRightButtonColor, 'active right-sidebar button should be highlighted');
+  await page.click('[data-toc-level-one]');
   await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
 
   // The # button hides and shows the panel.
@@ -1180,6 +1229,21 @@ scenario('print: options dialog, classic/theme modes and cleanup', async ({ base
   });
   assert.equal(await page.evaluate(() => Array.from(document.querySelectorAll('style'))
     .some(style => style.textContent.includes('@page') && style.textContent.includes('A4'))), true);
+  await page.emulateMedia({ media: 'print' });
+  const printMargins = await page.evaluate(() => {
+    const layout = document.querySelector('.layout');
+    const style = layout ? getComputedStyle(layout) : null;
+    return {
+      left: style ? parseFloat(style.paddingLeft) : 0,
+      right: style ? parseFloat(style.paddingRight) : 0,
+      pageRule: Array.from(document.querySelectorAll('style'))
+        .some(style => style.textContent.includes('@page') && style.textContent.includes('margin: 15mm 0')),
+    };
+  });
+  assert(printMargins.left >= 50 && printMargins.right >= 50, JSON.stringify(printMargins));
+  assert.equal(printMargins.left, printMargins.right);
+  assert.equal(printMargins.pageRule, true);
+  await page.emulateMedia({ media: 'screen' });
 
   const openPrint = async () => {
     await page.click('#open-command-palette');

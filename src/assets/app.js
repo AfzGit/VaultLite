@@ -628,6 +628,9 @@
      locally in the tree at the same time. */
 
   const contentSearchPanel = document.getElementById('content-search-results');
+  const searchRow = document.getElementById('vault-search-row');
+  const searchToggle = document.getElementById('vault-search-toggle');
+  let contentSearchEnabled = store.get('content-search-enabled') === '1';
   let contentSearchToken = 0;
   let contentSearchTimer = 0;
   let contentSearchResults = [];
@@ -662,7 +665,7 @@
     }
   };
   const renderContentSearch = (query, data) => {
-    if (!contentSearchPanel) return;
+    if (!contentSearchPanel || !contentSearchEnabled) return;
     contentSearchResults = Array.isArray(data.results) ? data.results : [];
     contentSearchTerms = Array.isArray(data.terms)
       ? data.terms.map(String).filter(Boolean)
@@ -700,6 +703,10 @@
     contentSearchPanel.hidden = false;
   };
   const runContentSearch = async (query, attempt = 0) => {
+    if (!contentSearchEnabled) {
+      clearContentSearch();
+      return;
+    }
     const token = ++contentSearchToken;
     if (!query) {
       clearContentSearch();
@@ -707,11 +714,11 @@
     }
     try {
       const response = await fetch('/search?q=' + encodeURIComponent(query), { cache: 'no-store' });
-      if (token !== contentSearchToken || search.value.trim() !== query) return;
+      if (token !== contentSearchToken || !contentSearchEnabled || search.value.trim() !== query) return;
       if (response.status === 202) {
         if (attempt < 300) {
           window.setTimeout(() => {
-            if (token === contentSearchToken) runContentSearch(query, attempt + 1);
+            if (token === contentSearchToken && contentSearchEnabled) runContentSearch(query, attempt + 1);
           }, 200);
           return;
         }
@@ -723,14 +730,15 @@
         return;
       }
       const data = await response.json();
-      if (token !== contentSearchToken) return;
+      if (token !== contentSearchToken || !contentSearchEnabled) return;
       renderContentSearch(query, data);
     } catch (_) {
-      if (token === contentSearchToken) renderContentSearch(query, { results: [] });
+      if (token === contentSearchToken && contentSearchEnabled) renderContentSearch(query, { results: [] });
     }
   };
   const scheduleContentSearch = () => {
     window.clearTimeout(contentSearchTimer);
+    if (!contentSearchEnabled) return;
     const query = search.value.trim();
     if (!query) {
       clearContentSearch();
@@ -739,8 +747,6 @@
     contentSearchTimer = window.setTimeout(() => runContentSearch(query), 110);
   };
 
-  const searchRow = document.getElementById('vault-search-row');
-  const searchToggle = document.getElementById('vault-search-toggle');
   let searchTimer = 0;
   let searchFrame = 0;
   const cancelScheduledTreeSearch = () => {
@@ -751,29 +757,27 @@
       searchFrame = 0;
     }
   };
-  let searchVisible = store.get('search-hidden') !== '1';
-  const syncSearchVisibility = () => {
-    if (searchRow) searchRow.hidden = !searchVisible;
+  const syncContentSearchVisibility = () => {
+    if (searchRow) searchRow.hidden = false;
     if (searchToggle) {
-      searchToggle.setAttribute('aria-pressed', String(searchVisible));
-      searchToggle.title = searchVisible ? 'Hide vault text search' : 'Show vault text search';
+      searchToggle.setAttribute('aria-pressed', String(contentSearchEnabled));
+      searchToggle.title = contentSearchEnabled
+        ? 'Hide vault text search results'
+        : 'Show vault text search results';
       searchToggle.setAttribute('aria-label', searchToggle.title);
     }
-    if (!searchVisible && contentSearchPanel) {
-      contentSearchPanel.hidden = true;
-    }
   };
-  const setSearchVisible = (visible, persist = true, focus = false) => {
-    searchVisible = !!visible;
-    if (persist) store.set('search-hidden', searchVisible ? '0' : '1');
-    if (!searchVisible) {
-      cancelScheduledTreeSearch();
-      search.value = '';
-      applySearch();
+  const setContentSearchVisible = (visible, persist = true, focus = false) => {
+    contentSearchEnabled = !!visible;
+    if (persist) store.set('content-search-enabled', contentSearchEnabled ? '1' : '0');
+    if (!contentSearchEnabled) {
+      window.clearTimeout(contentSearchTimer);
       clearContentSearch();
+    } else if (search.value.trim()) {
+      scheduleContentSearch();
     }
-    syncSearchVisibility();
-    if (searchVisible && focus) {
+    syncContentSearchVisibility();
+    if (contentSearchEnabled && focus) {
       window.requestAnimationFrame(() => {
         search.focus();
         search.select();
@@ -781,9 +785,9 @@
     }
   };
   if (searchToggle) searchToggle.addEventListener('click', () => {
-    setSearchVisible(!searchVisible, true, !searchVisible);
+    setContentSearchVisible(!contentSearchEnabled, true, !contentSearchEnabled);
   });
-  setSearchVisible(searchVisible, false, false);
+  setContentSearchVisible(contentSearchEnabled, false, false);
 
   const setupTree = () => {
     folders = Array.from(tree.querySelectorAll('details.folder'));
@@ -960,7 +964,8 @@
         applySearch();
       });
     }, 45);
-    scheduleContentSearch();
+    if (contentSearchEnabled) scheduleContentSearch();
+    else clearContentSearch();
   });
   search.addEventListener('keydown', event => {
     if (event.isComposing) return;
@@ -979,7 +984,7 @@
     }
   });
   const openSearch = () => {
-    setSearchVisible(true, true, false);
+    setContentSearchVisible(true, true, false);
     leftSidebar.set(false);
     window.requestAnimationFrame(() => {
       search.focus();
@@ -1558,11 +1563,27 @@
     viewport.addEventListener('pointercancel', endPan);
 
     let scale = 1;
+    let pendingScale = 1;
+    let scaleFrame = 0;
+    let pendingAnchor = null;
+    let pendingCenter = false;
+    let zoomIdleTimer = 0;
+    const markZooming = () => {
+      viewport.classList.add('is-zooming');
+      window.clearTimeout(zoomIdleTimer);
+      zoomIdleTimer = window.setTimeout(() => {
+        viewport.classList.remove('is-zooming');
+      }, 180);
+    };
     // Zoom around the cursor: convert the pointer to board coordinates using
     // the current scale, then restore the same board point beneath the pointer
     // after resizing the stage. Without this, the board drifts away from the
     // area the user is inspecting.
     const applyScale = (next, anchor, center) => {
+      if (scaleFrame) {
+        window.cancelAnimationFrame(scaleFrame);
+        scaleFrame = 0;
+      }
       const nextPadX = Math.max(160, viewport.clientWidth);
       const nextPadY = Math.max(160, viewport.clientHeight);
       if (nextPadX !== padX || nextPadY !== padY) {
@@ -1580,7 +1601,9 @@
       const boardX = (viewport.scrollLeft + focusX - padX) / previous;
       const boardY = (viewport.scrollTop + focusY - padY) / previous;
       scale = clamp(next, 0.2, 2.5);
+      pendingScale = scale;
       board.style.transform = 'scale(' + scale + ')';
+      markZooming();
       const stageWidth = (boardWidth * scale) + padX * 2;
       const stageHeight = (boardHeight * scale) + padY * 2;
       stage.style.width = stageWidth + 'px';
@@ -1594,18 +1617,38 @@
         viewport.scrollTop = clamp(boardY * scale + padY - focusY, 0, Math.max(0, stageHeight - viewport.clientHeight));
       }
     };
+    // Wheel/trackpad zoom emits many events per frame. Coalesce them so the
+    // browser lays out and repaints the large canvas board at most once per
+    // animation frame.
+    const requestScale = (next, anchor = null, center = false) => {
+      pendingScale = clamp(next, 0.2, 2.5);
+      pendingAnchor = anchor;
+      pendingCenter = center;
+      if (scaleFrame) return;
+      scaleFrame = window.requestAnimationFrame(() => {
+        scaleFrame = 0;
+        if (!host.isConnected) return;
+        const target = pendingScale;
+        const anchor = pendingAnchor;
+        const center = pendingCenter;
+        pendingAnchor = null;
+        pendingCenter = false;
+        applyScale(target, anchor, center);
+      });
+    };
     const fitToView = () => {
+      if (!host.isConnected) return;
       const availableWidth = Math.max(120, viewport.clientWidth - 28);
       const availableHeight = Math.max(120, viewport.clientHeight - 28);
       applyScale(Math.min(availableWidth / boardWidth, availableHeight / boardHeight, 1), null, true);
     };
-    zoomOut.addEventListener('click', () => applyScale(scale - 0.1));
-    zoomIn.addEventListener('click', () => applyScale(scale + 0.1));
+    zoomOut.addEventListener('click', () => requestScale(pendingScale - 0.1));
+    zoomIn.addEventListener('click', () => requestScale(pendingScale + 0.1));
     fit.addEventListener('click', fitToView);
     viewport.addEventListener('wheel', event => {
       if (!event.ctrlKey) return;
       event.preventDefault();
-      applyScale(scale + (event.deltaY < 0 ? 0.1 : -0.1), { x: event.clientX, y: event.clientY });
+      requestScale(pendingScale + (event.deltaY < 0 ? 0.1 : -0.1), { x: event.clientX, y: event.clientY });
     }, { passive: false });
 
     const edgeLayer = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -1677,9 +1720,10 @@
       }
       return element;
     };
-    groupNodes.forEach(node => board.append(makeNode(node)));
-    board.append(edgeLayer);
-    contentNodes.forEach(node => board.append(makeNode(node)));
+    const groupFragment = document.createDocumentFragment();
+    groupNodes.forEach(node => groupFragment.append(makeNode(node)));
+    const contentFragment = document.createDocumentFragment();
+    contentNodes.forEach(node => contentFragment.append(makeNode(node)));
 
     const byId = new Map(positioned.map(node => [String(node.id), node]));
     const anchors = (node, side) => {
@@ -1692,6 +1736,7 @@
       return [x + width, y + height / 2];
     };
     const direction = side => side === 'top' ? [0, -1] : side === 'bottom' ? [0, 1] : side === 'left' ? [-1, 0] : [1, 0];
+    const edgeFragment = document.createDocumentFragment();
     edges.forEach(edge => {
       const from = byId.get(String(edge.fromNode));
       const to = byId.get(String(edge.toNode));
@@ -1707,7 +1752,7 @@
       path.setAttribute('d', 'M' + x1 + ' ' + y1 + ' C' + (x1 + dx1 * bend) + ' ' + (y1 + dy1 * bend) + ' ' +
         (x2 + dx2 * bend) + ' ' + (y2 + dy2 * bend) + ' ' + x2 + ' ' + y2);
       path.setAttribute('marker-end', 'url(#canvas-arrow)');
-      edgeLayer.append(path);
+      edgeFragment.append(path);
       if (typeof edge.label === 'string' && edge.label.trim()) {
         const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
         label.setAttribute('class', 'canvas-edge-label');
@@ -1715,10 +1760,11 @@
         label.setAttribute('y', String((y1 + y2) / 2 - 6));
         label.setAttribute('text-anchor', 'middle');
         label.textContent = edge.label;
-        edgeLayer.append(label);
+        edgeFragment.append(label);
       }
     });
-    edgeLayer.prepend(definitions);
+    edgeLayer.append(definitions, edgeFragment);
+    board.append(groupFragment, edgeLayer, contentFragment);
     applyScale(1, null, true);
     window.requestAnimationFrame(fitToView);
   };

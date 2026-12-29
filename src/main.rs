@@ -1301,6 +1301,41 @@ fn mask_note_link_fragments(source: &str) -> Option<String> {
         }
         index += 1;
     }
+    // Raw HTML tags/comments: attributes such as `<p color=#fff>` are markup,
+    // not Obsidian tag occurrences.
+    index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let rest = &source[index..];
+            let html_like =
+                rest.starts_with("<!--") || rest.starts_with("<!") || rest.starts_with("<?") || {
+                    let next = bytes.get(index + 1).copied();
+                    let name_start = if next == Some(b'/') {
+                        bytes.get(index + 2).copied()
+                    } else {
+                        next
+                    };
+                    name_start.is_some_and(|byte| byte.is_ascii_alphabetic())
+                };
+            if html_like {
+                let close = if rest.starts_with("<!--") {
+                    source[index + 4..]
+                        .find("-->")
+                        .map(|offset| index + 4 + offset + 3)
+                } else {
+                    source[index + 1..]
+                        .find('>')
+                        .map(|offset| index + 1 + offset + 1)
+                };
+                if let Some(end) = close {
+                    ranges.push((index, end));
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
     // Markdown reference link definitions, e.g. `[ref]: Note.md#heading`.
     let mut line_start = 0usize;
     for line in source.split_inclusive('\n') {
@@ -1348,7 +1383,10 @@ fn extract_note_tags(body: &str, mapping: Option<&serde_yaml::Mapping>) -> Vec<S
         let previous = index.checked_sub(1).map(|value| chars[value].1);
         let allowed_previous = previous.is_none_or(|character| {
             !character.is_alphanumeric()
-                && !matches!(character, '#' | '/' | '\\' | '&' | ':' | '$' | '"' | '\'')
+                && !matches!(
+                    character,
+                    '#' | '/' | '\\' | '&' | ':' | '=' | '$' | '"' | '\''
+                )
         });
         let markdown_target = index >= 2 && chars[index - 1].1 == '(' && chars[index - 2].1 == ']';
         if !allowed_previous || markdown_target {

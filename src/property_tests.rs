@@ -2399,6 +2399,22 @@ Needle phrase Here.
         "Tasks.md",
         b"# Tasks\n\n> - [ ] quoted task not parsed\n\n1. [ ] ordered todo gamma\n",
     );
+    create_file(
+        &root,
+        "HtmlInMd.md",
+        b"<p color=#fff>Styled #visible-tag</p>\n<span data-x=#abc></span>\n",
+    );
+    create_file(
+        &root,
+        "NotMarkdown.html",
+        b"---\ntags: [html-only]\n---\n<p color=#def>#html-tag</p>\n",
+    );
+    create_file(
+        &root,
+        "Board.canvas",
+        br##"{"nodes":[{"id":"1","type":"text","text":"#canvas-tag"}]}"##,
+    );
+    create_file(&root, "Plain.txt", b"#plain-tag\n");
     let state = ready_state(&root);
     let snapshot = state.snapshot();
 
@@ -2440,6 +2456,26 @@ Needle phrase Here.
         .tags
         .iter()
         .any(|(tag, count)| tag == "project/sub" && *count == 1));
+    let html_entry = snapshot
+        .search
+        .iter()
+        .find(|entry| entry.path.as_ref() == "HtmlInMd.md")
+        .unwrap();
+    assert!(html_entry.tags.iter().any(|tag| tag == "visible-tag"));
+    for forbidden in [
+        "fff",
+        "abc",
+        "html-only",
+        "def",
+        "html-tag",
+        "canvas-tag",
+        "plain-tag",
+    ] {
+        assert!(
+            !snapshot.tags.iter().any(|(tag, _)| tag == forbidden),
+            "non-Markdown/HTML markup tag leaked into index: {forbidden}"
+        );
+    }
 
     let paths = |query: &str| -> Vec<String> {
         let json = parse_json(&search_snapshot_json(&root, &snapshot, query));
@@ -3010,6 +3046,16 @@ fn property_markdown_code_callout_and_task_edge_cases() {
     let overmask = "`unclosed\n\n[[Target]] and ` later\n";
     assert_eq!(parse_raw_links(overmask).len(), 1);
     assert!(extract_note_tags("<a href=\"#section\">x</a>", None).is_empty());
+    let html_tags: BTreeSet<String> = extract_note_tags(
+        "<p color=#fff>Visible #real</p>\n<!-- #comment -->\n<div style=color:#abc></div>",
+        None,
+    )
+    .into_iter()
+    .collect();
+    assert!(html_tags.contains("real"));
+    assert!(!html_tags.contains("fff"));
+    assert!(!html_tags.contains("abc"));
+    assert!(!html_tags.contains("comment"));
 
     let root = temp_vault("markdown-code-render");
     create_file(&root, "Target.md", b"# Target\n");

@@ -147,6 +147,13 @@ nav {
   line-height: 1;
 }
 .icon-button:hover { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+nav .icon-button[aria-pressed="true"],
+aside .icon-button[aria-pressed="true"],
+#show-right-sidebar[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--line));
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg));
+}
 .icon-button:focus-visible, .floating-toggle:focus-visible, .command-option:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -299,6 +306,17 @@ body.left-wrap .tree .entry-label { white-space: normal; overflow: visible; over
   max-width: none;
   margin-left: 0;
   margin-right: 0;
+}
+/* Embedded images are replaced directly into the article (often as a direct
+   child rather than inside a <p>), so make direct image embeds block-level
+   with fit-content width so the reading-column auto margins can centre them. */
+.layout > main > article > .vault-image-link,
+.layout > main > article > img {
+  display: block;
+  width: fit-content;
+  max-width: min(100%, var(--content-width));
+  margin-left: auto;
+  margin-right: auto;
 }
 .layout.single,
 html[data-right-hidden="true"] .layout {
@@ -633,7 +651,7 @@ body.command-open { overflow: hidden; }
 }
 .command-search { display: flex; align-items: center; gap: 9px; padding: 11px 14px; border-bottom: 1px solid var(--line); }
 .command-search .icon { width: 16px; height: 16px; color: var(--muted); }
-#command-input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; font-size: 14px; }
+#command-input, #quick-switcher-input { flex: 1; min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; font-size: 14px; }
 .command-list { overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; overscroll-behavior: contain; }
 .command-option {
   display: flex;
@@ -1054,7 +1072,8 @@ body.shortcuts-open { overflow: hidden; }
 }
 .canvas-viewport.is-panning { cursor: grabbing; }
 .canvas-stage { position: relative; }
-.canvas-board { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+.canvas-board { position: absolute; top: 0; left: 0; transform-origin: 0 0; backface-visibility: hidden; contain: layout style; }
+.canvas-viewport.is-zooming .canvas-board { will-change: transform; }
 .canvas-edges { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .canvas-edges path { fill: none; stroke: var(--muted); stroke-width: 2; }
 .canvas-arrow-head { fill: var(--muted); }
@@ -1063,6 +1082,7 @@ body.shortcuts-open { overflow: hidden; }
   --canvas-node-color: var(--line);
   position: absolute;
   z-index: 2;
+  contain: layout style;
   overflow: hidden;
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--canvas-node-color) 52%, var(--line));
@@ -1433,7 +1453,7 @@ body.edit-mode .backlinks { display: none; }
 @media (max-height: 520px) {
   [data-toc-resize] { display: none !important; }
 }
-@page { size: A4; margin: 15mm; }
+@page { size: A4; margin: 15mm 0; }
 @media print {
   nav, aside, .global-tools, .floating-toggle, .android-launcher-toggle,
   .backlinks, .toast, .archive-overlay, .settings-overlay, .command-overlay,
@@ -1442,10 +1462,14 @@ body.edit-mode .backlinks { display: none; }
   .app, .content { display: block !important; }
   .layout {
     display: block !important;
-    padding: 0 !important;
+    /* Horizontal page margin is applied as page-box padding so it survives
+       browsers/print dialogs that ignore CSS @page margins; @page supplies
+       the repeating top/bottom margins. */
+    padding: 0 15mm !important;
     margin: 0 !important;
     width: auto !important;
     max-width: none !important;
+    box-sizing: border-box !important;
   }
   .layout > main {
     display: block !important;
