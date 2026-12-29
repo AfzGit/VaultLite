@@ -809,41 +809,29 @@
     syncActiveFile();
     if (search.value.trim()) applySearch();
   };
-  const tagPanelTemplate = document.getElementById('tag-panel-template');
-  let tagPanel = null;
-  let tagList = null;
-  const ensureTagPanel = () => {
-    if (tagPanel) return tagPanel;
-    if (tagPanelTemplate && tagPanelTemplate.content) {
-      tagPanel = tagPanelTemplate.content.querySelector('#tag-panel')?.cloneNode(true) || null;
-    }
-    if (!tagPanel) {
-      tagPanel = document.createElement('details');
-      tagPanel.className = 'tag-panel';
-      tagPanel.id = 'tag-panel';
-      const summary = document.createElement('summary');
-      summary.textContent = 'Tags';
-      tagList = document.createElement('div');
-      tagList.className = 'tag-list';
-      tagList.id = 'tag-list';
-      tagList.append(document.createTextNode('Loading tags…'));
-      tagPanel.append(summary, tagList);
-    } else {
-      tagList = tagPanel.querySelector('#tag-list');
-    }
-    return tagPanel;
-  };
-  const mountTagPanel = () => {
-    const aside = document.querySelector('.layout > aside');
-    const panel = ensureTagPanel();
-    if (!aside || !panel) return;
-    const toc = aside.querySelector(':scope > .toc');
-    if (toc) {
-      if (toc.nextElementSibling !== panel) toc.after(panel);
-    } else if (panel.parentElement !== aside) {
-      aside.append(panel);
+  const tagPanel = document.getElementById('tag-panel');
+  const tagList = document.getElementById('tag-list');
+  const tagsToggle = document.getElementById('tags-toggle');
+  let tagsVisible = false;
+  const syncTagsPanel = () => {
+    if (tagPanel) tagPanel.hidden = !tagsVisible;
+    if (tagsToggle) {
+      tagsToggle.setAttribute('aria-pressed', String(tagsVisible));
+      tagsToggle.title = tagsVisible ? 'Hide tags' : 'Show tags';
+      tagsToggle.setAttribute('aria-label', tagsToggle.title);
     }
   };
+  const setTagsVisible = visible => {
+    tagsVisible = !!visible;
+    if (tagsVisible) {
+      if (tagPanel) tagPanel.open = true;
+      leftSidebar.set(false);
+    }
+    syncTagsPanel();
+  };
+  const toggleTagsPanel = () => setTagsVisible(!tagsVisible);
+  if (tagsToggle) tagsToggle.addEventListener('click', toggleTagsPanel);
+  syncTagsPanel();
   const loadTags = async () => {
     if (!tagList) return;
     try {
@@ -953,7 +941,6 @@
     }
   };
   setupTree();
-  mountTagPanel();
   loadTags();
 
   search.addEventListener('input', () => {
@@ -3365,7 +3352,6 @@
       content.innerHTML = await response.text();
       decorateTags(content);
       enhanceTables(content);
-      mountTagPanel();
       content.classList.remove('is-loading');
       if (pushState) history.pushState({}, '', path + target.search + target.hash);
       currentLocation = location.pathname + location.search + location.hash;
@@ -4115,10 +4101,15 @@
     const functionKey = /^f([1-9]|1[0-9]|2[0-4])$/.exec(lower);
     return functionKey ? 'F' + functionKey[1] : null;
   };
+  const functionKeyPattern = /^F([1-9]|1[0-9]|2[0-4])$/;
   const canonicalShortcut = raw => {
     const value = String(raw || '').trim();
     if (!value || ['off', 'none', 'disabled'].includes(value.toLowerCase())) return '';
     const parts = value.split('+').map(part => part.trim());
+    if (parts.length === 1) {
+      const key = canonicalKey(parts[0]);
+      return key && functionKeyPattern.test(key) ? key : null;
+    }
     if (parts.length < 2) return null;
     const key = canonicalKey(parts[parts.length - 1]);
     if (!key) return null;
@@ -4202,20 +4193,20 @@
     if (active.alt) modifiers.push('Alt');
     if (active.shift) modifiers.push('Shift');
     if (active.meta) modifiers.push('Meta');
-    if (!modifiers.length) {
-      showShortcutsError('Shortcuts need at least one modifier: Ctrl, Alt, Shift, or Meta.');
-      return;
-    }
     const key = logicalKeyFromEvent(event, active);
     if (!key) {
       showShortcutsError('That key cannot be used in a shortcut.');
+      return;
+    }
+    if (!modifiers.length && !functionKeyPattern.test(key)) {
+      showShortcutsError('Shortcuts need a modifier (Ctrl, Alt, Shift, or Meta) or a function key (F1–F24).');
       return;
     }
     if (key === '+') {
       showShortcutsError('The + key cannot be used in a shortcut because it separates modifiers.');
       return;
     }
-    const candidate = modifiers.join('+') + '+' + key;
+    const candidate = modifiers.length ? modifiers.join('+') + '+' + key : key;
     pendingShortcuts[id] = candidate;
     updateShortcutInput(input);
     refreshShortcutValidation();
@@ -5059,6 +5050,7 @@
     { id: 'open-quick-switcher', title: 'Open quick switcher', keywords: 'files find jump go open quick', run: () => openQuickSwitcher() },
     { id: 'open-search', title: 'Search files and note text', keywords: 'find search vault content operators regex', run: openSearch },
     { id: 'open-text-search', title: 'Search vault text in quick-switcher view', keywords: 'find search content operators regex popup', run: () => openQuickSwitcher({ mode: 'search' }) },
+    { id: 'show-tags', title: 'Show tags', keywords: 'tags hash labels sidebar filter', run: () => setTagsVisible(true) },
     { id: 'toggle-left-sidebar', title: 'Toggle left sidebar', keywords: 'navigator files tree', run: () => leftSidebar.toggle() },
     { id: 'toggle-right-sidebar', title: 'Toggle right sidebar', keywords: 'table of contents toc outline', run: () => rightSidebar.toggle() },
     { id: 'toggle-toc-level-one', title: 'Collapse all headings to level 1', keywords: 'table of contents toc outline collapse expand headings', run: () => setTocLevelOne(!tocLevelOne) },
@@ -5126,10 +5118,14 @@
   function parseBinding(binding) {
     if (!binding) return null;
     const parts = binding.split('+').map(part => part.trim()).filter(Boolean);
-    if (parts.length < 2) return null;
+    if (!parts.length) return null;
     const rawKey = parts.pop();
     if (!rawKey) return null;
     const modifiers = { ctrl: false, alt: false, shift: false, meta: false };
+    if (!parts.length) {
+      const key = normalizeKey(rawKey);
+      return functionKeyPattern.test(key) ? { key, modifiers } : null;
+    }
     for (const part of parts) {
       const name = part.toLowerCase();
       if (name === 'ctrl' || name === 'control') modifiers.ctrl = true;

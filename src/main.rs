@@ -5,6 +5,7 @@ mod bases;
 mod config;
 #[cfg(test)]
 mod property_tests;
+mod zip_archive;
 
 use config::UiConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
@@ -29,6 +30,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tiny_http::{Header, Response, Server, StatusCode};
+use zip_archive::{ArchiveLayout, PreparedVault};
 
 fn wikilink_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
@@ -8677,6 +8679,7 @@ fn respond_api(request: tiny_http::Request, state: &Arc<AppState>, route: &str) 
             // Let the response reach the browser before the process exits.
             thread::spawn(|| {
                 thread::sleep(Duration::from_millis(150));
+                zip_archive::cleanup_active_archive_temps();
                 process::exit(0);
             });
         }
@@ -9348,7 +9351,28 @@ fn validate_index_arg(root: &Path, raw: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("Homepage note not found or not Markdown: {trimmed}"))
 }
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    extern "C" fn request_shutdown(_: libc::c_int) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+    unsafe {
+        libc::signal(libc::SIGINT, request_shutdown as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, request_shutdown as libc::sighandler_t);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {}
+
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
 fn run_cli() {
+    install_shutdown_signal_handlers();
     let mut arguments = env::args().skip(1);
     let mut vault = PathBuf::from(".");
     let mut index_arg: Option<String> = None;
@@ -9391,7 +9415,7 @@ fn run_cli() {
             "--no-open" => open_browser = false,
             "--help" | "-h" => {
                 println!(
-                    "vaultlite [--vault PATH] [--index NOTE.md] [--port PORT] [--lan] [--qr] [--read-only] [--allow-remote-write] [--https] [--no-open]"
+                    "vaultlite [--vault PATH|ARCHIVE.zip] [--index NOTE.md] [--port PORT] [--lan] [--qr] [--read-only] [--allow-remote-write] [--https] [--no-open]"
                 );
                 return;
             }
@@ -9407,37 +9431,81 @@ fn run_cli() {
         process::exit(2);
     }
 
-    let root = match vault.canonicalize() {
-        Ok(path) => path,
+    if shutdown_requested() {
+        return;
+    }
+    let prepared = match PreparedVault::open(&vault) {
+        Ok(prepared) => prepared,
         Err(error) => {
-            eprintln!("Cannot open vault: {error}");
+            if shutdown_requested() {
+                zip_archive::cleanup_active_archive_temps();
+                return;
+            }
+            eprintln!("{error}");
             process::exit(1);
         }
     };
-    if !root.is_dir() {
-        eprintln!("Vault path is not a directory");
-        process::exit(1);
+    if shutdown_requested() {
+        drop(prepared);
+        return;
+    }
+    let root = prepared.root.clone();
+    if let Some(archive) = prepared.archive.as_ref() {
+        match &archive.layout {
+            ArchiveLayout::Root => eprintln!(
+                "Opened archive {} (Obsidian vault root: .obsidian at archive root)",
+                prepared.input.display()
+            ),
+            ArchiveLayout::SingleFolder(folder) => eprintln!(
+                "Opened archive {} (Obsidian vault root: {folder}/)",
+                prepared.input.display()
+            ),
+            ArchiveLayout::Plain => {
+                eprintln!(
+                    "Opened archive {} (no .obsidian at the archive root or in a single top-level folder)",
+                    prepared.input.display()
+                );
+                eprintln!(
+                    "Warning: browsing the extracted archive as a plain vault; it may not be an Obsidian vault."
+                );
+            }
+        }
+        if allow_remote_write {
+            eprintln!("Note: ZIP archives are opened read-only; --allow-remote-write is disabled.");
+            allow_remote_write = false;
+        }
+        read_only = true;
+    } else if allow_remote_write && read_only {
+        eprintln!("Note: --allow-remote-write has no effect while --read-only is active.");
     }
     let index = match index_arg.as_deref() {
         Some(value) => match validate_index_arg(&root, value) {
             Ok(path) => Some(path),
             Err(error) => {
                 eprintln!("{error}");
+                zip_archive::cleanup_active_archive_temps();
                 process::exit(1);
             }
         },
         None => None,
     };
 
-    if allow_remote_write && read_only {
-        eprintln!("Note: --allow-remote-write has no effect while --read-only is active.");
+    if shutdown_requested() {
+        drop(prepared);
+        return;
     }
     let state = build_app_state(root.clone(), index, read_only, allow_remote_write);
     eprintln!("Indexed {} vault files", state.snapshot().index.files.len());
 
+    if shutdown_requested() {
+        drop(state);
+        drop(prepared);
+        return;
+    }
     let (server, bound_port, lan_ip) = bind_local_server_with_tls(port, allow_lan, use_https)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
+            zip_archive::cleanup_active_archive_temps();
             process::exit(1);
         });
     let scheme = if use_https { "https" } else { "http" };
@@ -9491,11 +9559,18 @@ fn run_cli() {
             respond(request, &state);
         });
     }
-    for request in server.incoming_requests() {
-        if sender.send(request).is_err() {
-            break;
+    while !shutdown_requested() {
+        match server.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(request)) => {
+                if sender.send(request).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
         }
     }
+    drop(prepared);
 }
 
 #[cfg(test)]
@@ -9616,11 +9691,34 @@ fn preferences_path() -> PathBuf {
 }
 
 fn is_valid_vault(path: &Path) -> bool {
-    path.is_dir()
+    path.is_dir() || is_zip_archive_file(path)
+}
+
+fn is_zip_archive_file(path: &Path) -> bool {
+    zip_archive::is_zip_archive_path(path) && path.is_file()
 }
 
 fn is_obsidian_vault(path: &Path) -> bool {
     path.join(".obsidian").is_dir()
+}
+
+#[cfg(not(target_os = "android"))]
+fn selected_vault_status(prepared: &PreparedVault) -> String {
+    if let Some(archive) = prepared.archive.as_ref() {
+        let root = match &archive.layout {
+            ArchiveLayout::Root => ".obsidian at the archive root".to_string(),
+            ArchiveLayout::SingleFolder(folder) => format!("single top-level folder {folder}/"),
+            ArchiveLayout::Plain => "no .obsidian folder found".to_string(),
+        };
+        return format!(
+            "ZIP archive selected ({root}). Archives open read-only; start the server when ready."
+        );
+    }
+    if prepared.is_obsidian_vault() {
+        "Vault selected. Start the server when ready.".into()
+    } else {
+        "Folder selected without an .obsidian folder. Start the server when ready.".into()
+    }
 }
 
 fn parse_port(value: &str) -> Result<u16, String> {
@@ -9924,6 +10022,9 @@ struct VaultLiteDesktop {
     allow_remote_write: bool,
     use_https: bool,
     server: Option<ChildServer>,
+    // Keep the extracted archive alive until after the child server is killed
+    // (server is declared before prepared_vault so it drops first).
+    prepared_vault: Option<PreparedVault>,
     status: String,
     preferences: LauncherPreferences,
 }
@@ -9931,18 +10032,37 @@ struct VaultLiteDesktop {
 impl Default for VaultLiteDesktop {
     fn default() -> Self {
         let preferences = LauncherPreferences::load();
-        let vault = preferences.last_vault.clone().filter(|p| is_valid_vault(p));
+        let mut vault = preferences.last_vault.clone().filter(|p| is_valid_vault(p));
         let homepage = preferences.last_homepage.clone();
+        let mut prepared_vault = None;
+        let mut read_only = false;
+        let mut status =
+            "Choose an Obsidian vault folder or ZIP archive, or select a recent one.".into();
+        if let Some(path) = vault.clone() {
+            match PreparedVault::open(&path) {
+                Ok(prepared) => {
+                    read_only = prepared.is_archive();
+                    status = selected_vault_status(&prepared);
+                    vault = Some(prepared.input.clone());
+                    prepared_vault = Some(prepared);
+                }
+                Err(error) => {
+                    vault = None;
+                    status = format!("Unable to restore last vault: {error}");
+                }
+            }
+        }
         Self {
             vault,
             homepage,
             port: "0".into(),
             allow_lan: false,
-            read_only: false,
+            read_only,
             allow_remote_write: false,
             use_https: false,
             server: None,
-            status: "Choose an Obsidian vault or select a recent one.".into(),
+            prepared_vault,
+            status,
             preferences,
         }
     }
@@ -9991,6 +10111,60 @@ impl VaultLiteDesktop {
             }
         }
     }
+    fn ensure_prepared(&mut self) -> Result<(), String> {
+        if self.prepared_vault.is_some() {
+            return Ok(());
+        }
+        let Some(path) = self.vault.clone() else {
+            return Err("Select a vault folder or ZIP archive first.".into());
+        };
+        let prepared = PreparedVault::open(&path)?;
+        self.vault = Some(prepared.input.clone());
+        self.prepared_vault = Some(prepared);
+        Ok(())
+    }
+    fn select_vault_path(&mut self, path: &Path, confirm_non_obsidian: bool) -> bool {
+        let prepared = match PreparedVault::open(path) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.status = error;
+                return false;
+            }
+        };
+        if confirm_non_obsidian && !prepared.is_obsidian_vault() {
+            let (title, message) = if prepared.is_archive() {
+                (
+                    "Archive is not an Obsidian vault",
+                    "This archive does not contain an .obsidian folder at its root or inside a single top-level folder.\n\nVaultLite can still browse its extracted Markdown and other files, but it may not be an Obsidian vault. Are you sure you want to open this archive?",
+                )
+            } else {
+                (
+                    "Folder is not an Obsidian vault",
+                    "This folder does not contain an .obsidian folder.\n\nVaultLite can still browse Markdown and other files in it, but it may not be an Obsidian vault. Are you sure you want to use this folder?",
+                )
+            };
+            let choice = tinyfiledialogs::message_box_ok_cancel(
+                title,
+                message,
+                tinyfiledialogs::MessageBoxIcon::Warning,
+                tinyfiledialogs::OkCancel::Cancel,
+            );
+            if choice != tinyfiledialogs::OkCancel::Ok {
+                self.status = "Selection was not added because it is not an Obsidian vault.".into();
+                return false;
+            }
+        }
+        let is_archive = prepared.is_archive();
+        let input = prepared.input.clone();
+        if is_archive {
+            self.read_only = true;
+        }
+        self.status = selected_vault_status(&prepared);
+        self.vault = Some(input.clone());
+        self.prepared_vault = Some(prepared);
+        self.preferences.remember_vault(input);
+        true
+    }
     fn choose_vault(&mut self) {
         let start = self
             .vault
@@ -10001,47 +10175,58 @@ impl VaultLiteDesktop {
         if let Some(selected) =
             tinyfiledialogs::select_folder_dialog("Select Obsidian vault folder", start)
         {
-            let path = PathBuf::from(selected);
-            if !is_valid_vault(&path) {
-                self.status = "Selected path is not a folder.".into();
-                return;
-            }
-            let obsidian_vault = is_obsidian_vault(&path);
-            if !obsidian_vault {
-                let choice = tinyfiledialogs::message_box_ok_cancel(
-                    "Folder is not an Obsidian vault",
-                    "This folder does not contain an .obsidian folder.\n\nVaultLite can still browse Markdown and other files in it, but it may not be an Obsidian vault. Are you sure you want to use this folder?",
-                    tinyfiledialogs::MessageBoxIcon::Warning,
-                    tinyfiledialogs::OkCancel::Cancel,
-                );
-                if choice != tinyfiledialogs::OkCancel::Ok {
-                    self.status =
-                        "Folder was not added because it is not an Obsidian vault.".into();
-                    return;
+            self.select_vault_path(Path::new(&selected), true);
+        }
+    }
+    fn choose_archive(&mut self) {
+        let start = self
+            .vault
+            .as_ref()
+            .map(|path| {
+                if path.is_dir() {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(path)
                 }
-            }
-            self.vault = Some(path.clone());
-            self.preferences.remember_vault(path);
-            self.status = if obsidian_vault {
-                "Vault selected. Start the server when ready.".into()
-            } else {
-                "Folder selected without an .obsidian folder. Start the server when ready.".into()
-            };
+            })
+            .or(self.preferences.last_vault.as_ref().map(|path| {
+                if path.is_dir() {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(path)
+                }
+            }))
+            .and_then(|path| path.to_str())
+            .unwrap_or("");
+        if let Some(selected) = tinyfiledialogs::open_file_dialog(
+            "Select Obsidian vault ZIP archive",
+            start,
+            Some((&["*.zip", "*.ZIP"], "ZIP archives")),
+        ) {
+            self.select_vault_path(Path::new(&selected), true);
         }
     }
     fn choose_homepage(&mut self) {
-        let start = self.vault.as_ref().and_then(|p| p.to_str()).unwrap_or("");
+        if let Err(error) = self.ensure_prepared() {
+            self.status = error;
+            return;
+        }
+        let Some(vault) = self
+            .prepared_vault
+            .as_ref()
+            .map(|prepared| prepared.root.clone())
+        else {
+            self.status = "Select a vault before choosing a homepage.".into();
+            return;
+        };
+        let start = vault.to_str().unwrap_or("");
         if let Some(selected) = tinyfiledialogs::open_file_dialog(
             "Select homepage Markdown file",
             start,
             Some((&["*.md", "*.markdown"], "Markdown files")),
         ) {
             let path = PathBuf::from(selected);
-            let Some(vault) = self.vault.as_ref() else {
-                self.status = "Select a vault before choosing a homepage.".into();
-                return;
-            };
-            let Some(relative) = vault_relative_markdown(vault, &path) else {
+            let Some(relative) = vault_relative_markdown(&vault, &path) else {
                 self.status = "Homepage must be a Markdown note inside the selected vault.".into();
                 return;
             };
@@ -10063,14 +10248,18 @@ impl eframe::App for VaultLiteDesktop {
             });
             ui.add_space(14.0);
             let running = self.server.is_some();
-            ui.label("Vault folder");
+            ui.label("Vault folder or ZIP archive");
             ui.horizontal(|ui| {
                 let display = self.vault.as_ref().map(|p| p.display().to_string())
                     .unwrap_or_else(|| "No vault selected".into());
-                ui.add_sized([ui.available_width() - 112.0, 30.0], egui::Label::new(display).truncate());
-                if ui.add_enabled(!running, egui::Button::new("Browse…"))
+                ui.add_sized([(ui.available_width() - 168.0).max(80.0), 30.0], egui::Label::new(display).truncate());
+                if ui.add_enabled(!running, egui::Button::new("Folder…"))
                     .on_hover_text("Choose a vault folder; recent selections are remembered").clicked() {
                     self.choose_vault();
+                }
+                if ui.add_enabled(!running, egui::Button::new("Archive…"))
+                    .on_hover_text("Choose a ZIP archive; .obsidian is detected at the archive root or in a single top-level folder").clicked() {
+                    self.choose_archive();
                 }
             });
             if !self.preferences.recent_vaults.is_empty() {
@@ -10080,8 +10269,7 @@ impl eframe::App for VaultLiteDesktop {
                         let label = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                         if ui.add_enabled(!running, egui::Button::new(label))
                             .on_hover_text(path.display().to_string()).clicked() {
-                            self.vault = Some(path.clone()); self.preferences.remember_vault(path);
-                            self.status = "Recent vault selected.".into();
+                            self.select_vault_path(&path, false);
                         }
                     }
                 });
@@ -10119,16 +10307,28 @@ impl eframe::App for VaultLiteDesktop {
                 ui.label(egui::RichText::new("0 = automatic").small().weak());
             });
             ui.add_space(10.0);
+            let archive_selected = self.prepared_vault.as_ref().is_some_and(|p| p.is_archive())
+                || self.vault.as_ref().is_some_and(|path| is_zip_archive_file(path));
             ui.add_enabled(
                 !running,
                 egui::Checkbox::new(&mut self.allow_lan, "Allow LAN access (0.0.0.0)"),
             );
             ui.add_enabled(
-                !running,
+                !running && !archive_selected,
                 egui::Checkbox::new(&mut self.read_only, "Read-only mode (disable editing and file changes)"),
             );
+            if archive_selected {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("ZIP archives are extracted to a temporary folder and opened read-only.")
+                            .small()
+                            .weak(),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_enabled(
-                !running,
+                !running && !archive_selected,
                 egui::Checkbox::new(
                     &mut self.allow_remote_write,
                     "Allow remote writing (LAN devices can edit notes and files)",
@@ -10147,7 +10347,7 @@ impl eframe::App for VaultLiteDesktop {
                     .wrap(),
                 );
             }
-            if self.allow_remote_write {
+            if self.allow_remote_write && !archive_selected {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
@@ -10196,26 +10396,37 @@ impl eframe::App for VaultLiteDesktop {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running && self.vault.is_some(), egui::Button::new("▶  Start server")).clicked() {
-                    if let Some(vault) = self.vault.as_ref() {
+                    if let Err(error) = self.ensure_prepared() {
+                        self.status = error;
+                    } else if let Some((root, input, is_archive)) = self.prepared_vault.as_ref()
+                        .map(|prepared| (prepared.root.clone(), prepared.input.clone(), prepared.is_archive()))
+                    {
                         match parse_port(&self.port) {
                             Ok(port) => {
-                                self.preferences.remember_vault(vault.clone());
+                                self.preferences.remember_vault(input);
                                 self.preferences.remember_homepage(self.homepage.clone());
+                                let read_only = self.read_only || is_archive;
+                                let allow_remote_write = self.allow_remote_write && !is_archive;
                                 match start_server_process(
-                                    vault,
+                                    &root,
                                     Some(&self.homepage),
                                     self.allow_lan,
-                                    self.read_only,
-                                    self.allow_remote_write,
+                                    read_only,
+                                    allow_remote_write,
                                     self.use_https,
                                     port,
                                 ) {
                                     Ok(server) => {
                                         open_default_browser(&server.url);
-                                        self.status = match &server.lan_url {
+                                        let base = match &server.lan_url {
                                             Some(link) => format!("Running at {} · LAN link: {}", server.url, link),
                                             None if self.allow_lan => format!("Running at {} · LAN enabled, but no LAN IP was detected", server.url),
                                             None => format!("Running at {}", server.url),
+                                        };
+                                        self.status = if is_archive {
+                                            format!("{base} · ZIP archive (read-only)")
+                                        } else {
+                                            base
                                         };
                                         self.server = Some(server);
                                     }
@@ -10227,7 +10438,13 @@ impl eframe::App for VaultLiteDesktop {
                     }
                 }
                 if ui.add_enabled(running, egui::Button::new("■  Stop server")).clicked() {
-                    self.server.take(); self.status = "Server stopped.".into();
+                    self.server.take();
+                    let temporary_archive = self.prepared_vault.take().is_some_and(|prepared| prepared.is_archive());
+                    self.status = if temporary_archive {
+                        "Server stopped. Temporary archive extraction removed.".into()
+                    } else {
+                        "Server stopped.".into()
+                    };
                 }
                 if let Some(server) = self.server.as_ref() {
                     if ui.button("Open browser").clicked() { open_default_browser(&server.url); }
@@ -10236,7 +10453,7 @@ impl eframe::App for VaultLiteDesktop {
             ui.add_space(12.0); ui.separator();
             ui.add(egui::Label::new(self.status.as_str()).selectable(true).wrap());
             ui.add_space(6.0);
-            let footer = if self.server.is_some() && self.allow_lan && self.allow_remote_write {
+            let footer = if self.server.is_some() && self.allow_lan && self.allow_remote_write && !archive_selected {
                 "LAN access and remote writing are active: devices on your local network can read and edit this vault. Your vault is not uploaded anywhere."
             } else if self.server.is_some() && self.allow_lan {
                 "LAN access is active: devices on your local network can read this vault. Your vault is not uploaded anywhere."

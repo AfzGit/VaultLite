@@ -1,0 +1,31 @@
+services:
+  vaultlite:
+    build:
+      context: .
+      args:
+        VAULTLITE_UID: ${VAULTLITE_UID:-10001}
+        VAULTLITE_GID: ${VAULTLITE_GID:-10001}
+    image: vaultlite:local
+    # Host port is bound to localhost only; the container still receives
+    # connections from the Docker bridge address, so --allow-remote-write is
+    # opted into here to allow editing from a browser on this host. Remove that
+    # flag (and/or add --read-only) for a strictly read-only viewer.
+    ports:
+      - "127.0.0.1:8080:8080"
+    command:
+      - --vault
+      - /vault
+      - --port
+      - "8080"
+      - --lan
+      - --no-open
+      - --allow-remote-write
+    volumes:
+      # Bind mounts keep their host ownership. The image runs as non-root
+      # UID/GID 10001 by default, so either make these directories owned by
+      # 10001:10001, or build with your host IDs:
+      #   VAULTLITE_UID=$(id -u) VAULTLITE_GID=$(id -g) docker compose build
+      # For read-only use, add --read-only to command and/or mount ./vault:/vault:ro.
+      - ./vault:/vault
+      - ./config:/config
+    restart: unless-stopped

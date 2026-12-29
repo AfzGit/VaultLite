@@ -323,6 +323,51 @@ function checkAssetFreshnessGuard() {
   );
 }
 
+function checkDockerSupport() {
+  for (const file of [
+    'Dockerfile',
+    '.dockerignore',
+    'docker-compose.yml',
+    'scripts/docker-smoke.sh',
+    '.github/workflows/docker.yml',
+  ]) {
+    check(existsSync(join(root, file)), `Docker support file missing: ${file}`);
+  }
+  if (!existsSync(join(root, 'Dockerfile'))) return;
+  const dockerfile = read('Dockerfile');
+  for (const needle of [
+    'cargo build --release --locked',
+    'VAULTLITE_CONFIG_DIR=/config',
+    'EXPOSE 8080',
+    'USER vaultlite',
+  ]) {
+    check(dockerfile.includes(needle), `Dockerfile must include ${needle}`);
+  }
+  const compose = read('docker-compose.yml');
+  for (const needle of ['127.0.0.1:8080:8080', './vault:/vault', './config:/config']) {
+    check(compose.includes(needle), `docker-compose.yml must include ${needle}`);
+  }
+  const smoke = read('scripts/docker-smoke.sh');
+  check(
+    smoke.includes('docker build') && smoke.includes('/network-info'),
+    'scripts/docker-smoke.sh must build the image and check the HTTP server',
+  );
+  check(
+    (statSync(join(root, 'scripts/docker-smoke.sh')).mode & 0o111) !== 0,
+    'scripts/docker-smoke.sh must be executable',
+  );
+  const workflow = read('.github/workflows/docker.yml');
+  check(
+    workflow.includes('scripts/docker-smoke.sh'),
+    '.github/workflows/docker.yml must run scripts/docker-smoke.sh',
+  );
+  const readme = read('README.md');
+  check(
+    readme.includes('## Docker') && readme.includes('docker compose up --build'),
+    'README.md must document building and running the Docker image',
+  );
+}
+
 const bindings = extractDefaultBindings();
 checkCommands(bindings);
 checkEnvironmentVariables();
@@ -331,6 +376,7 @@ checkInvariantTable();
 checkToolchainAndWorkflows();
 checkContextBudget();
 checkAssetFreshnessGuard();
+checkDockerSupport();
 
 if (errors.length) {
   for (const error of errors) console.error(`verify-docs: ${error}`);

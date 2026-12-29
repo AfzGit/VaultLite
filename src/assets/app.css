@@ -453,7 +453,7 @@ aside {
 .toc-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin: 4px 0 8px; }
 .toc-heading b { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--fg); margin: 0; white-space: nowrap; }
 .toc-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 3px; }
-.toc-actions .icon-button { width: 24px; height: 24px; min-width: 24px; }
+.toc-actions .icon-button { width: var(--toolbar-size); height: var(--toolbar-size); min-width: var(--toolbar-size); }
 
 #heading-search {
   width: 100%;
@@ -1537,10 +1537,6 @@ body.edit-mode .backlinks { display: none; }
 .tag-panel { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .tag-panel > summary { cursor: pointer; padding: 6px 9px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .tag-list { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px; max-height: 180px; overflow: auto; }
-aside .tag-panel { margin: 12px 0 0; border-radius: 7px; background: var(--bg); }
-aside .tag-panel > summary { padding: 5px 8px; font-size: 10.5px; }
-aside .tag-list { padding: 0 7px 7px; max-height: 220px; gap: 4px; }
-aside .tag-item { padding: 2px 6px; font-size: 10px; }
 .tag-item {
   display: inline-flex;
   align-items: center;

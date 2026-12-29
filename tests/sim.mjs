@@ -360,8 +360,9 @@ scenario('boot: real shell renders, title/tree/search work without page errors',
   await page.fill('#vault-search', '');
   await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
 
-  // Tags panel hydrates from /tags-data; revision polling answered immediately.
-  await page.click('#tag-panel > summary');
+  // Tags panel hydrates from /tags-data but stays hidden until requested.
+  assert.equal(await page.locator('#tag-panel').isHidden(), true);
+  await page.click('#tags-toggle');
   await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
   assert(server.requests.some(request => request.path === '/tags-data' && request.status === 200));
   assert(server.requests.some(request => request.path === '/revision' && request.status === 200));
@@ -419,7 +420,7 @@ scenario('search: operators, regex, tags panel and togglable search button', asy
 
   // Tag panel button fills the search box and runs the tag query.
   await page.fill('#vault-search', '');
-  await page.click('#tag-panel > summary');
+  await page.click('#tags-toggle');
   await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
   await page.locator('#tag-list .tag-item[data-tag="project"]').click();
   await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
@@ -725,77 +726,113 @@ scenario('mobile layout: drawers, hidden resize controls, Android launcher in na
   assert.equal(await androidPage.evaluate(() => window.__androidToggles), 1);
 });
 
-scenario('tags: right sidebar panel below TOC across navigation and mobile', async ({ baseUrl, newPage }) => {
+scenario('tags: hidden in left sidebar until Show tags or # button', async ({ baseUrl, newPage }) => {
   const { page } = await newPage();
   await page.goto(baseUrl + 'note/Home%2Emd');
   await page.waitForSelector('.note-title');
   await page.waitForSelector('#tag-list .tag-item[data-tag="project"]', { state: 'attached' });
-  const placement = await page.evaluate(() => {
+  const initial = await page.evaluate(() => {
     const panel = document.getElementById('tag-panel');
-    const aside = document.querySelector('.layout > aside');
-    const toc = aside ? aside.querySelector(':scope > .toc') : null;
+    const results = document.getElementById('content-search-results');
+    const tree = document.getElementById('vault-tree');
+    const toggle = document.getElementById('tags-toggle');
     return {
-      inAside: !!panel && !!aside && panel.parentElement === aside,
-      inNav: !!(panel && panel.closest('nav')),
-      afterToc: !!(panel && toc && toc.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING),
-      immediatelyAfterToc: !!(panel && toc && toc.nextElementSibling === panel),
-      tocEntry: !!toc && toc.querySelectorAll('.toc-entry').length > 0,
+      hidden: panel ? panel.hidden : false,
+      open: panel ? panel.open : false,
+      inNav: !!panel && !!panel.closest('nav'),
+      inAside: !!panel && !!panel.closest('.layout > aside'),
+      between: !!(results && panel && tree && results.nextElementSibling === panel && panel.nextElementSibling === tree),
+      toggleInNav: !!toggle && !!toggle.closest('.nav-tools'),
+      toggleHashIcon: toggle?.querySelector('use')?.getAttribute('href') === '#i-hash',
+      pressed: toggle?.getAttribute('aria-pressed'),
     };
   });
-  assert(
-    placement.inAside && !placement.inNav && placement.afterToc &&
-    placement.immediatelyAfterToc && placement.tocEntry,
-    JSON.stringify(placement),
-  );
+  assert.deepEqual(initial, {
+    hidden: true,
+    open: false,
+    inNav: true,
+    inAside: false,
+    between: true,
+    toggleInNav: true,
+    toggleHashIcon: true,
+    pressed: 'false',
+  });
+  const sidebarButtonSizes = await page.evaluate(() => {
+    const size = node => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height };
+    };
+    return {
+      left: size(document.querySelector('.nav-tools .icon-button')),
+      right: size(document.querySelector('.toc-actions .icon-button')),
+    };
+  });
+  assert.deepEqual(sidebarButtonSizes.right, sidebarButtonSizes.left);
 
-  // In-page navigation replaces the layout; the persistent panel moves after the new TOC.
+  // Hide the left sidebar first: "Show tags" must reopen it and reveal the panel.
+  await page.click('.nav-top [data-command="toggle-left-sidebar"]');
+  await page.waitForFunction(() => document.documentElement.dataset.navHidden === 'true');
+  assert.equal(await page.locator('nav').isVisible(), false);
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'show tags');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Show tags' }).click();
+  await page.waitForSelector('#tag-panel:not([hidden])');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.navHidden), 'false');
+  assert.equal(await page.locator('#tag-panel').isVisible(), true);
+  assert.equal(await page.locator('#tag-panel').evaluate(node => node.open), true);
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'true');
+  await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
+
+  // The # button hides and shows the panel.
+  await page.click('#tags-toggle');
+  await page.waitForFunction(() => document.getElementById('tag-panel').hidden);
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'false');
+  await page.click('#tags-toggle');
+  await page.waitForSelector('#tag-panel:not([hidden])');
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'true');
+
+  // In-page navigation keeps the panel in the left nav and visible.
   await page.locator('#vault-tree a.file[data-relative-path="NoHeadings.md"]').click();
   await page.waitForFunction(() => document.querySelector('.note-title')?.textContent === 'NoHeadings');
-  assert((await page.locator('.toc').innerText()).includes('No headings'));
-  const placementNoHeadings = await page.evaluate(() => {
-    const panel = document.getElementById('tag-panel');
-    const aside = document.querySelector('.layout > aside');
-    const toc = aside ? aside.querySelector(':scope > .toc') : null;
-    return {
-      inAside: !!panel && !!aside && panel.parentElement === aside,
-      inNav: !!(panel && panel.closest('nav')),
-      afterToc: !!(panel && toc && toc.nextElementSibling === panel),
-    };
-  });
-  assert(
-    placementNoHeadings.inAside && !placementNoHeadings.inNav && placementNoHeadings.afterToc,
-    JSON.stringify(placementNoHeadings),
-  );
+  assert(await page.locator('#tag-panel').isVisible());
+  assert.equal(await page.locator('#tag-panel').evaluate(node => !!node.closest('nav')), true);
 
-  // Hydrated tag buttons survive the move and still drive tag search.
-  if (!(await page.locator('#tag-panel').evaluate(node => node.open))) {
-    await page.click('#tag-panel > summary');
-  }
-  await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
+  // Hydrated tag buttons still drive tag search.
   await page.locator('#tag-list .tag-item[data-tag="project"]').click();
   await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
   await waitForSearchText(page, ['Tags', 'Project']);
 
+  // Mobile: tags stay hidden in the left drawer until the # button is pressed.
   const { page: mobile } = await newPage({ viewport: { width: 390, height: 844 } });
   await mobile.goto(baseUrl + 'note/Home%2Emd');
   await mobile.waitForSelector('.note-title');
   await mobile.waitForSelector('#tag-list .tag-item[data-tag="project"]', { state: 'attached' });
-  assert.equal(await mobile.evaluate(() => {
-    const panel = document.getElementById('tag-panel');
-    const aside = panel ? panel.closest('.layout > aside') : null;
-    const toc = aside ? aside.querySelector(':scope > .toc') : null;
-    return !!panel && !!aside && !panel.closest('nav') && !!toc && toc.nextElementSibling === panel;
-  }), true);
-  await mobile.click('#show-right-sidebar');
-  await mobile.waitForSelector('body.toc-drawer-open');
-  await mobile.waitForSelector('#tag-panel');
+  assert.equal(await mobile.locator('#tag-panel').isHidden(), true);
+  await mobile.click('#show-sidebar');
+  await mobile.waitForSelector('body.nav-drawer-open');
+  await mobile.locator('#tags-toggle').waitFor({ state: 'visible' });
+  await mobile.click('#tags-toggle');
+  await mobile.waitForSelector('#tag-panel:not([hidden])');
   assert.equal(await mobile.locator('#tag-panel').isVisible(), true);
-  if (!(await mobile.locator('#tag-panel').evaluate(node => node.open))) {
-    await mobile.click('#tag-panel > summary');
-  }
+  assert.equal(await mobile.locator('#tag-panel').evaluate(node => !!node.closest('nav')), true);
   await mobile.locator('#tag-list .tag-item[data-tag="project"]').click();
   await mobile.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
   await mobile.waitForSelector('#content-search-results .search-result');
+
+  // Mobile reload: the drawer starts closed; "Show tags" opens both the drawer and the panel.
+  await mobile.goto(baseUrl + 'note/Home%2Emd');
+  await mobile.waitForSelector('.note-title');
+  assert.equal(await mobile.evaluate(() => document.documentElement.dataset.navHidden), 'true');
+  await mobile.click('#open-command-palette');
+  await mobile.waitForSelector('#command-palette:not([hidden])');
+  await mobile.fill('#command-input', 'show tags');
+  await mobile.waitForSelector('.command-option');
+  await mobile.locator('.command-option', { hasText: 'Show tags' }).click();
+  await mobile.waitForSelector('#tag-panel:not([hidden])');
+  await mobile.waitForSelector('body.nav-drawer-open');
+  assert.equal(await mobile.locator('#tag-panel').isVisible(), true);
 });
 
 scenario('tables: stretch between sidebars and scroll wide content', async ({ baseUrl, newPage }) => {
@@ -1083,6 +1120,46 @@ scenario('shortcuts: Alt+Q recording, dropped altKey dispatch and duplicate rows
     assert.equal(await page.locator('#shortcuts-save').isDisabled(), true);
     assert.equal(await page.locator('#shortcuts-error').isVisible(), true);
     await page.click('#shortcuts-close');
+  } finally {
+    await server.stop();
+  }
+});
+
+scenario('Obsidian defaults: Ctrl+, opens settings and standalone F2 shortcut dispatches', async ({ newPage }) => {
+  const server = await startSimServer();
+  try {
+    const { page } = await newPage();
+    await page.goto(server.url + 'note/Home%2Emd');
+    await page.waitForSelector('.note-title');
+    assert.equal(server.config.bindings['open-graph'], 'Ctrl+G');
+    assert.equal(server.config.bindings['toggle-edit-mode'], 'Ctrl+E');
+    assert.equal(server.config.bindings['open-settings'], 'Ctrl+,');
+    assert.equal(server.config.bindings['create-note'], 'Ctrl+N');
+    assert.equal(server.config.bindings['rename-current'], 'F2');
+    await page.keyboard.press('Control+,');
+    await page.waitForSelector('#settings-dialog:not([hidden])');
+    await page.click('#settings-shortcuts');
+    await page.waitForSelector('#shortcuts-dialog:not([hidden])');
+    const renameInput = page.locator('.shortcut-input[data-command-id="rename-current"]');
+    assert.equal(await renameInput.inputValue(), 'F2');
+    await renameInput.click();
+    await page.keyboard.press('Backspace');
+    await page.waitForFunction(() => document.querySelector('.shortcut-input[data-command-id="rename-current"]')?.value === '');
+    const justifyInput = page.locator('.shortcut-input[data-command-id="toggle-justify"]');
+    await justifyInput.click();
+    await page.keyboard.press('F2');
+    await page.waitForFunction(() => document.querySelector('.shortcut-input[data-command-id="toggle-justify"]')?.value === 'F2');
+    assert.equal(await page.locator('.shortcut-row.duplicate').count(), 0);
+    await page.click('#shortcuts-save');
+    await page.waitForFunction(() => document.getElementById('shortcuts-dialog').hidden);
+    await page.click('#settings-done');
+    await page.waitForSelector('#settings-dialog', { state: 'hidden' });
+    assert.equal(server.config.bindings['toggle-justify'], 'F2');
+    assert.equal(await page.evaluate(() => document.body.classList.contains('justify-text')), false);
+    await page.keyboard.press('F2');
+    await page.waitForFunction(() => document.body.classList.contains('justify-text'));
+    await page.keyboard.press('F2');
+    await page.waitForFunction(() => !document.body.classList.contains('justify-text'));
   } finally {
     await server.stop();
   }

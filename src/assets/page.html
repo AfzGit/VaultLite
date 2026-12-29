@@ -23,6 +23,7 @@ __CSS__
   <symbol id="i-type-minus" viewBox="0 0 24 24"><path d="M4 19 8 5l4 14M5.5 14h5M16 12h6"/></symbol>
   <symbol id="i-type-plus" viewBox="0 0 24 24"><path d="M4 19 8 5l4 14M5.5 14h5M16 12h6M19 9v6"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.5 3 7.5 21M16.5 3l-2 18M4 9h16M3 15h16"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"/></symbol>
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="7" cy="18" r="2"/></symbol>
@@ -88,6 +89,7 @@ __CSS__
     <button class="icon-button file-manage-tool" type="button" title="New note" aria-label="New note" data-command="create-note"><svg class="icon" aria-hidden="true"><use href="#i-file-text"/></svg></button>
     <button class="icon-button file-manage-tool" type="button" title="New folder" aria-label="New folder" data-command="create-folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></button>
     <button class="icon-button" id="vault-search-toggle" type="button" title="Toggle vault text search" aria-label="Toggle vault text search" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
+    <button class="icon-button" id="tags-toggle" type="button" title="Show tags" aria-label="Show tags" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-hash"/></svg></button>
     <button class="icon-button" id="open-graph" type="button" title="Open graph view" aria-label="Open graph view" data-command="open-graph"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg></button>
     <button class="icon-button android-launcher-toggle" id="android-launcher-toggle" type="button" aria-label="Show or hide vault selector" title="Show or hide vault selector" hidden><svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg></button>
   </div>
@@ -97,6 +99,10 @@ __CSS__
     <kbd class="search-hint" id="search-hint" aria-hidden="true">Ctrl+Shift+F</kbd>
   </div>
   <div class="search-results" id="content-search-results" hidden aria-live="polite"></div>
+  <details class="tag-panel" id="tag-panel" hidden>
+    <summary>Tags</summary>
+    <div class="tag-list" id="tag-list"><span class="muted">Loading tags…</span></div>
+  </details>
   <div class="tree" id="vault-tree">__NAV__</div>
 </nav>
 <div class="content" id="content">__CONTENT__</div>
@@ -254,12 +260,6 @@ __CSS__
     </div>
   </div>
 </div>
-<template id="tag-panel-template">
-  <details class="tag-panel" id="tag-panel">
-    <summary>Tags</summary>
-    <div class="tag-list" id="tag-list"><span class="muted">Loading tags…</span></div>
-  </details>
-</template>
 <script>window.__VAULTLITE_CONFIG__=__CONFIG__;</script>
 <script>
 __JS__

@@ -14,6 +14,7 @@ percent-encoding = "2"
 regex = "1"
 serde_yaml = "0.9"
 qrcode = { version = "=0.14.1", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # The desktop launcher is not part of the Android build; the APK bundles the
 # CLI server binary instead and hosts the web UI in a WebView.

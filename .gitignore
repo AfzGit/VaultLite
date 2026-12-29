@@ -21,6 +21,10 @@ node_modules/
 # Local scratch notes
 .cargo-config-note
 
+# Local Docker bind mounts (vault data must never be committed)
+/vault/
+/config/
+
 # OS metadata
 .DS_Store
 Thumbs.db

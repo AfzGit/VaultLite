@@ -1,0 +1,32 @@
+name: Docker
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        run: docker build -t vaultlite:ci .
+
+      - name: Docker smoke test
+        env:
+          SKIP_DOCKER_BUILD: '1'
+          VAULTLITE_DOCKER_IMAGE: vaultlite:ci
+        run: bash scripts/docker-smoke.sh

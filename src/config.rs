@@ -11,6 +11,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("open-quick-switcher", "Ctrl+O"),
     ("open-search", "Ctrl+Shift+F"),
     ("open-text-search", ""),
+    ("show-tags", ""),
     ("toggle-left-sidebar", "Alt+Z"),
     ("toggle-right-sidebar", "Alt+X"),
     ("toggle-toc-level-one", ""),
@@ -24,16 +25,19 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("toggle-right-wrap", "Alt+Shift+W"),
     ("choose-palette", "Alt+P"),
     ("go-home", "Alt+H"),
-    ("open-graph", "Alt+G"),
+    ("open-graph", "Ctrl+G"),
     ("toggle-local-graph", "Alt+Shift+G"),
-    ("toggle-edit-mode", "Alt+E"),
+    ("toggle-edit-mode", "Ctrl+E"),
+    // Obsidian-compatible defaults for matching commands.
+    ("open-settings", "Ctrl+,"),
+    ("create-note", "Ctrl+N"),
+    ("rename-current", "F2"),
     // These commands are available from the palette and have no default
     // shortcut, so they cannot be triggered accidentally.
     ("toggle-justify", ""),
     ("copy-note", ""),
     ("print-note", ""),
     ("open-in-obsidian", ""),
-    ("open-settings", ""),
     ("archive-vault", ""),
     ("archive-selected", ""),
     ("download-current", ""),
@@ -41,9 +45,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("toggle-android-launcher", ""),
     ("show-qr", ""),
     ("show-download-qr", ""),
-    ("create-note", ""),
     ("create-folder", ""),
-    ("rename-current", ""),
     ("move-current", ""),
     ("delete-current", ""),
     ("exit-app", ""),
@@ -346,16 +348,25 @@ fn canonical_shortcut_key(raw: &str) -> Option<String> {
     Some(named.to_string())
 }
 
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number))
+}
+
 fn normalized_shortcut(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if is_disabled(raw) {
         return Some(String::new());
     }
     let parts = raw.split('+').map(str::trim).collect::<Vec<_>>();
-    if parts.len() < 2 {
+    if parts.is_empty() {
         return None;
     }
     let key = canonical_shortcut_key(parts[parts.len() - 1])?;
+    if parts.len() == 1 {
+        return is_function_key(&key).then_some(key);
+    }
     let mut modifiers = [false; 4];
     for modifier in &parts[..parts.len() - 1] {
         let slot = match modifier.to_ascii_lowercase().as_str() {
@@ -410,7 +421,7 @@ fn render_template(bindings: &BTreeMap<String, String>) -> String {
          #\n\
          # Edit this file and restart VaultLite, or use the Edit keyboard shortcuts\n\
          # command in the app to apply changes immediately.\n\
-         # Format: command-id = modifiers+key\n\
+         # Format: command-id = modifiers+key (or a function key such as F2)\n\
          # Modifiers: Ctrl, Alt, Shift, Meta. Use `=` for the plus key.\n\
          # Set a command to `off` to disable its shortcut.\n\
          #\n\
@@ -504,6 +515,19 @@ mod tests {
                 .map(String::as_str),
             Some("Alt+X")
         );
+        for (id, expected) in [
+            ("open-graph", "Ctrl+G"),
+            ("toggle-edit-mode", "Ctrl+E"),
+            ("open-settings", "Ctrl+,"),
+            ("create-note", "Ctrl+N"),
+            ("rename-current", "F2"),
+        ] {
+            assert_eq!(
+                config.bindings.get(id).map(String::as_str),
+                Some(expected),
+                "Obsidian-compatible default for {id}"
+            );
+        }
     }
 
     #[test]
@@ -786,8 +810,14 @@ mod property_tests {
         for disabled in ["", "off", "OFF", "none", "disabled", "  off  "] {
             assert_eq!(normalized_shortcut(disabled), Some(String::new()));
         }
+        assert_eq!(normalized_shortcut("F2"), Some("F2".into()));
+        assert_eq!(normalized_shortcut("f12"), Some("F12".into()));
+        assert_eq!(normalized_shortcut("Shift+F2"), Some("Shift+F2".into()));
         for invalid in [
             "T",
+            "F",
+            "F0",
+            "F25",
             "Hyper+T",
             "Ctrl+",
             "Ctrl+NotAReal+T",

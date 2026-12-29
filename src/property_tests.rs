@@ -1325,6 +1325,482 @@ fn read_stored_zip(bytes: &[u8]) -> BTreeMap<String, (Vec<u8>, u32)> {
     entries
 }
 
+#[derive(Clone)]
+struct ZipFixtureEntry {
+    name: String,
+    data: Vec<u8>,
+    method: u16,
+    flags: u16,
+    external_attrs: u32,
+    crc: Option<u32>,
+    compressed_size: Option<u32>,
+    uncompressed_size: Option<u32>,
+}
+
+impl ZipFixtureEntry {
+    fn file(name: &str, data: &[u8]) -> Self {
+        Self {
+            name: name.to_string(),
+            data: data.to_vec(),
+            method: 0,
+            flags: 0x0800,
+            external_attrs: 0o100644u32 << 16,
+            crc: None,
+            compressed_size: None,
+            uncompressed_size: None,
+        }
+    }
+
+    fn deflated(name: &str, data: &[u8]) -> Self {
+        Self {
+            method: 8,
+            ..Self::file(name, data)
+        }
+    }
+
+    fn directory(name: &str) -> Self {
+        let name = if name.ends_with('/') {
+            name.to_string()
+        } else {
+            format!("{name}/")
+        };
+        Self {
+            name,
+            data: Vec::new(),
+            method: 0,
+            flags: 0x0800,
+            external_attrs: (0o040755u32 << 16) | 0x10,
+            crc: None,
+            compressed_size: None,
+            uncompressed_size: None,
+        }
+    }
+}
+
+fn build_fixture_zip(entries: &[ZipFixtureEntry]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    let mut central = Vec::new();
+    for entry in entries {
+        let local_offset = output.len() as u32;
+        let name = entry.name.as_bytes();
+        let payload = if entry.method == 8 {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&entry.data).unwrap();
+            encoder.finish().unwrap()
+        } else {
+            entry.data.clone()
+        };
+        let crc = entry.crc.unwrap_or_else(|| crc32_update(0, &entry.data));
+        let compressed = entry.compressed_size.unwrap_or(payload.len() as u32);
+        let uncompressed = entry.uncompressed_size.unwrap_or(entry.data.len() as u32);
+        push_le32(&mut output, 0x0403_4b50);
+        push_le16(&mut output, 20);
+        push_le16(&mut output, entry.flags);
+        push_le16(&mut output, entry.method);
+        push_le16(&mut output, 0);
+        push_le16(&mut output, 0);
+        push_le32(&mut output, crc);
+        push_le32(&mut output, compressed);
+        push_le32(&mut output, uncompressed);
+        push_le16(&mut output, name.len() as u16);
+        push_le16(&mut output, 0);
+        output.extend_from_slice(name);
+        output.extend_from_slice(&payload);
+
+        push_le32(&mut central, 0x0201_4b50);
+        push_le16(&mut central, 20);
+        push_le16(&mut central, 20);
+        push_le16(&mut central, entry.flags);
+        push_le16(&mut central, entry.method);
+        push_le16(&mut central, 0);
+        push_le16(&mut central, 0);
+        push_le32(&mut central, crc);
+        push_le32(&mut central, compressed);
+        push_le32(&mut central, uncompressed);
+        push_le16(&mut central, name.len() as u16);
+        push_le16(&mut central, 0);
+        push_le16(&mut central, 0);
+        push_le16(&mut central, 0);
+        push_le16(&mut central, 0);
+        push_le32(&mut central, entry.external_attrs);
+        push_le32(&mut central, local_offset);
+        central.extend_from_slice(name);
+    }
+    let central_offset = output.len() as u32;
+    let central_size = central.len() as u32;
+    output.extend_from_slice(&central);
+    push_le32(&mut output, 0x0605_4b50);
+    push_le16(&mut output, 0);
+    push_le16(&mut output, 0);
+    push_le16(&mut output, entries.len() as u16);
+    push_le16(&mut output, entries.len() as u16);
+    push_le32(&mut output, central_size);
+    push_le32(&mut output, central_offset);
+    push_le16(&mut output, 0);
+    output
+}
+
+#[test]
+fn archive_open_extracts_and_detects_vault_roots() {
+    use super::zip_archive::{ArchiveLayout, PreparedVault};
+
+    let root = temp_vault("zip-roots");
+    let root_archive = root.join("root-vault.zip");
+    fs::write(
+        &root_archive,
+        build_fixture_zip(&[
+            ZipFixtureEntry::directory(".obsidian/"),
+            ZipFixtureEntry::file(".obsidian/app.json", b"{}"),
+            ZipFixtureEntry::deflated("Home.md", b"# Archive Home\n\n[[Note]]\n"),
+            ZipFixtureEntry::deflated("Folder/Note.md", b"# Note from deflate\n\nContent.\n"),
+        ]),
+    )
+    .unwrap();
+    let prepared = PreparedVault::open(&root_archive).unwrap();
+    let info = prepared.archive.as_ref().unwrap();
+    assert_eq!(info.layout, ArchiveLayout::Root);
+    assert!(info.is_obsidian_vault);
+    assert!(prepared.is_archive());
+    assert_eq!(
+        prepared.root.file_name().and_then(|name| name.to_str()),
+        Some("root-vault")
+    );
+    assert_eq!(
+        fs::read_to_string(prepared.root.join("Home.md")).unwrap(),
+        "# Archive Home\n\n[[Note]]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(prepared.root.join("Folder/Note.md")).unwrap(),
+        "# Note from deflate\n\nContent.\n"
+    );
+    assert!(prepared.root.join(".obsidian/app.json").is_file());
+    assert_eq!(
+        validate_index_arg(&prepared.root, "Home.md").unwrap(),
+        PathBuf::from("Home.md")
+    );
+    let extract_parent = info.extract_parent.clone();
+    drop(prepared);
+    assert!(!extract_parent.exists());
+    assert!(root_archive.exists());
+
+    let wrapper_archive = root.join("wrapped-vault.zip");
+    fs::write(
+        &wrapper_archive,
+        build_fixture_zip(&[
+            ZipFixtureEntry::directory("MyVault/"),
+            ZipFixtureEntry::file("MyVault/.obsidian/app.json", b"{}"),
+            ZipFixtureEntry::deflated("MyVault/Home.md", b"# Wrapper home\n"),
+            ZipFixtureEntry::file("__MACOSX/._MyVault", b"metadata"),
+        ]),
+    )
+    .unwrap();
+    let prepared = PreparedVault::open(&wrapper_archive).unwrap();
+    let info = prepared.archive.as_ref().unwrap();
+    assert_eq!(info.layout, ArchiveLayout::SingleFolder("MyVault".into()));
+    assert!(info.is_obsidian_vault);
+    assert_eq!(
+        prepared.root.file_name().and_then(|name| name.to_str()),
+        Some("MyVault")
+    );
+    assert_eq!(
+        validate_index_arg(&prepared.root, "Home.md").unwrap(),
+        PathBuf::from("Home.md")
+    );
+    assert!(validate_index_arg(&prepared.root, "MyVault/Home.md").is_err());
+    drop(prepared);
+
+    let mixed_archive = root.join("mixed-vault.zip");
+    fs::write(
+        &mixed_archive,
+        build_fixture_zip(&[
+            ZipFixtureEntry::file("MyVault/.obsidian/app.json", b"{}"),
+            ZipFixtureEntry::file("MyVault/Home.md", b"# Not the root\n"),
+            ZipFixtureEntry::file("README.md", b"root readme"),
+        ]),
+    )
+    .unwrap();
+    let prepared = PreparedVault::open(&mixed_archive).unwrap();
+    let info = prepared.archive.as_ref().unwrap();
+    assert_eq!(info.layout, ArchiveLayout::Plain);
+    assert!(!info.is_obsidian_vault);
+    assert_eq!(prepared.root, info.extract_root);
+    assert!(prepared.root.join("MyVault/.obsidian/app.json").is_file());
+    assert!(validate_index_arg(&prepared.root, "MyVault/Home.md").is_ok());
+    drop(prepared);
+
+    let plain_archive = root.join("plain-vault.zip");
+    fs::write(
+        &plain_archive,
+        build_fixture_zip(&[ZipFixtureEntry::file("Plain.md", b"# Plain\n")]),
+    )
+    .unwrap();
+    let prepared = PreparedVault::open(&plain_archive).unwrap();
+    assert_eq!(
+        prepared.archive.as_ref().unwrap().layout,
+        ArchiveLayout::Plain
+    );
+    assert!(!prepared.is_obsidian_vault());
+    assert!(prepared.root.join("Plain.md").is_file());
+    drop(prepared);
+
+    let source = temp_vault("zip-writer-source");
+    create_file(&source, "Note.md", b"# Written by VaultLite\n");
+    create_file(&source, ".obsidian/app.json", b"{}");
+    let out_dir = temp_vault("zip-writer-out");
+    let output = out_dir.join("written-vault.zip");
+    let filter = ArchiveFilter::from_request("whole", "", "").unwrap();
+    let job = Arc::new(Mutex::new(ArchiveJob {
+        filename: "written-vault.zip".into(),
+        path: output.clone(),
+        stage: "scanning".into(),
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        archive_bytes: 0,
+        error: None,
+        created: SystemTime::now(),
+        cancel_requested: false,
+    }));
+    build_archive(&source, &filter, &output, &job).unwrap();
+    let prepared = PreparedVault::open(&output).unwrap();
+    assert_eq!(
+        prepared.archive.as_ref().unwrap().layout,
+        ArchiveLayout::Root
+    );
+    assert_eq!(
+        fs::read_to_string(prepared.root.join("Note.md")).unwrap(),
+        "# Written by VaultLite\n"
+    );
+    drop(prepared);
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&out_dir);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn archive_open_rejects_unsafe_entries_and_limits() {
+    use super::zip_archive::PreparedVault;
+
+    let root = temp_vault("zip-unsafe");
+    let cases: Vec<(&str, Vec<ZipFixtureEntry>)> = vec![
+        (
+            "parent traversal",
+            vec![ZipFixtureEntry::file("../escape.txt", b"x")],
+        ),
+        (
+            "nested traversal",
+            vec![ZipFixtureEntry::file("folder/../../escape.txt", b"x")],
+        ),
+        (
+            "absolute path",
+            vec![ZipFixtureEntry::file("/tmp/escape.txt", b"x")],
+        ),
+        (
+            "backslash traversal",
+            vec![ZipFixtureEntry::file("folder\\..\\escape.txt", b"x")],
+        ),
+        (
+            "windows drive path",
+            vec![ZipFixtureEntry::file("C:\\escape.txt", b"x")],
+        ),
+        (
+            "symlink entry",
+            vec![ZipFixtureEntry {
+                external_attrs: 0o120777u32 << 16,
+                ..ZipFixtureEntry::file("link", b"target")
+            }],
+        ),
+        (
+            "duplicate entry",
+            vec![
+                ZipFixtureEntry::file("Note.md", b"one"),
+                ZipFixtureEntry::file("note.md", b"two"),
+            ],
+        ),
+        (
+            "encrypted entry",
+            vec![ZipFixtureEntry {
+                flags: 0x0801,
+                ..ZipFixtureEntry::file("Secret.md", b"secret")
+            }],
+        ),
+        (
+            "unsupported compression",
+            vec![ZipFixtureEntry {
+                method: 99,
+                ..ZipFixtureEntry::file("Note.md", b"data")
+            }],
+        ),
+        (
+            "file/folder conflict",
+            vec![
+                ZipFixtureEntry::file("Folder", b"file"),
+                ZipFixtureEntry::file("Folder/Note.md", b"nested"),
+            ],
+        ),
+        (
+            "directory with data",
+            vec![ZipFixtureEntry {
+                data: b"unexpected".to_vec(),
+                ..ZipFixtureEntry::directory("Folder/")
+            }],
+        ),
+    ];
+    for (index, (label, entries)) in cases.into_iter().enumerate() {
+        let archive = root.join(format!("bad-{index}.zip"));
+        fs::write(&archive, build_fixture_zip(&entries)).unwrap();
+        match PreparedVault::open(&archive) {
+            Ok(_) => panic!("{label} should be rejected"),
+            Err(error) => assert!(!error.is_empty(), "{label} needs a message"),
+        }
+    }
+
+    let limit_archive = root.join("too-large.zip");
+    let mut oversized = Vec::new();
+    for index in 0..5 {
+        let mut entry = ZipFixtureEntry::file(&format!("big{index}.md"), b"x");
+        entry.uncompressed_size = Some(1_000_000_000);
+        oversized.push(entry);
+    }
+    fs::write(&limit_archive, build_fixture_zip(&oversized)).unwrap();
+    let Err(error) = PreparedVault::open(&limit_archive) else {
+        panic!("archive over the size limit should be rejected");
+    };
+    assert!(error.contains("extraction limit"), "{error}");
+
+    let crc_archive = root.join("bad-crc.zip");
+    fs::write(
+        &crc_archive,
+        build_fixture_zip(&[ZipFixtureEntry {
+            crc: Some(0x1234_5678),
+            ..ZipFixtureEntry::file("Note.md", b"hello")
+        }]),
+    )
+    .unwrap();
+    let Err(error) = PreparedVault::open(&crc_archive) else {
+        panic!("archive with a bad CRC should be rejected");
+    };
+    assert!(error.contains("CRC mismatch"), "{error}");
+
+    let bomb_archive = root.join("declared-too-small.zip");
+    fs::write(
+        &bomb_archive,
+        build_fixture_zip(&[ZipFixtureEntry {
+            uncompressed_size: Some(16),
+            ..ZipFixtureEntry::deflated("Bomb.md", &[b'A'; 4096])
+        }]),
+    )
+    .unwrap();
+    let Err(error) = PreparedVault::open(&bomb_archive) else {
+        panic!("archive expanding beyond its declared size should be rejected");
+    };
+    assert!(error.contains("expands beyond"), "{error}");
+
+    let invalid_archive = root.join("invalid.zip");
+    fs::write(&invalid_archive, b"not a zip archive").unwrap();
+    let Err(error) = PreparedVault::open(&invalid_archive) else {
+        panic!("non-ZIP file should be rejected");
+    };
+    assert!(error.contains("not a valid ZIP archive"), "{error}");
+
+    let mut truncated = build_fixture_zip(&[ZipFixtureEntry::file("Note.md", b"hello")]);
+    truncated.truncate(truncated.len() - 8);
+    let truncated_archive = root.join("truncated.zip");
+    fs::write(&truncated_archive, truncated).unwrap();
+    assert!(PreparedVault::open(&truncated_archive).is_err());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn archive_open_reads_zip64_archives() {
+    use super::zip_archive::{ArchiveLayout, PreparedVault};
+
+    let root = temp_vault("zip64");
+    let name = b"Note.md";
+    let data = b"# Zip64 note\n";
+    let crc = crc32_update(0, data);
+    let mut bytes = Vec::new();
+    let local_offset = 0u64;
+    push_le32(&mut bytes, 0x0403_4b50);
+    push_le16(&mut bytes, 45);
+    push_le16(&mut bytes, 0x0800);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le32(&mut bytes, crc);
+    push_le32(&mut bytes, data.len() as u32);
+    push_le32(&mut bytes, data.len() as u32);
+    push_le16(&mut bytes, name.len() as u16);
+    push_le16(&mut bytes, 0);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(data);
+    let central_offset = bytes.len() as u64;
+    push_le32(&mut bytes, 0x0201_4b50);
+    push_le16(&mut bytes, 45);
+    push_le16(&mut bytes, 45);
+    push_le16(&mut bytes, 0x0800);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le32(&mut bytes, crc);
+    push_le32(&mut bytes, u32::MAX);
+    push_le32(&mut bytes, u32::MAX);
+    push_le16(&mut bytes, name.len() as u16);
+    push_le16(&mut bytes, 32);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0xFFFF);
+    push_le32(&mut bytes, 0o100644u32 << 16);
+    push_le32(&mut bytes, u32::MAX);
+    bytes.extend_from_slice(name);
+    push_le16(&mut bytes, 0x0001);
+    push_le16(&mut bytes, 28);
+    bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&local_offset.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    let central_size = bytes.len() as u64 - central_offset;
+    let zip64_offset = bytes.len() as u64;
+    push_le32(&mut bytes, 0x0606_4b50);
+    bytes.extend_from_slice(&44u64.to_le_bytes());
+    push_le16(&mut bytes, 45);
+    push_le16(&mut bytes, 45);
+    push_le32(&mut bytes, 0);
+    push_le32(&mut bytes, 0);
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&central_size.to_le_bytes());
+    bytes.extend_from_slice(&central_offset.to_le_bytes());
+    push_le32(&mut bytes, 0x0706_4b50);
+    push_le32(&mut bytes, 0);
+    bytes.extend_from_slice(&zip64_offset.to_le_bytes());
+    push_le32(&mut bytes, 1);
+    push_le32(&mut bytes, 0x0605_4b50);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0);
+    push_le16(&mut bytes, 0xFFFF);
+    push_le16(&mut bytes, 0xFFFF);
+    push_le32(&mut bytes, u32::MAX);
+    push_le32(&mut bytes, u32::MAX);
+    push_le16(&mut bytes, 0);
+    let archive = root.join("zip64-vault.zip");
+    fs::write(&archive, bytes).unwrap();
+    let prepared = PreparedVault::open(&archive).unwrap();
+    assert_eq!(
+        prepared.archive.as_ref().unwrap().layout,
+        ArchiveLayout::Plain
+    );
+    assert_eq!(
+        fs::read_to_string(prepared.root.join("Note.md")).unwrap(),
+        "# Zip64 note\n"
+    );
+    drop(prepared);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn property_preferences_ports_backups_and_atomic_writes() {
     let root = temp_vault("prop-prefs");
@@ -1375,6 +1851,12 @@ fn property_preferences_ports_backups_and_atomic_writes() {
     assert_eq!(invalid.recent_homepages, vec!["Home.md".to_string()]);
     assert!(is_valid_vault(&vaults[0]));
     assert!(!is_valid_vault(&root.join("missing")));
+    let archive_path = root.join("vault.zip");
+    fs::write(&archive_path, b"zip").unwrap();
+    assert!(is_valid_vault(&archive_path));
+    let not_archive = root.join("note.txt");
+    fs::write(&not_archive, b"text").unwrap();
+    assert!(!is_valid_vault(&not_archive));
     assert!(!is_obsidian_vault(&vaults[0]));
     fs::create_dir_all(vaults[0].join(".obsidian")).unwrap();
     assert!(is_obsidian_vault(&vaults[0]));

@@ -115,6 +115,53 @@ public final class SafVault {
         return files;
     }
 
+    public static void importDocument(
+            Context context, Uri uri, File destination, long maxBytes) throws IOException {
+        ContentResolver resolver = context.getContentResolver();
+        File parent = destination.getParentFile();
+        if (parent == null) throw new IOException("Archive destination has no parent folder");
+        if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("Unable to create the archive import folder");
+        }
+        long stamp = System.currentTimeMillis();
+        File temporary = new File(parent, destination.getName() + ".import-" + stamp);
+        File backup = new File(parent, destination.getName() + ".old-" + stamp);
+        deleteRecursively(temporary);
+        deleteRecursively(backup);
+        try {
+            long total = 0;
+            try (InputStream input = resolver.openInputStream(uri)) {
+                if (input == null) throw new IOException("Storage provider returned no archive");
+                try (OutputStream output = new FileOutputStream(temporary)) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        total += count;
+                        if (total > maxBytes) {
+                            throw new IOException("ZIP archive is too large (maximum 4 GiB)");
+                        }
+                        output.write(buffer, 0, count);
+                    }
+                }
+            }
+            boolean hadPrevious = destination.exists();
+            if (hadPrevious && !destination.renameTo(backup)) {
+                throw new IOException("Unable to stage existing imported archive");
+            }
+            if (!temporary.renameTo(destination)) {
+                if (hadPrevious) backup.renameTo(destination);
+                throw new IOException("Unable to install imported ZIP archive");
+            }
+            if (hadPrevious) deleteRecursively(backup);
+        } catch (IOException error) {
+            cleanupFailedImport(destination, temporary, backup);
+            throw error;
+        } catch (RuntimeException error) {
+            cleanupFailedImport(destination, temporary, backup);
+            throw error;
+        }
+    }
+
     public static int importTree(Context context, Uri treeUri, File destination) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         String rootId = DocumentsContract.getTreeDocumentId(treeUri);

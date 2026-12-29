@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { buildZip } from './sim/zip.mjs';
 
 const require = createRequire(import.meta.url);
 let playwright;
@@ -35,6 +36,7 @@ const watchedSources = [
   'src/main.rs',
   'src/bases.rs',
   'src/config.rs',
+  'src/zip_archive.rs',
   'src/assets/page.html',
   'src/assets/app.js',
   'src/assets/app.css',
@@ -204,6 +206,21 @@ try {
   assert.equal(await page.locator('.note-title').innerText(), 'Other');
   assert(await page.locator('aside[aria-label="Table of contents"]').isVisible());
   assert(await page.locator('#show-right-sidebar').isVisible());
+  const sidebarButtonSizes = await page.evaluate(() => {
+    const size = node => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height };
+    };
+    const left = document.querySelector('.nav-tools .icon-button');
+    const right = document.querySelector('.toc-actions .icon-button');
+    return {
+      left: left ? size(left) : null,
+      right: right ? size(right) : null,
+      rightCount: document.querySelectorAll('.toc-actions .icon-button').length,
+    };
+  });
+  assert(sidebarButtonSizes.rightCount > 0, 'right sidebar action buttons missing');
+  assert.deepEqual(sidebarButtonSizes.right, sidebarButtonSizes.left, 'right sidebar buttons must match left sidebar button size');
   const unnamedButtons = await page.evaluate(() => Array.from(document.querySelectorAll('button'))
     .filter(button => button.offsetParent !== null && !(button.getAttribute('aria-label') || button.title || button.textContent.trim()))
     .map(button => button.outerHTML.slice(0, 120)));
@@ -234,16 +251,39 @@ try {
   await page.waitForFunction(() => document.getElementById('content-search-results').hidden);
   const tagPanelPlacement = await page.evaluate(() => {
     const panel = document.getElementById('tag-panel');
-    const aside = panel?.closest('.layout > aside');
-    const toc = aside?.querySelector('.toc');
+    const results = document.getElementById('content-search-results');
+    const tree = document.getElementById('vault-tree');
+    const toggle = document.getElementById('tags-toggle');
     return {
+      hidden: panel?.hidden === true,
       inNav: !!panel?.closest('nav'),
-      inAside: !!aside,
-      belowToc: !!toc && !!panel && toc.compareDocumentPosition(panel) === Node.DOCUMENT_POSITION_FOLLOWING,
+      inAside: !!panel?.closest('.layout > aside'),
+      betweenResultsAndTree: !!(results && panel && tree && results.nextElementSibling === panel && panel.nextElementSibling === tree),
+      toggleInNav: !!toggle?.closest('.nav-tools'),
+      togglePressed: toggle?.getAttribute('aria-pressed'),
     };
   });
-  assert.deepEqual(tagPanelPlacement, { inNav: false, inAside: true, belowToc: true });
-  await page.click('#tag-panel > summary');
+  assert.deepEqual(tagPanelPlacement, {
+    hidden: true,
+    inNav: true,
+    inAside: false,
+    betweenResultsAndTree: true,
+    toggleInNav: true,
+    togglePressed: 'false',
+  });
+  await page.click('#open-command-palette');
+  await page.waitForSelector('#command-palette:not([hidden])');
+  await page.fill('#command-input', 'show tags');
+  await page.waitForSelector('.command-option');
+  await page.locator('.command-option', { hasText: 'Show tags' }).click();
+  await page.waitForSelector('#tag-panel:not([hidden])');
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'true');
+  await page.click('#tags-toggle');
+  await page.waitForFunction(() => document.getElementById('tag-panel').hidden);
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'false');
+  await page.click('#tags-toggle');
+  await page.waitForSelector('#tag-panel:not([hidden])');
+  assert.equal(await page.locator('#tags-toggle').getAttribute('aria-pressed'), 'true');
   await page.waitForSelector('#tag-list .tag-item[data-tag="project"]');
   await page.locator('#tag-list .tag-item[data-tag="project"]').click();
   await page.waitForFunction(() => document.getElementById('vault-search').value === 'tag:#project');
@@ -688,7 +728,13 @@ try {
   await page.waitForSelector('#shortcuts-dialog:not([hidden])');
   assert((await page.locator('#shortcuts-list .shortcut-row').count()) > 10);
   const altQ = process.platform === 'darwin' ? '⌥+Q' : 'Alt+Q';
+  const primaryModifier = process.platform === 'darwin' ? '⌘' : 'Ctrl';
   const settingsShortcutInput = page.locator('.shortcut-input[data-command-id="open-settings"]');
+  assert.equal(await settingsShortcutInput.inputValue(), primaryModifier + '+,');
+  assert.equal(await page.locator('.shortcut-input[data-command-id="open-graph"]').inputValue(), primaryModifier + '+G');
+  assert.equal(await page.locator('.shortcut-input[data-command-id="toggle-edit-mode"]').inputValue(), primaryModifier + '+E');
+  assert.equal(await page.locator('.shortcut-input[data-command-id="create-note"]').inputValue(), primaryModifier + '+N');
+  assert.equal(await page.locator('.shortcut-input[data-command-id="rename-current"]').inputValue(), 'F2');
   await settingsShortcutInput.click();
   await page.keyboard.press('Alt+q');
   assert.equal(await settingsShortcutInput.inputValue(), altQ);
@@ -1101,6 +1147,88 @@ try {
   } finally {
     httpsServer.kill();
   }
+
+  // CLI ZIP archive opening: single top-level folder vault detection, read-only mode,
+  // homepage resolution relative to the detected root, and temp cleanup on SIGTERM.
+  const archiveTmp = path.join(base, 'archive-tmp');
+  await mkdir(archiveTmp, { recursive: true });
+  const archivePath = path.join(base, 'wrapped-vault.zip');
+  await writeFile(archivePath, buildZip([
+    { name: 'WrappedVault/.obsidian/app.json', data: '{}' },
+    { name: 'WrappedVault/Home.md', data: '# Archived Home\n\nArchive marker from ZIP.\n' },
+    { name: 'WrappedVault/Note.md', data: '# Archived Note\n\nNested note.\n' },
+  ]));
+  const archiveServer = spawn(binaryPath, [
+    '--vault', archivePath,
+    '--index', 'Home.md',
+    '--port', '0',
+    '--no-open',
+  ], {
+    env: {
+      ...process.env,
+      TMPDIR: archiveTmp,
+      VAULTLITE_COMMANDS_FILE: path.join(configDir, 'commands.conf'),
+      VAULTLITE_CONFIG_DIR: configDir,
+      VAULTLITE_BACKUP_DIR: backupsDir,
+      VAULTLITE_WATCH_MS: '150',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let archiveUrl = null;
+  let archiveLog = '';
+  archiveServer.stdout.on('data', chunk => {
+    const match = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+\//);
+    if (match) archiveUrl = match[0];
+  });
+  archiveServer.stderr.on('data', chunk => { archiveLog += chunk.toString(); });
+  try {
+    const deadline = Date.now() + 15000;
+    while (!archiveUrl && Date.now() < deadline) {
+      if (archiveServer.exitCode !== null || archiveServer.signalCode !== null) {
+        throw new Error('archive server exited early: ' + archiveLog);
+      }
+      await sleep(40);
+    }
+    if (!archiveUrl) throw new Error('archive server did not print its URL: ' + archiveLog);
+    assert(archiveLog.includes('Obsidian vault root: WrappedVault/'), 'archive wrapper folder not detected: ' + archiveLog);
+    const archiveContext = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const archivePage = await archiveContext.newPage();
+    archivePage.on('pageerror', error => errors.push(String(error)));
+    await archivePage.goto(archiveUrl);
+    await archivePage.waitForSelector('.note-title');
+    assert.equal(await archivePage.locator('.note-title').innerText(), 'Home');
+    assert((await archivePage.locator('.layout article').innerText()).includes('Archive marker from ZIP.'));
+    assert.equal(await archivePage.locator('#vault-tree details.folder[data-relative-path="WrappedVault"]').count(), 0);
+    const archiveState = await archivePage.evaluate(async () => {
+      const info = await (await fetch('/network-info')).json();
+      const token = window.__VAULTLITE_CONFIG__.token;
+      const save = await fetch('/api/note/Home%2Emd', {
+        method: 'POST',
+        headers: { 'X-VaultLite-Token': token, 'Content-Type': 'text/plain' },
+        body: '# Changed\n',
+      });
+      return { info, saveStatus: save.status, saveBody: await save.text() };
+    });
+    assert.equal(archiveState.info.readOnly, true);
+    assert.equal(archiveState.saveStatus, 403);
+    assert(archiveState.saveBody.includes('Vault is read-only'));
+    await archiveContext.close();
+  } finally {
+    if (archiveServer.exitCode === null && archiveServer.signalCode === null) {
+      await new Promise(resolve => {
+        archiveServer.once('exit', resolve);
+        archiveServer.kill('SIGTERM');
+        setTimeout(() => {
+          archiveServer.kill('SIGKILL');
+          resolve();
+        }, 3000).unref?.();
+      });
+    }
+  }
+  await sleep(100);
+  const archiveLeftovers = (await readdir(archiveTmp)).filter(name => name.startsWith('vaultlite-archive-'));
+  assert.deepEqual(archiveLeftovers, [], 'archive temp extraction should be cleaned up on SIGTERM');
+  assert(existsSync(archivePath), 'original ZIP archive must not be removed');
 
   assert.deepEqual(errors, [], 'no uncaught page errors');
   console.log('Browser tests passed.');

@@ -1,0 +1,46 @@
+# Version control and CI metadata
+.git
+.gitignore
+.github/
+
+# Rust build output and caches
+target/
+dist/
+*.rs.bk
+*.pdb
+
+# Node dependencies and Playwright/test fixtures
+node_modules/
+tests/
+scripts/
+
+# Android toolchain and build artifacts
+android/
+*.apk
+*.aab
+
+# Local vault, config, and data directories (never bake user data into the image)
+vault/
+config/
+data/
+
+# Environment files and logs
+.env
+.env.*
+!.env.example
+logs/
+*.log
+
+# Editor, IDE, and OS metadata
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local documentation/notes not needed to build the binary
+*.md
+LICENSE

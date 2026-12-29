@@ -32,16 +32,38 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 public class MainActivity extends Activity {
     private static final int STORAGE_REQUEST = 1001;
     private static final int FOLDER_PICK_REQUEST = 1002;
     private static final int NOTIFICATION_REQUEST = 1003;
+    private static final int ARCHIVE_PICK_REQUEST = 1004;
+    private static final long MAX_ARCHIVE_BYTES = 4L * 1024 * 1024 * 1024;
+
+    private static final class ArchiveEntryName {
+        final String[] parts;
+        final boolean isDirectory;
+
+        ArchiveEntryName(String[] parts, boolean isDirectory) {
+            this.parts = parts;
+            this.isDirectory = isDirectory;
+        }
+    }
 
     private EditText vaultPathInput;
     private EditText portInput;
     private Button openButton;
     private Button pickFolderButton;
+    private Button pickArchiveButton;
     private Button browserButton;
     private Button shareButton;
     private Button safSyncButton;
@@ -87,9 +109,16 @@ public class MainActivity extends Activity {
         pickFolderButton.setContentDescription("Pick vault folder");
         pickFolderButton.setOnClickListener(view -> pickFolder());
 
+        pickArchiveButton = new Button(this);
+        pickArchiveButton.setText("ZIP…");
+        pickArchiveButton.setContentDescription("Pick vault ZIP archive");
+        pickArchiveButton.setOnClickListener(view -> pickArchive());
+
         toolbar.addView(vaultPathInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         toolbar.addView(pickFolderButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        toolbar.addView(pickArchiveButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         toolbar.addView(openButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -308,7 +337,10 @@ public class MainActivity extends Activity {
     private void updateLanWarning() {
         if (lanWarningView == null || lanCheckBox == null) return;
         boolean lan = lanCheckBox.isChecked();
-        boolean remoteWrite = remoteWriteCheckBox != null && remoteWriteCheckBox.isChecked();
+        String selectedPath = vaultPathInput == null ? "" : vaultPathInput.getText().toString().trim();
+        boolean remoteWrite = remoteWriteCheckBox != null
+                && remoteWriteCheckBox.isChecked()
+                && !isArchiveFile(selectedPath);
         if (!lan) {
             lanWarningView.setVisibility(View.GONE);
             return;
@@ -377,6 +409,76 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickArchive() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                "application/zip", "application/x-zip-compressed", "application/octet-stream"
+        });
+        try {
+            startActivityForResult(intent, ARCHIVE_PICK_REQUEST);
+        } catch (ActivityNotFoundException ignored) {
+            statusView.setText(
+                    "File picker is unavailable on this device; enter the ZIP path manually.");
+        }
+    }
+
+    private static boolean isArchivePath(String path) {
+        return path != null && path.toLowerCase(Locale.ROOT).endsWith(".zip");
+    }
+
+    private static boolean isArchiveFile(String path) {
+        return isArchivePath(path) && new File(path).isFile();
+    }
+
+    private static boolean archiveContainsObsidian(File archive) throws IOException {
+        List<ArchiveEntryName> names = new ArrayList<>();
+        try (ZipFile zip = new ZipFile(archive)) {
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName().replace('\\', '/');
+                while (name.startsWith("./")) name = name.substring(2);
+                if (name.isEmpty() || name.startsWith("/")) continue;
+                boolean isDirectory = entry.isDirectory() || name.endsWith("/");
+                while (name.endsWith("/")) name = name.substring(0, name.length() - 1);
+                if (name.isEmpty()) continue;
+                String[] parts = name.split("/");
+                boolean valid = true;
+                for (String part : parts) {
+                    if (part.isEmpty() || ".".equals(part) || "..".equals(part)) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) continue;
+                if (".obsidian".equals(parts[0])) {
+                    if (parts.length > 1 || isDirectory) return true;
+                    continue;
+                }
+                names.add(new ArchiveEntryName(parts, isDirectory));
+            }
+        }
+        Set<String> topLevel = new HashSet<>();
+        for (ArchiveEntryName entry : names) {
+            String first = entry.parts[0];
+            if ("__MACOSX".equals(first) || ".DS_Store".equals(first)) continue;
+            topLevel.add(first);
+        }
+        if (topLevel.size() != 1) return false;
+        String folder = topLevel.iterator().next();
+        for (ArchiveEntryName entry : names) {
+            if (entry.parts.length >= 2
+                    && folder.equals(entry.parts[0])
+                    && ".obsidian".equals(entry.parts[1])
+                    && (entry.parts.length > 2 || entry.isDirectory)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private String treeUriToPath(Uri uri) {
         try {
             if (!"com.android.externalstorage.documents".equals(uri.getAuthority())) return null;
@@ -407,7 +509,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != FOLDER_PICK_REQUEST || resultCode != RESULT_OK || data == null) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == ARCHIVE_PICK_REQUEST) {
+            Uri uri = data.getData();
+            if (uri != null) importSelectedArchive(uri);
+            return;
+        }
+        if (requestCode != FOLDER_PICK_REQUEST) return;
         Uri uri = data.getData();
         if (uri == null) return;
         int takeFlags = data.getFlags()
@@ -426,6 +534,30 @@ public class MainActivity extends Activity {
             return;
         }
         importSafVault(uri);
+    }
+
+    private void importSelectedArchive(Uri uri) {
+        statusView.setText("Copying ZIP archive…");
+        setControlsEnabled(false);
+        final File destination = new File(new File(getFilesDir(), "archives"), "imported-vault.zip");
+        new Thread(() -> {
+            try {
+                SafVault.importDocument(this, uri, destination, MAX_ARCHIVE_BYTES);
+                runOnUiThread(() -> {
+                    setControlsEnabled(true);
+                    vaultPathInput.setText(destination.getAbsolutePath());
+                    openVault();
+                });
+            } catch (Exception error) {
+                final String message = error.getMessage() == null
+                        ? error.getClass().getSimpleName()
+                        : error.getMessage();
+                runOnUiThread(() -> {
+                    statusView.setText("Unable to copy ZIP archive: " + message);
+                    setControlsEnabled(true);
+                });
+            }
+        }, "vaultlite-archive-import").start();
     }
 
     private void importSafVault(Uri uri) {
@@ -510,16 +642,20 @@ public class MainActivity extends Activity {
     private void openVault() {
         String path = vaultPathInput.getText().toString().trim();
         if (path.isEmpty()) {
-            statusView.setText("Enter the path to an Obsidian vault folder.");
+            statusView.setText("Enter the path to an Obsidian vault folder or ZIP archive.");
             return;
         }
         if (needsStoragePermission(path)) {
             requestStoragePermission();
             return;
         }
+        boolean archivePath = isArchivePath(path);
         File vault = new File(path);
-        if (!vault.isDirectory()) {
-            statusView.setText("Vault folder not found: " + path);
+        boolean isArchive = archivePath && vault.isFile();
+        if (!vault.isDirectory() && !isArchive) {
+            statusView.setText(archivePath
+                    ? "Vault ZIP archive not found: " + path
+                    : "Vault folder not found: " + path);
             return;
         }
         final int port;
@@ -533,14 +669,35 @@ public class MainActivity extends Activity {
             statusView.setText("Port must be between 0 and 65535 (0 picks a free port).");
             return;
         }
-        if (!new File(vault, ".obsidian").isDirectory()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Folder is not an Obsidian vault")
-                    .setMessage("This folder does not contain an .obsidian folder. VaultLite can "
+        boolean obsidianVault;
+        if (isArchive) {
+            try {
+                obsidianVault = archiveContainsObsidian(vault);
+            } catch (IOException error) {
+                statusView.setText("Unable to read ZIP archive: " + error.getMessage());
+                return;
+            }
+        } else {
+            obsidianVault = new File(vault, ".obsidian").isDirectory();
+        }
+        if (!obsidianVault) {
+            String title = isArchive
+                    ? "Archive is not an Obsidian vault"
+                    : "Folder is not an Obsidian vault";
+            String message = isArchive
+                    ? "This archive does not contain an .obsidian folder at its root or inside a "
+                            + "single top-level folder. VaultLite can still browse the extracted "
+                            + "files, but it may not be an Obsidian vault. Archives open read-only. "
+                            + "Are you sure you want to open it?"
+                    : "This folder does not contain an .obsidian folder. VaultLite can "
                             + "still browse its files, but it may not be an Obsidian vault. "
-                            + "Are you sure you want to use it?")
+                            + "Are you sure you want to use it?";
+            new AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setMessage(message)
                     .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Use folder", (dialog, which) -> startVault(path, port))
+                    .setPositiveButton(isArchive ? "Use archive" : "Use folder",
+                            (dialog, which) -> startVault(path, port))
                     .show();
             return;
         }
@@ -558,6 +715,8 @@ public class MainActivity extends Activity {
     }
 
     private void startVault(String path, int port) {
+        boolean isArchive = isArchiveFile(path);
+        boolean effectiveReadOnly = readOnlyCheckBox.isChecked() || isArchive;
         preferences.edit()
                 .putString("vault", path)
                 .putString("port", String.valueOf(port))
@@ -570,19 +729,22 @@ public class MainActivity extends Activity {
         lastLanUrl = null;
         browserButton.setEnabled(false);
         shareButton.setVisibility(View.GONE);
-        statusView.setText("Starting VaultLite server…");
+        statusView.setText(isArchive
+                ? "Extracting ZIP archive and starting VaultLite server…"
+                : "Starting VaultLite server…");
         VaultLiteServerService.start(
                 this,
                 path,
                 port,
                 lanCheckBox.isChecked(),
-                readOnlyCheckBox.isChecked(),
-                remoteWriteCheckBox.isChecked());
+                effectiveReadOnly,
+                remoteWriteCheckBox.isChecked() && !isArchive);
     }
 
     private void setControlsEnabled(boolean enabled) {
         openButton.setEnabled(enabled);
         pickFolderButton.setEnabled(enabled);
+        pickArchiveButton.setEnabled(enabled);
         vaultPathInput.setEnabled(enabled);
         portInput.setEnabled(enabled);
         lanCheckBox.setEnabled(enabled);

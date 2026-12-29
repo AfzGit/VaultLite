@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Open ZIP archives:** `--vault` and the desktop launcher (and Android file picker/path) can open a ZIP archive. Archives are extracted safely to a private temporary folder, support stored and deflate entries, reject traversal/absolute paths, symlinks, encrypted entries, duplicates, CRC mismatches, and archives over 65,535 entries or 4 GiB, and are cleaned up on stop/quit. VaultLite opens the archive as an Obsidian vault when `.obsidian` is at the archive root or inside a single top-level folder (otherwise as a plain vault with a warning). Archived vaults open read-only, `--allow-remote-write` is disabled, and homepage paths resolve relative to the detected vault root.
+- **Obsidian-compatible default shortcuts:** use Obsidian defaults for matching commands where VaultLite has them: `Ctrl+G` graph view (was `Alt+G`), `Ctrl+E` toggle edit mode (was `Alt+E`), `Ctrl+,` settings, `Ctrl+N` new note, and `F2` rename (standalone function keys are now valid shortcuts). Existing `Ctrl+P`, `Ctrl+O`, and `Ctrl+Shift+F` defaults remain.
+- **Tags and sidebar controls:** move the Tags panel back into the left sidebar, hidden by default until the **Show tags** command or the `#` navigator button is used; make right-sidebar action buttons the same size as left-sidebar buttons.
+- **Docker:** add a multi-stage non-root root `Dockerfile` (serves `/vault` on port `8080`, config at `/config`), root `docker-compose.yml` with localhost publishing and `./vault`/`./config` bind mounts, `scripts/docker-smoke.sh`, and the Docker CI workflow.
+
 ## [1.3.0] - 2026-12-28
 
 - **QR codes and mobile:** remove Android's duplicate native QR dialog; QR output is LAN-only (`/qr`, `/qr.svg`, terminal `--qr`, web commands/buttons all require LAN). Startup QR is consumed once per server run for the server device only via `POST /api/startup-qr`; LAN clients and later local reloads never see it. Add **Show QR code to download current note or file**, `/qr.svg?download=<path>`, viewer **Copy download link** and **Download QR** buttons, and Unicode terminal QR output (`--qr` or interactive `--lan`).

@@ -1,8 +1,8 @@
 # VaultLite 1.3.0
 
-**VaultLite** is a lightweight local browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network.
+**VaultLite** is a lightweight local browser for [Obsidian](https://obsidian.md) vaults. It serves a vault locally at `127.0.0.1` and opens it in your default browser—without uploading your notes or exposing the server to your local network. VaultLite can open an Obsidian vault folder or a ZIP archive.
 
-The desktop launcher lets you choose a vault, optionally select a homepage note, and start or stop the local server. For scripts and headless workflows, VaultLite also provides a command-line mode.
+The desktop launcher lets you choose a vault folder or ZIP archive, optionally select a homepage note, and start or stop the local server. For scripts and headless workflows, VaultLite also provides a command-line mode.
 
 - **CLI memory usage:** around `8 MB` for typical vaults; see [Benchmarks](#benchmarks) for large-vault tradeoffs
 - **Desktop launcher memory usage:** approximately `70 MB` for the eframe GUI process; the vault server runs as a separate lightweight child process
@@ -18,25 +18,28 @@ The desktop launcher lets you choose a vault, optionally select a homepage note,
 1. Open the [GitHub Releases](../../releases) page.
 2. Download the archive for your operating system.
 3. Extract the archive and run `vaultlite` (`vaultlite.exe` on Windows).
-4. Choose a vault folder and, optionally, a homepage note.
+4. Choose a vault folder or ZIP archive and, optionally, a homepage note.
 5. Optionally set a custom port (`0` picks a free port automatically) and select **Start server** to open the vault in your default browser.
 
-If the selected folder does not contain an `.obsidian` directory, the launcher warns you once and asks whether you are sure before adding it to Recent vaults. Non-Obsidian folders can still be browsed as plain Markdown/files.
+If the selected folder or extracted archive does not contain an `.obsidian` directory at its vault root, the launcher warns you once and asks whether you are sure before adding it to Recent vaults. Non-Obsidian folders and archives can still be browsed as plain Markdown/files.
+
+ZIP archives are extracted to a private temporary folder when selected or started, and the temporary copy is removed when the launcher closes. VaultLite detects the Obsidian vault root from `.obsidian` at the archive root, or from `.obsidian` inside a single top-level folder; otherwise it opens the extracted archive as a plain vault. Archives always open read-only, and homepage paths are resolved relative to the detected vault root.
 
 The launcher includes the following controls:
 
 | Control | Description |
 | --- | --- |
-| **Choose vault** | Select a folder with the native folder picker. Folders without `.obsidian` require confirmation. It starts in the last-used location. |
-| **Recent vaults** | Reopen any of the last eight selected vault or folder paths. |
-| **Homepage picker** | Choose a Markdown homepage from the selected vault. |
+| **Folder…** | Select a vault folder with the native folder picker. Folders without `.obsidian` require confirmation. It starts in the last-used location. |
+| **Archive…** | Select a ZIP archive. `.obsidian` is detected at the archive root or inside a single top-level folder; archives are extracted temporarily and open read-only. |
+| **Recent vaults** | Reopen any of the last eight selected vault folders or ZIP archives. |
+| **Homepage picker** | Choose a Markdown homepage from the selected vault (for archives, relative to the detected vault root). |
 | **Recent homepages** | Reuse any of the last eight selected homepage entries. |
 | **Homepage note** | Optionally enter a path relative to the vault, such as `Home.md`. |
 | **Port** | Optional server port; `0` selects a free port automatically. |
 | **Start server** | Start the local vault server and open the vault in your default browser. |
 | **Allow LAN access (0.0.0.0)** | Opt in to serving the vault to other devices on the local network. Shows a warning while enabled. |
-| **Read-only mode** | Disable editing, file creation/rename/move/delete, and other vault mutations while serving. |
-| **Allow remote writing** | With LAN access enabled, let devices on the local network save edits and file changes. Off by default; only use on trusted networks. |
+| **Read-only mode** | Disable editing, file creation/rename/move/delete, and other vault mutations while serving. ZIP archives are always read-only. |
+| **Allow remote writing** | With LAN access enabled, let devices on the local network save edits and file changes. Off by default; only use on trusted networks. Disabled for read-only ZIP archives. |
 | **Serve over HTTPS** | Start the server with HTTPS using an automatically generated self-signed certificate. |
 | **Open browser** | Reopen the current VaultLite URL if you closed the browser tab. |
 | **Stop server** | Stop serving the vault. Closing the launcher also stops the server. |
@@ -54,7 +57,7 @@ The Android package embeds the same Rust server binary and displays the VaultLit
 
 1. Install the `android` APK from the release assets, or build it locally.
 2. Launch **VaultLite** and grant all-files access when prompted so the app can read an existing Obsidian vault from shared storage.
-3. Tap **Pick…** to choose a folder from Android’s Storage Access Framework document picker. Local-storage folders are resolved to their filesystem path; other providers (cloud drives, third-party document providers) are imported into an app-private mirror under the VaultLite files directory and can be written back with the **Sync SAF** button. You can also enter a path manually, for example `/storage/emulated/0/Documents/Obsidian`. Then tap **Open vault**. Folders without an `.obsidian` directory show a confirmation warning before opening.
+3. Tap **Pick…** to choose a folder from Android’s Storage Access Framework document picker, or **ZIP…** to choose a ZIP archive. Local-storage folders are resolved to their filesystem path; other providers (cloud drives, third-party document providers) are imported into an app-private mirror under the VaultLite files directory and can be written back with the **Sync SAF** button. Picked archives are copied to app-private storage, extracted temporarily by the server, and opened read-only; `.obsidian` is detected at the archive root or inside a single top-level folder. You can also enter a path manually, for example `/storage/emulated/0/Documents/Obsidian` or `/storage/emulated/0/Download/Vault.zip`. Then tap **Open vault**. Folders or archives without an `.obsidian` directory show a confirmation warning before opening.
 4. Optionally set a custom port (`0` picks a free port automatically), enable **Read-only mode** to disable all vault edits, and/or enable **Allow remote writing** to let LAN devices edit notes. The app starts the bundled server in a foreground service with an ongoing notification (URL plus **Start** and **Stop** actions) so the server keeps running when the WebView is backgrounded. The vault/port launcher controls are hidden and the vault loads full-screen in the WebView. **Open in browser** launches the same local URL in an external browser.
 5. After opening a vault, open the left sidebar and use the Android-only folder button in its controls, or run the **Show or hide vault selector** command, to bring the vault/port controls back at any time.
 6. Enable **Allow LAN access (0.0.0.0)** to start the server with `--lan`; the app shows the device LAN link and a **Share LAN link** button. The VaultLite web UI opens the LAN QR dialog once on the server device the first time it loads after startup (Android no longer shows a duplicate native dialog), and the **Show LAN QR code** / **Show QR code to download current note or file** commands work there too. Stop or restart the server from the notification’s **Stop** / **Start** actions.
@@ -107,7 +110,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Provides an Obsidian-style **quick switcher** popup (`Ctrl+O`) for jumping to files by name or path. The **Search vault text in quick-switcher view** command opens the same popup in text-search mode with live snippet results.
 - Makes vault-wide text search a togglable left-sidebar button. Searches note contents at the same time as filenames using the server's in-memory full-text index. Content matches show highlighted snippets in a results panel with server-provided highlight terms; press `Enter` to open the first match.
 - Supports Obsidian-style search operators: `file:`, `path:`, `tag:`, `content:`, `task:`, `task-todo:` / `task-done:`, `line:`, `block:`, `section:`, regular expressions such as `/\d{4}-\d{2}-\d{2}/` (also with fields, e.g. `path:/^Daily\//`), quoted phrases, `-` negation, `OR` / `|`, `AND`, parentheses, wildcards `*`/`?`, and `match-case`/`ignore-case` (global flags or `match-case:term`).
-- Extracts YAML frontmatter `tags`/`tag` values and inline `#tags` (ignoring code spans/fences and heading fragments inside wiki/Markdown links such as `![[Note#Heading]]`) into a **Tags** panel in the right sidebar below the headings/outline. Clicking a tag or an inline tag searches `tag:#name`; tag counts come from the live snapshot.
+- Extracts YAML frontmatter `tags`/`tag` values and inline `#tags` (ignoring code spans/fences and heading fragments inside wiki/Markdown links such as `![[Note#Heading]]`) into a **Tags** panel in the left sidebar. The panel is hidden by default and opens via the **Show tags** command or the `#` button in the navigator toolbar; it can be hidden again with the `#` button. Clicking a tag or an inline tag searches `tag:#name`; tag counts come from the live snapshot.
 - Watches the vault for external changes and refreshes the file tree, current view, backlinks, local graph, and search index automatically. Edits made outside VaultLite appear without restarting the server.
 - Includes a separate search field for headings in the current note.
 - Press `/` or `Ctrl+Shift+F` to open/focus the left-sidebar vault search, or `Ctrl+O` for the quick switcher. Press `Escape` to clear the active search.
@@ -121,7 +124,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Graph view
 
-- Opens an interactive vault link graph from the toolbar, the **Open graph view** command, or `Alt+G`.
+- Opens an interactive vault link graph from the toolbar, the **Open graph view** command, or `Ctrl+G` (`Cmd+G` on macOS).
 - Shows every indexed vault file as a node (notes, images, PDFs, canvases, Bases, and other attachments, including isolated files) and every wiki/Markdown link as an edge, reusing the background backlink index and lazily cached compact JSON.
 - Drawn on a single canvas with a spatial-grid force layout that stops once stable; large graphs run layout in a Web Worker so the UI stays responsive. Supports pan/zoom around the cursor, draggable nodes, search highlighting, type/folder filters, an **Orphans** toggle, **Fit**, **Reheat**, and click-to-open-note navigation.
 - Works with in-page fragment navigation and Back/Forward history, and keeps its styling in sync with theme/palette changes.
@@ -129,7 +132,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 
 ### Editing
 
-- Toggle edit mode from the pencil button in the right sidebar, the **Toggle edit mode** command, or `Alt+E`.
+- Toggle edit mode from the pencil button in the right sidebar, the **Toggle edit mode** command, or `Ctrl+E` (`Cmd+E` on macOS).
 - Prefer **Print note** from the command palette to print the current rendered note as A4 with centered filename heading, margins, and proper padding. Choose **Classic** (clean black-and-white) or **Theme-like** (current theme background, colors, sizes, bold/italic styles) before printing.
 - Opens the current Markdown note as raw text in the reading pane, with a formatting toolbar for headings, bold, italic, inline code, links, lists, and quotes (`Ctrl+B` / `Ctrl+I` also work).
 - **Save** writes atomically (temporary file + rename on Unix, preserving permissions; set `VAULTLITE_FSYNC_SAVES=1` to force an fsync before rename); **Cancel** restores the rendered view.
@@ -173,6 +176,7 @@ The APK includes `arm64-v8a` and `x86_64` server binaries. The Android build doe
 - Progress is shown from scanning, writing the archive, finalizing, and downloading through completion. Archives are built in the background on the server and downloaded through token-protected local endpoints (POST-only, loopback-only).
 - Temporary ZIP files are always removed after download, cancellation, archive errors, server quit, or after the one-hour job expiry.
 - ZIP files are built with the standard stored (uncompressed) method, so no external compression tool is required. Archives are limited to 4 GiB and 65,535 files.
+- **Open ZIP archive:** pass a `.zip` path to `--vault` or choose **Archive…** in the desktop launcher. Both stored and deflate entries are extracted to a private temporary folder; traversal, absolute paths, symlinks, encrypted entries, duplicates, unsupported compression, CRC mismatches, and archives over 65,535 entries or 4 GiB are rejected before serving. The vault root is `.obsidian` at the archive root or inside a single top-level folder. Extracted archives are cleaned up on quit/stop and always served read-only so edits are never silently lost.
 
 ### Performance and file handling
 
@@ -249,7 +253,9 @@ Press `Ctrl+O` to open the quick switcher and `Ctrl+Shift+F` to open vault text 
 | Open quick switcher | `open-quick-switcher` | `Ctrl+O` |
 | Search files and note text | `open-search` | `Ctrl+Shift+F` |
 | Search vault text in quick-switcher view | `open-text-search` | — |
-| Open settings | `open-settings` | — |
+| Open settings | `open-settings` | `Ctrl+,` (`Cmd+,` on macOS) |
+| New note | `create-note` | `Ctrl+N` (`Cmd+N` on macOS) |
+| Rename current file | `rename-current` | `F2` |
 | Toggle left sidebar | `toggle-left-sidebar` | `Alt+Z` |
 | Toggle right sidebar | `toggle-right-sidebar` | `Alt+X` |
 | Toggle dark mode | `toggle-theme` | `Alt+T` |
@@ -262,9 +268,9 @@ Press `Ctrl+O` to open the quick switcher and `Ctrl+Shift+F` to open vault text 
 | Toggle TOC wrapping | `toggle-right-wrap` | `Alt+Shift+W` |
 | Choose colour palette | `choose-palette` | `Alt+P` |
 | Go to vault home | `go-home` | `Alt+H` |
-| Open graph view | `open-graph` | `Alt+G` |
+| Open graph view | `open-graph` | `Ctrl+G` (`Cmd+G` on macOS) |
 | Toggle local graph | `toggle-local-graph` | `Alt+Shift+G` |
-| Toggle edit mode | `toggle-edit-mode` | `Alt+E` |
+| Toggle edit mode | `toggle-edit-mode` | `Ctrl+E` (`Cmd+E` on macOS) |
 
 The following commands are available from the palette and have no default shortcut:
 
@@ -278,11 +284,10 @@ The following commands are available from the palette and have no default shortc
 - Archive/Compress selected file or folder — `archive-selected`
 - Edit keyboard shortcuts — `edit-shortcuts`
 - Show or hide vault selector (Android app only) — `toggle-android-launcher`
+- Show tags — `show-tags`
 - Show LAN QR code — `show-qr`
 - Show QR code to download current note or file — `show-download-qr`
-- New note — `create-note`
 - New folder — `create-folder`
-- Rename current file — `rename-current`
 - Move current file — `move-current`
 - Delete current file to trash — `delete-current`
 - Open the VaultLite configuration folder — `open-config-folder`
@@ -300,7 +305,7 @@ You can assign shortcuts to these commands in `commands.conf`. This also lets yo
 | macOS | `~/Library/Application Support/vaultlite/commands.conf` |
 | Linux | `$XDG_CONFIG_HOME/vaultlite/commands.conf`, or `~/.config/vaultlite/commands.conf` |
 
-The file is created with documented defaults on first run. Edit the `[commands]` section and restart VaultLite to apply changes, run the **Edit keyboard shortcuts** command in the app, or use **Open config folder** / **Edit commands.conf** / **Edit launcher.conf** in the desktop server-start window. The shortcut editor lets you click a shortcut field, press the new key combination (including Alt/Option chords), clear bindings with Backspace/Delete, marks duplicate bindings in red and prevents saving them, saves `commands.conf`, and applies changes immediately without a restart. `Ctrl+O` is reserved for the quick switcher; legacy `open-search = Ctrl+O` entries are migrated to `Ctrl+Shift+F`.
+The file is created with documented defaults on first run. Defaults use Obsidian's shortcuts for matching commands (`Ctrl+P` command palette, `Ctrl+O` quick switcher, `Ctrl+Shift+F` search, `Ctrl+G` graph view, `Ctrl+E` edit mode, `Ctrl+,` settings, `Ctrl+N` new note, and `F2` rename); remaining defaults are VaultLite-specific. Edit the `[commands]` section and restart VaultLite to apply changes, run the **Edit keyboard shortcuts** command in the app, or use **Open config folder** / **Edit commands.conf** / **Edit launcher.conf** in the desktop server-start window. The shortcut editor lets you click a shortcut field, press the new key combination (including Alt/Option chords or a standalone function key such as `F2`), clear bindings with Backspace/Delete, marks duplicate bindings in red and prevents saving them, saves `commands.conf`, and applies changes immediately without a restart. `Ctrl+O` is reserved for the quick switcher; legacy `open-search = Ctrl+O` entries are migrated to `Ctrl+Shift+F`.
 
 Example:
 
@@ -334,8 +339,8 @@ vaultlite --vault /path/to/vault
 
 | Option | Description |
 | --- | --- |
-| `--vault <path>` | Path to the Obsidian vault. |
-| `--index <path>` | Optional homepage note path relative to the vault, such as `Home.md`. |
+| `--vault <path>` | Path to an Obsidian vault folder or a `.zip` archive. Archives are extracted temporarily and served read-only. |
+| `--index <path>` | Optional homepage note path relative to the vault (for archives, relative to the detected vault root), such as `Home.md`. |
 | `--port <port>` | Use a fixed port, for example `8080`. The default `0` selects an available local port. |
 | `--lan` | Bind `0.0.0.0` instead of `127.0.0.1`, print a security warning, and print the LAN link using the device IP address. |
 | `--qr` | Print a Unicode QR code for the LAN URL in the terminal; requires `--lan`. A QR is also printed automatically when `--lan` detects an interactive terminal. |
@@ -425,6 +430,49 @@ gradle -p android assembleDebug
 
 `scripts/build-android.sh` cross-compiles the CLI server for `aarch64-linux-android` and `x86_64-linux-android` and places each binary as `libvaultlite.so` under `android/app/src/main/jniLibs/`. The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Omit `--native-only` to build the native libraries and APK in one step when Gradle is on `PATH`.
 
+## Docker
+
+The root `Dockerfile` builds a multi-stage, non-root runtime image that serves `/vault` on container port `8080`, keeps configuration at `/config` (`VAULTLITE_CONFIG_DIR=/config`), and accepts the standard CLI flags through its entrypoint. Build it locally from the repository root:
+
+```sh
+docker build -t vaultlite:local .
+```
+
+Run it with the vault and config directories bind-mounted and the port published on localhost (using your host UID/GID so the mounted directories are writable):
+
+```sh
+mkdir -p vault config
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8080:8080 \
+  -v "$PWD/vault:/vault" \
+  -v "$PWD/config:/config" \
+  vaultlite:local --vault /vault --port 8080 --lan --no-open
+```
+
+Alternatively, use the root `docker-compose.yml`, which defines the `vaultlite` service (`build: .`, image `vaultlite:local`, port `127.0.0.1:8080:8080`, and the `./vault:/vault` / `./config:/config` bind mounts):
+
+```sh
+mkdir -p vault config
+VAULTLITE_UID="$(id -u)" VAULTLITE_GID="$(id -g)" docker compose up --build
+```
+
+Open `http://127.0.0.1:8080/`.
+
+The container runs with `--lan` so the server binds `0.0.0.0` inside the container, which Docker port publishing requires; the Compose file still publishes the host port on `127.0.0.1` only. The direct `docker run` default leaves `--allow-remote-write` off, so it is a read-only viewer from the published port; the Compose service opts into `--allow-remote-write` because it is bound to localhost, enabling local editing. Only enable `--allow-remote-write` on a trusted host/port because it lets browser-token clients save notes and mutate files. For a viewer-only container, add `--read-only` (and/or mount the vault with `:ro`; remove `--allow-remote-write` in Compose).
+
+The image runs as non-root UID/GID `10001` by default. The bind-mounted `vault` and `config` directories must be readable (and writable for edits, backups, trash, and configuration) by that user. Either build the image with matching host IDs via the Compose build arguments shown above, override the runtime user with `--user "$(id -u):$(id -g)"` in `docker run`, or add a Compose override such as:
+
+```yaml
+services:
+  vaultlite:
+    user: "1000:1000"
+```
+
+ZIP archives passed to `--vault` are extracted to a private temporary folder and served read-only, with `--allow-remote-write` disabled.
+
+`scripts/docker-smoke.sh` runs the automated Docker build-and-smoke test locally; CI runs the same script in `.github/workflows/docker.yml`.
+
 ## Cross-platform releases
 
 GitHub Actions builds release archives for:
@@ -476,9 +524,9 @@ The desktop launcher remembers the last selected vault, up to eight recent vault
 | macOS | `~/Library/Application Support/vaultlite/launcher.conf` |
 | Linux | `$XDG_CONFIG_HOME/vaultlite/launcher.conf`, or `~/.config/vaultlite/launcher.conf` |
 
-Only vault folder paths and homepage paths are stored. Vault contents are not copied or uploaded. Missing recent folders are ignored at startup.
+Only vault folder/ZIP archive paths and homepage paths are stored. Vault contents are not copied or uploaded. Missing recent folders or archives are ignored at startup. ZIP archives are re-extracted to a temporary folder when restored and are not modified.
 
-Folders without an `.obsidian` directory are allowed after a one-time warning/confirmation and remain in the recent list like regular vaults. Missing folders are ignored at startup, and saved entries are revalidated when the launcher starts.
+Folders or archives without an `.obsidian` directory are allowed after a one-time warning/confirmation and remain in the recent list like regular vaults. Missing folders are ignored at startup, and saved entries are revalidated when the launcher starts.
 
 Keyboard shortcut overrides are stored separately in `commands.conf` in the same configuration directory. See [Shortcut configuration](#shortcut-configuration).
 
@@ -494,6 +542,7 @@ VaultLite is designed to be a lightweight local viewer, not a complete Obsidian 
 - Dedicated tag pages (tags are navigable through the tags panel and `tag:` search)
 - LaTeX math typesetting and Mermaid diagram rendering (code blocks are shown as code)
 - OS-event filesystem watching (changes are detected by polling metadata; default interval 1 second)
+- Writing changes back into ZIP archives (archives open read-only from a temporary extraction)
 
 Live refresh updates the navigator, search index, backlinks, and current view after external file edits or new files. Renames and deletions are picked up by the same refresh cycle; the editor warns if its note changed on disk.
 

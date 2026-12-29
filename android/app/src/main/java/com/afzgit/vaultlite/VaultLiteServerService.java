@@ -115,6 +115,29 @@ public class VaultLiteServerService extends Service {
         }
     }
 
+    private static boolean deleteRecursively(File file) {
+        boolean ok = true;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    ok &= deleteRecursively(child);
+                }
+            }
+        }
+        return file.delete() && ok;
+    }
+
+    private void cleanupArchiveExtracts() {
+        File[] children = getCacheDir().listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.getName().startsWith("vaultlite-archive-")) {
+                deleteRecursively(child);
+            }
+        }
+    }
+
     private void broadcastState(String status) {
         Intent intent = new Intent(ACTION_STATUS);
         intent.setPackage(getPackageName());
@@ -196,6 +219,7 @@ public class VaultLiteServerService extends Service {
                 lanUrl = null;
                 statusText = "Stopped";
             }
+            cleanupArchiveExtracts();
             broadcastState("stopped");
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -224,6 +248,7 @@ public class VaultLiteServerService extends Service {
             active = true;
             statusText = "Starting VaultLite server…";
         }
+        cleanupArchiveExtracts();
         ensureChannel();
         Notification notification = buildNotification();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -387,6 +412,7 @@ public class VaultLiteServerService extends Service {
                 broadcastState("stopped");
             }
         }
+        cleanupArchiveExtracts();
         super.onDestroy();
     }
 
