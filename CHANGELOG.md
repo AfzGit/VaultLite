@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.3.1] - 2026-12-29
+
 - **Open ZIP archives:** `--vault` and the desktop launcher (and Android file picker/path) can open a ZIP archive. Archives are extracted safely to a private temporary folder, support stored and deflate entries, reject traversal/absolute paths, symlinks, encrypted entries, duplicates, CRC mismatches, and archives over 65,535 entries or 4 GiB, and are cleaned up on stop/quit. VaultLite opens the archive as an Obsidian vault when `.obsidian` is at the archive root or inside a single top-level folder (otherwise as a plain vault with a warning). Archived vaults open read-only, `--allow-remote-write` is disabled, and homepage paths resolve relative to the detected vault root.
 - **Obsidian-compatible default shortcuts:** use Obsidian defaults for matching commands where VaultLite has them: `Ctrl+G` graph view (was `Alt+G`), `Ctrl+E` toggle edit mode (was `Alt+E`), `Ctrl+,` settings, `Ctrl+N` new note, and `F2` rename (standalone function keys are now valid shortcuts). Existing `Ctrl+P`, `Ctrl+O`, and `Ctrl+Shift+F` defaults remain.
 - **Tags and sidebar controls:** move the Tags panel back into the left sidebar, hidden by default until the **Show tags** command or the `#` navigator button is used; make right-sidebar action buttons the same size as left-sidebar buttons.
