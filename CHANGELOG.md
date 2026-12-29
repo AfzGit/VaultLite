@@ -1,5 +1,7 @@
 ## Unreleased
 
+## [1.3.2] - 2026-12-29
+
 - **UI and rendering fixes:** center standalone embedded images in the reading column; match the quick-switcher input to the command-palette search field; enforce 15 mm A4 print margins; restrict tags to Markdown notes and ignore raw HTML attributes; keep the left-sidebar search box visible while its toggle controls content results (off by default); highlight active buttons in both sidebars; batch canvas zoom/node/edge rendering for smoother zoomed-in canvases.
 
 ## [1.3.1] - 2026-12-29
